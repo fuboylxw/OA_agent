@@ -49,7 +49,11 @@ export class MCPController {
   async executeTool(
     @Req() req: Request,
     @Param('toolName') toolName: string,
-    @Body() body: { connectorId: string; params: Record<string, any> },
+    @Body() body: {
+      connectorId: string;
+      params: Record<string, any>;
+      operation?: 'submit' | 'queryStatus';
+    },
   ) {
     const auth = await this.requestAuth.resolveUser(req, { requireUser: true });
     requireRoles(auth.roles, ADMIN_ONLY_ROLES, '只有超级管理员可以执行 MCP 工具');
@@ -58,6 +62,11 @@ export class MCPController {
       body.params,
       body.connectorId,
       auth.tenantId,
+      {
+        userId: auth.userId,
+        traceId: typeof (req as any).traceId === 'string' ? (req as any).traceId : undefined,
+        operation: body.operation,
+      },
     );
   }
 
@@ -81,6 +90,10 @@ export class MCPController {
       tool.testInput as Record<string, any>,
       connectorId,
       auth.tenantId,
+      {
+        userId: auth.userId,
+        traceId: typeof (req as any).traceId === 'string' ? (req as any).traceId : undefined,
+      },
     );
   }
 

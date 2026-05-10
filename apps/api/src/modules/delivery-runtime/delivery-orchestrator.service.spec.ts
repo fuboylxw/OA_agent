@@ -46,7 +46,7 @@ describe('DeliveryOrchestratorService', () => {
                 },
               },
             },
-            rpaDefinition: {
+            definition: {
               processCode: 'leave_apply',
               processName: 'Leave Apply',
               platform: {

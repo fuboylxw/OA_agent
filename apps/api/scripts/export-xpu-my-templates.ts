@@ -31,6 +31,30 @@ type TemplateMoreAccess = {
   absoluteUrl: string;
 };
 
+type MorePageInfo = {
+  url?: string;
+  title?: string;
+  bodyPreview?: string;
+  htmlPreview?: string;
+};
+
+type MoreTemplatesResult = {
+  access: TemplateMoreAccess;
+  pageInfo: MorePageInfo;
+  responseStatuses: {
+    configInfo: number;
+    menu: number;
+    templates: number;
+  };
+  templates: TemplateLink[];
+  templateCount: number;
+  categorySummary: Array<{
+    id: string;
+    name: string;
+    templateCount: number;
+  }>;
+};
+
 type FieldSpec = {
   name: string;
   required: boolean;
@@ -41,6 +65,13 @@ type FieldSpec = {
   options?: string[];
   sourceKinds?: string[];
 };
+
+type ExportFieldRole =
+  | 'applicant_input'
+  | 'attachment'
+  | 'instruction'
+  | 'approval_node'
+  | 'system_derived';
 
 type TemplateSpec = {
   template: TemplateLink;
@@ -605,7 +636,7 @@ function countTemplateCatalogItems(item: any) {
   return children.reduce((total: number, child: any) => total + countTemplateCatalogItems(child), 0);
 }
 
-function parseTemplatesFromMoreResponse(payload: any) {
+function parseTemplatesFromMoreResponse(payload: any): TemplateLink[] {
   const base = 'https://oa2023.xpu.edu.cn';
   const resultList = Array.isArray(payload?.data?.resultList) ? payload.data.resultList : [];
   const preferredRoot = resultList.find((item) => String(item?.name || '').trim() === '公共模板')
@@ -620,7 +651,7 @@ function parseTemplatesFromMoreResponse(payload: any) {
       return Array.isArray(child?.templateList) ? child.templateList : [];
     });
 
-  return dedupe(templateItems
+  const links: TemplateLink[] = templateItems
     .map((item: any) => {
       const templateId = String(item?.id || '').trim();
       if (!templateId) {
@@ -636,13 +667,18 @@ function parseTemplatesFromMoreResponse(payload: any) {
         templateId,
       } satisfies TemplateLink;
     })
-    .filter((item: TemplateLink | null): item is TemplateLink => Boolean(item)), (item) => item.templateId);
+    .filter((item: TemplateLink | null): item is TemplateLink => Boolean(item));
+
+  return dedupe(links, (item) => item.templateId);
 }
 
-async function fetchTemplatesFromMorePage(context: BrowserContext, access: TemplateMoreAccess) {
+async function fetchTemplatesFromMorePage(
+  context: BrowserContext,
+  access: TemplateMoreAccess,
+): Promise<MoreTemplatesResult> {
   const page = await openOaDirectPage(context, access.absoluteUrl);
   try {
-    const pageInfo = await page.evaluate(MORE_PAGE_SCAN_SCRIPT);
+    const pageInfo = await page.evaluate(MORE_PAGE_SCAN_SCRIPT) as MorePageInfo;
     const endpoints = {
       configInfo: `${access.absoluteUrl.replace(/\/common\/template\/dist\/index\.html\?.*$/i, '')}/rest/template/myTemplate/config/info`,
       menu: `https://oa2023.xpu.edu.cn/seeyon/rest/template/myTemplate/menu?option.n_a_s=1&fragmentId=${encodeURIComponent(access.fragmentId)}&ordinal=${encodeURIComponent(access.ordinal)}`,
@@ -957,6 +993,70 @@ function escapeRegExp(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function hasInteractiveSourceEvidence(field: FieldSpec) {
+  const sourceKinds = new Set((field.sourceKinds || []).map((item) => String(item || '').trim()));
+  return sourceKinds.has('control') || sourceKinds.has('choice');
+}
+
+function hasExplicitApplicantInputMarker(text: string) {
+  const normalized = String(text || '').replace(/\s+/g, '');
+  if (!normalized) {
+    return false;
+  }
+  if (/(不是|非|无需|不用|不需要|并非)(由)?(申请人|发起人|本人)(自行|直接|负责)?(填写|选择|上传|勾选|录入)/u.test(normalized)) {
+    return false;
+  }
+  return /(由)?(申请人|发起人|本人)(自行|直接|负责)?(填写|选择|上传|勾选|录入)/u.test(normalized);
+}
+
+function looksLikeInstructionField(label: string, description?: string) {
+  const haystack = `${label} ${description || ''}`;
+  return /(须知|注意事项|填写说明|办理说明|提示|示例|例如|示范)/u.test(label)
+    || /(必须包括以下|内容包括|信息包括|模板请见|模板见附件|请见表单上方附件)/u.test(label)
+    || /(模板见附件|请下载|请上传|上传模板|信息上传模板|表单样式模板|标准模板)/u.test(haystack);
+}
+
+function looksLikeApprovalField(label: string, description?: string) {
+  const haystack = `${label} ${description || ''}`.trim();
+  if (hasExplicitApplicantInputMarker(haystack)) {
+    return false;
+  }
+  if (/审批|审核|意见/u.test(label)) {
+    return true;
+  }
+  return /确认/u.test(label) && /(管理员|主管|部门|领导|书记|校长|负责人)/u.test(label);
+}
+
+function looksLikeMachineField(label: string) {
+  return /^field\d+(?:_[a-z0-9]+)+$/iu.test(String(label || '').trim());
+}
+
+function inferExportFieldRole(field: FieldSpec): ExportFieldRole {
+  const label = String(field.name || '').trim();
+  const description = String(field.description || '').trim();
+  if (looksLikeInstructionField(label, description)) {
+    return 'instruction';
+  }
+  if (looksLikeMachineField(label)) {
+    return 'system_derived';
+  }
+  if (field.upload) {
+    return 'attachment';
+  }
+  if (looksLikeApprovalField(label, description)) {
+    return 'approval_node';
+  }
+  return 'applicant_input';
+}
+
+function isLowConfidenceApplicantField(field: FieldSpec) {
+  const role = inferExportFieldRole(field);
+  if (role !== 'applicant_input' && role !== 'attachment') {
+    return false;
+  }
+  return !hasInteractiveSourceEvidence(field);
+}
+
 function inferFieldSpecs(report: any, templateName: string): FieldSpec[] {
   const controls = Array.isArray(report?.controls) ? report.controls : [];
   const bodyPreview = String(report?.bodyPreview || '');
@@ -995,7 +1095,7 @@ function inferFieldSpecs(report: any, templateName: string): FieldSpec[] {
         .filter((item) => item.length <= 20);
       upsertField(map, rawLabel, {
         required: Boolean(control?.required),
-        upload: type === 'file',
+        upload: false,
         multiple: type === 'checkbox' || Boolean(control?.multiple),
         options,
         sourceKind: 'control',
@@ -1009,7 +1109,7 @@ function inferFieldSpecs(report: any, templateName: string): FieldSpec[] {
         : [];
       upsertField(map, rawLabel, {
         required: Boolean(control?.required),
-        upload: type === 'file',
+        upload: false,
         multiple: Boolean(control?.multiple),
         options: options.filter((item) => !/^请选择/.test(item)),
         sourceKind: 'control',
@@ -1145,7 +1245,7 @@ async function extractTemplate(context: BrowserContext, template: TemplateLink):
   const page = await openOaDirectPage(context, template.absoluteUrl);
 
   const targetFrame = page.frame({ name: 'zwIframe' }) || page.frames().find((frame) => /content\/content\.do/.test(frame.url())) || page.mainFrame();
-  const report = await targetFrame.evaluate(FIELD_SCAN_SCRIPT).catch(async () => page.evaluate(FIELD_SCAN_SCRIPT));
+  const report = await targetFrame.evaluate(FIELD_SCAN_SCRIPT).catch(async () => page.evaluate(FIELD_SCAN_SCRIPT)) as any;
   await page.close().catch(() => undefined);
 
   return {
@@ -1156,12 +1256,19 @@ async function extractTemplate(context: BrowserContext, template: TemplateLink):
 }
 
 function formatField(field: FieldSpec) {
+  const role = inferExportFieldRole(field);
   const parts = [
     `- ${field.name}`,
     field.required ? '必填' : '选填',
   ];
-  if (field.description) {
-    parts.push(`说明: ${field.description}`);
+  const descriptionParts = [
+    String(field.description || '').trim() || undefined,
+    isLowConfidenceApplicantField(field) && (role === 'applicant_input' || role === 'attachment')
+      ? '页面文本推断，待实测确认'
+      : undefined,
+  ].filter(Boolean);
+  if (descriptionParts.length > 0) {
+    parts.push(`说明: ${descriptionParts.join('；')}`);
   }
   if (field.example) {
     parts.push(`示例: ${field.example}`);
@@ -1207,30 +1314,52 @@ function buildOutput(templates: TemplateSpec[]) {
   lines.push('');
 
   for (const item of templates) {
+    const applicantFields = item.fields.filter((field) => {
+      const role = inferExportFieldRole(field);
+      return role === 'applicant_input' || role === 'attachment';
+    });
+    const nonApplicantFields = item.fields
+      .map((field) => ({
+        field,
+        role: inferExportFieldRole(field),
+      }))
+      .filter((item) => item.role === 'instruction' || item.role === 'approval_node' || item.role === 'system_derived');
+
     lines.push(`## 流程: ${item.template.name}`);
     lines.push(`描述: ${item.template.name}`);
     lines.push(`流程页面: ${item.template.absoluteUrl}`);
     lines.push('用户办理时需要补充的信息:');
-    if (item.fields.length === 0) {
+    if (applicantFields.length === 0) {
       lines.push('- 无法从当前页面自动稳定识别字段，建议人工补充');
     } else {
-      for (const field of item.fields) {
+      for (const field of applicantFields) {
         lines.push(formatField(field));
       }
     }
     lines.push('办理步骤:');
     lines.push(`- 访问 ${item.template.absoluteUrl}`);
-    for (const field of item.fields) {
+    for (const field of applicantFields) {
       lines.push(`- ${inferAction(field)}`);
     }
     lines.push('- 点击 保存待发');
     lines.push('- 看到 保存待发成功 就结束');
     lines.push('测试样例:');
-    if (item.fields.length === 0) {
+    if (applicantFields.length === 0) {
       lines.push('- 无');
     } else {
-      for (const field of item.fields) {
+      for (const field of applicantFields) {
         lines.push(`- ${field.name}: ${field.example || `${field.name}示例`}`);
+      }
+    }
+    if (nonApplicantFields.length > 0) {
+      lines.push('特殊说明:');
+      for (const item of nonApplicantFields) {
+        const reason = item.role === 'instruction'
+          ? '页面说明/模板提示'
+          : item.role === 'approval_node'
+            ? '审批节点字段'
+            : '系统/机器字段';
+        lines.push(`- ${item.field.name}：自动识别为${reason}，默认不作为申请人填写字段`);
       }
     }
     lines.push('');
@@ -1253,10 +1382,10 @@ async function main() {
     const { page, screenshotPath, info } = await captureMainPage(context);
     const mainPageTemplates = parseTemplatesFromPage(info);
     const moreAccess = extractTemplateMoreAccess(info);
-    const moreTemplates = moreAccess
+    const moreTemplates: MoreTemplatesResult | null = moreAccess
       ? await fetchTemplatesFromMorePage(context, moreAccess)
       : null;
-    const templates = moreTemplates?.templates?.length
+    const templates: TemplateLink[] = moreTemplates?.templates?.length
       ? moreTemplates.templates
       : mainPageTemplates;
     const debugDir = path.resolve(process.cwd(), '.logs/xpu-inspect');
@@ -1269,7 +1398,6 @@ async function main() {
       templateCount: templates.length,
       moreAccess,
       moreTemplates,
-      templateCount: templates.length,
       templates,
       mainPageTemplates,
       info,

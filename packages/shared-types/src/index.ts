@@ -1,3 +1,8 @@
+import type {
+  RuntimeFieldContract,
+  RuntimeFieldContractEvidence,
+} from './runtime-field-contracts';
+
 // ============================================================
 // OA Compatibility Level (OCL)
 // ============================================================
@@ -40,6 +45,7 @@ export enum BootstrapJobStatus {
   REVIEW = 'REVIEW',
   PUBLISHED = 'PUBLISHED',
   PARTIALLY_PUBLISHED = 'PARTIALLY_PUBLISHED',
+  AUTH_PENDING = 'AUTH_PENDING',
   VALIDATION_FAILED = 'VALIDATION_FAILED',
   MANUAL_REVIEW = 'MANUAL_REVIEW',
   CONNECTOR_DELETED = 'CONNECTOR_DELETED',
@@ -228,6 +234,7 @@ export interface DriftEvent {
 
 export * from './worker-heartbeat';
 export * from './bootstrap-runtime';
+export * from './runtime-field-contracts';
 
 // ============================================================
 // Process Template
@@ -358,10 +365,10 @@ export interface Connector {
 }
 
 // ============================================================
-// RPA Runtime
+// Page Flow Runtime
 // ============================================================
 
-export type RpaStepActionType =
+export type PageStepActionType =
   | 'goto'
   | 'wait'
   | 'input'
@@ -373,7 +380,7 @@ export type RpaStepActionType =
   | 'download'
   | 'screenshot';
 
-export type RpaLocatorKind =
+export type PageLocatorKind =
   | 'selector'
   | 'element_ref'
   | 'image'
@@ -381,24 +388,65 @@ export type RpaLocatorKind =
   | 'upload'
   | 'url';
 
-export interface RpaTargetRegion {
+export interface PageTargetRegion {
   x: number;
   y: number;
   width: number;
   height: number;
 }
 
-export interface RpaTargetDefinition {
-  kind: RpaLocatorKind;
+export interface PageTargetDefinition {
+  kind: PageLocatorKind;
   value: string;
   label?: string;
   description?: string;
   imageUrl?: string;
   confidenceThreshold?: number;
-  region?: Partial<RpaTargetRegion>;
+  region?: Partial<PageTargetRegion>;
 }
 
-export interface RpaFieldBinding {
+export type PageFieldRole =
+  | 'applicant_input'
+  | 'attachment'
+  | 'instruction'
+  | 'approval_node'
+  | 'readonly'
+  | 'system_derived'
+  | 'runtime_feedback'
+  | 'picker'
+  | 'subtable_input'
+  | 'subtable_column'
+  | 'unknown';
+
+export type PageFieldSemanticSource =
+  | 'declared_field'
+  | 'step_inferred'
+  | 'test_data'
+  | 'runtime_learning'
+  | 'unknown';
+
+export type PageFieldVerificationStatus =
+  | 'semantic_only'
+  | 'runtime_verified'
+  | 'excluded';
+
+export interface PageFieldSemanticMetadata {
+  aliases?: string[];
+  userExpressionHints?: string[];
+  sourceScope?: PageFieldSemanticSource;
+  sourceText?: string;
+  declaredSection?: 'fill' | 'upload' | 'generic' | 'unknown';
+}
+
+export interface PageFieldVerificationMetadata {
+  status?: PageFieldVerificationStatus;
+  evidence?: RuntimeFieldContractEvidence[];
+  blockedReason?: string;
+  verifiedAt?: string;
+  runtimeContract?: RuntimeFieldContract | null;
+}
+
+export interface PageFieldBinding {
   key: string;
   label?: string;
   type?: string;
@@ -413,10 +461,15 @@ export interface RpaFieldBinding {
   multiple?: boolean;
   options?: FieldOption[];
   requestFieldName?: string;
-  requestPatches?: RpaFieldRequestPatch[];
+  requestPatches?: PageFieldRequestPatch[];
+  role?: PageFieldRole;
+  aliases?: string[];
+  semantic?: PageFieldSemanticMetadata;
+  verification?: PageFieldVerificationMetadata;
+  uiHints?: Record<string, any>;
 }
 
-export interface RpaFieldRequestPatch {
+export interface PageFieldRequestPatch {
   scope?: 'body' | 'query' | 'headers';
   path: string;
   source?: string;
@@ -431,8 +484,195 @@ export interface RpaFieldRequestPatch {
     | 'joinChineseComma';
 }
 
-export interface RpaStepDefinition {
-  type: RpaStepActionType;
+export function normalizePageFieldRole(value: unknown): PageFieldRole | undefined {
+  switch (String(value || '').trim().toLowerCase()) {
+    case 'applicant_input':
+    case 'user_input':
+      return 'applicant_input';
+    case 'attachment':
+    case 'file':
+      return 'attachment';
+    case 'instruction':
+      return 'instruction';
+    case 'approval_node':
+    case 'approval_input':
+      return 'approval_node';
+    case 'readonly':
+      return 'readonly';
+    case 'system_derived':
+      return 'system_derived';
+    case 'runtime_feedback':
+    case 'feedback_only':
+      return 'runtime_feedback';
+    case 'picker':
+      return 'picker';
+    case 'subtable_input':
+    case 'table_cell':
+      return 'subtable_input';
+    case 'subtable_column':
+      return 'subtable_column';
+    case 'unknown':
+      return 'unknown';
+    default:
+      return undefined;
+  }
+}
+
+export function resolvePageFieldRole(field: Pick<PageFieldBinding, 'role' | 'type' | 'uiHints'> | null | undefined): PageFieldRole {
+  const explicitRole = normalizePageFieldRole(field?.role);
+  if (explicitRole) {
+    return explicitRole;
+  }
+
+  const uiHints = field?.uiHints && typeof field.uiHints === 'object' && !Array.isArray(field.uiHints)
+    ? field.uiHints
+    : {};
+  const hintedRole = normalizePageFieldRole((uiHints as Record<string, any>).role);
+  if (hintedRole) {
+    return hintedRole;
+  }
+
+  if ((uiHints as Record<string, any>).readonly === true) {
+    return 'readonly';
+  }
+  if ((uiHints as Record<string, any>).systemDerived === true) {
+    return 'system_derived';
+  }
+
+  const type = String(field?.type || '').trim().toLowerCase();
+  if (type === 'file') {
+    return 'attachment';
+  }
+  if (type === 'picker') {
+    return 'picker';
+  }
+  if (type === 'table_cell') {
+    return 'subtable_input';
+  }
+  return 'applicant_input';
+}
+
+export function isApplicantWritablePageField(field: Pick<PageFieldBinding, 'role' | 'type' | 'uiHints'> | null | undefined) {
+  const role = resolvePageFieldRole(field);
+  return role === 'applicant_input'
+    || role === 'attachment'
+    || role === 'picker'
+    || role === 'subtable_input';
+}
+
+export function shouldExposePageFieldToApplicant(field: Pick<PageFieldBinding, 'role' | 'type' | 'uiHints'> | null | undefined) {
+  return isApplicantWritablePageField(field);
+}
+
+export function shouldRequireApplicantInput(field: Pick<PageFieldBinding, 'role' | 'type' | 'required' | 'uiHints'> | null | undefined) {
+  return Boolean(field?.required !== false && isApplicantWritablePageField(field));
+}
+
+export function isRuntimeVerifiedPageField(
+  field: Pick<PageFieldBinding, 'verification' | 'requestFieldName' | 'requestPatches' | 'selector' | 'id' | 'name' | 'placeholder' | 'type'> | null | undefined,
+) {
+  const status = String(field?.verification?.status || '').trim().toLowerCase();
+  if (status === 'runtime_verified') {
+    return true;
+  }
+
+  const evidence = Array.isArray(field?.verification?.evidence)
+    ? field?.verification?.evidence
+    : [];
+  if (evidence.length > 0) {
+    return true;
+  }
+
+  if (field?.requestFieldName || (Array.isArray(field?.requestPatches) && field.requestPatches.length > 0)) {
+    return true;
+  }
+
+  const type = String(field?.type || '').trim().toLowerCase();
+  if (field?.selector || field?.id || field?.name || field?.placeholder) {
+    return true;
+  }
+  if (type === 'file' && field?.requestFieldName) {
+    return true;
+  }
+
+  return false;
+}
+
+export function annotatePageFieldWithRuntimeContract(
+  field: PageFieldBinding,
+  contract?: RuntimeFieldContract | null,
+  input?: {
+    verifiedAt?: string;
+    blockedReason?: string | null;
+  },
+): PageFieldBinding {
+  if (!field) {
+    return field;
+  }
+
+  const nextField: PageFieldBinding = {
+    ...field,
+  };
+  const nextVerification: PageFieldVerificationMetadata = {
+    ...(nextField.verification || {}),
+  };
+
+  if (contract) {
+    if (!nextField.label && contract.label) nextField.label = contract.label;
+    if (!nextField.selector && contract.selector) nextField.selector = contract.selector;
+    if (!nextField.id && contract.id) nextField.id = contract.id;
+    if (!nextField.name && contract.name) nextField.name = contract.name;
+    if (!nextField.placeholder && contract.placeholder) nextField.placeholder = contract.placeholder;
+    if (!nextField.requestFieldName && contract.requestFieldName) nextField.requestFieldName = contract.requestFieldName;
+    if (
+      (!Array.isArray(nextField.requestPatches) || nextField.requestPatches.length === 0)
+      && Array.isArray(contract.requestPatches)
+      && contract.requestPatches.length > 0
+    ) {
+      nextField.requestPatches = contract.requestPatches as PageFieldRequestPatch[];
+    }
+    if (
+      (!Array.isArray(nextField.options) || nextField.options.length === 0)
+      && Array.isArray(contract.options)
+      && contract.options.length > 0
+    ) {
+      nextField.options = contract.options
+        .map((option) => {
+          const label = String(option?.label || option?.value || '').trim();
+          const value = String(option?.value || option?.label || '').trim();
+          return label || value ? { label: label || value, value: value || label } : null;
+        })
+        .filter((option): option is FieldOption => Boolean(option));
+    }
+    nextVerification.runtimeContract = contract;
+    nextVerification.evidence = Array.from(new Set([
+      ...((nextVerification.evidence || []) as RuntimeFieldContractEvidence[]),
+      ...(Array.isArray(contract.evidence) ? contract.evidence : []),
+    ]));
+  }
+
+  if (input?.blockedReason) {
+    nextVerification.blockedReason = String(input.blockedReason).trim();
+  }
+
+  if (isRuntimeVerifiedPageField({
+    ...nextField,
+    verification: nextVerification,
+  })) {
+    nextVerification.status = 'runtime_verified';
+    if (input?.verifiedAt) {
+      nextVerification.verifiedAt = input.verifiedAt;
+    }
+  } else if (!nextVerification.status) {
+    nextVerification.status = 'semantic_only';
+  }
+
+  nextField.verification = nextVerification;
+  return nextField;
+}
+
+export interface PageStepDefinition {
+  type: PageStepActionType;
   selector?: string;
   fieldKey?: string;
   value?: string;
@@ -441,20 +681,20 @@ export interface RpaStepDefinition {
   options?: Record<string, any>;
   description?: string;
   timeoutMs?: number;
-  target?: RpaTargetDefinition;
+  target?: PageTargetDefinition;
   continueOnError?: boolean;
   stabilityKey?: string;
 }
 
-export interface RpaAssertionDefinition {
+export interface PageAssertionDefinition {
   type: 'text' | 'selector' | 'status_field';
   value: string;
   selector?: string;
 }
 
-export interface RpaActionDefinition {
-  steps: RpaStepDefinition[];
-  successAssert?: RpaAssertionDefinition;
+export interface PageActionDefinition {
+  steps: PageStepDefinition[];
+  successAssert?: PageAssertionDefinition;
   resultMapping?: {
     submissionIdPath?: string;
     statusPath?: string;
@@ -462,21 +702,21 @@ export interface RpaActionDefinition {
   };
 }
 
-export interface RpaPlatformDefinition {
+export interface PagePlatformDefinition {
   entryUrl?: string;
   businessBaseUrl?: string;
   targetBaseUrl?: string;
   targetSystem?: string;
   ticketBrokerUrl?: string;
   jumpUrlTemplate?: string;
-  portalSsoBridge?: RpaPortalSsoBridgeDefinition;
+  portalSsoBridge?: PagePortalSsoBridgeDefinition;
   ticketHeaderName?: string;
   ticketHeaderValue?: string;
   serviceToken?: string;
   timeoutMs?: number;
 }
 
-export interface RpaPortalSsoBridgeDefinition {
+export interface PagePortalSsoBridgeDefinition {
   enabled?: boolean;
   mode?: 'oa_info';
   portalUrl?: string;
@@ -486,16 +726,16 @@ export interface RpaPortalSsoBridgeDefinition {
   required?: boolean;
 }
 
-export interface RpaRuntimeDefinition {
+export interface PageRuntimeDefinition {
   executorMode?: 'stub' | 'http' | 'local' | 'browser';
   browserProvider?: 'playwright' | 'stub';
   browserExecutablePath?: string;
   headless?: boolean;
   submitEndpoint?: string;
   statusEndpoint?: string;
-  preflight?: RpaActionDefinition;
-  networkSubmit?: RpaNetworkRequestDefinition;
-  networkStatus?: RpaNetworkRequestDefinition;
+  preflight?: PageActionDefinition;
+  networkSubmit?: PageNetworkRequestDefinition;
+  networkStatus?: PageNetworkRequestDefinition;
   timeoutMs?: number;
   stabilityTimeoutMs?: number;
   maxSteps?: number;
@@ -504,19 +744,19 @@ export interface RpaRuntimeDefinition {
   headers?: Record<string, string>;
 }
 
-export interface RpaNetworkMappingRule {
+export interface PageNetworkMappingRule {
   source?: string;
   default?: any;
   transform?: 'toString' | 'toNumber' | 'toBoolean' | 'toUpperCase' | 'toLowerCase' | 'json';
 }
 
-export interface RpaNetworkRequestDefinition {
+export interface PageNetworkRequestDefinition {
   url: string;
   method?: string;
   successMode?: 'submissionId' | 'http2xx';
   completionKind?: 'draft' | 'submitted';
-  query?: Record<string, string | RpaNetworkMappingRule>;
-  headers?: Record<string, string | RpaNetworkMappingRule>;
+  query?: Record<string, string | PageNetworkMappingRule>;
+  headers?: Record<string, string | PageNetworkMappingRule>;
   body?: any;
   bodyMode?: 'json' | 'form' | 'multipart' | string;
   responseMapping?: {
@@ -577,18 +817,21 @@ export interface DeliveryCapabilitySummary {
   source?: 'delivery' | 'runtime_manifest' | 'legacy_ui_hints' | 'inferred';
 }
 
-export interface RpaFlowDefinition {
+export interface PageFlowDefinition {
   processCode: string;
   processName: string;
+  accessMode?: string;
+  sourceType?: string;
   category?: string;
   description?: string;
-  fields?: RpaFieldBinding[];
+  fields?: PageFieldBinding[];
   actions?: {
-    submit?: RpaActionDefinition;
-    queryStatus?: RpaActionDefinition;
+    submit?: PageActionDefinition;
+    queryStatus?: PageActionDefinition;
   };
-  platform?: RpaPlatformDefinition;
-  runtime?: RpaRuntimeDefinition;
+  platform?: PagePlatformDefinition;
+  runtime?: PageRuntimeDefinition;
+  metadata?: Record<string, any>;
 }
 
 export interface ProcessRuntimeEndpointSummary {
@@ -603,7 +846,7 @@ export interface ProcessRuntimeManifest {
     submit: DeliveryPath[];
     queryStatus: DeliveryPath[];
   };
-  definition?: RpaFlowDefinition;
+  definition?: PageFlowDefinition;
   endpoints?: ProcessRuntimeEndpointSummary[];
 }
 
@@ -612,10 +855,45 @@ export interface ProcessRuntimeManifestResolution {
   source: 'runtime_manifest' | 'legacy_ui_hints' | 'none';
 }
 
+export interface ProcessToolSchemaField {
+  key: string;
+  label: string;
+  type: string;
+  required: boolean;
+  multiple?: boolean;
+}
+
+export interface ProcessToolRuntimeBundle {
+  version: 1;
+  toolKind: 'process';
+  processCode: string;
+  processName: string;
+  description?: string;
+  connectorId: string;
+  tenantId: string;
+  templateId: string;
+  templateVersion: number;
+  accessMode?: string;
+  falLevel?: string | null;
+  runtimeManifest?: ProcessRuntimeManifest | null;
+  schema: {
+    fields: ProcessToolSchemaField[];
+  };
+  validationResult?: Record<string, any> | null;
+  runtimeValidation?: {
+    runtimeEvidence?: Record<string, any> | null;
+    runtimeContract?: Record<string, any> | null;
+    validationDecision?: Record<string, any> | null;
+    criticReports?: Record<string, any>[] | null;
+  } | null;
+  sampleInput?: Record<string, any>;
+  metadata?: Record<string, any>;
+}
+
 export function buildProcessRuntimeManifest(input: {
   submitPaths?: unknown;
   queryStatusPaths?: unknown;
-  definition?: RpaFlowDefinition | null;
+  definition?: PageFlowDefinition | null;
   endpoints?: unknown;
 }): ProcessRuntimeManifest {
   const manifest: ProcessRuntimeManifest = {
@@ -626,7 +904,7 @@ export function buildProcessRuntimeManifest(input: {
     },
   };
 
-  if (input.definition && isRpaFlowDefinition(input.definition)) {
+  if (input.definition && isPageFlowDefinition(input.definition)) {
     manifest.definition = input.definition;
   }
 
@@ -662,7 +940,7 @@ export function resolveProcessRuntimeManifest(uiHints: unknown): ProcessRuntimeM
   };
 }
 
-export function getProcessRuntimeDefinition(uiHints: unknown): RpaFlowDefinition | undefined {
+export function getProcessRuntimeDefinition(uiHints: unknown): PageFlowDefinition | undefined {
   return resolveProcessRuntimeManifest(uiHints).manifest?.definition;
 }
 
@@ -677,7 +955,246 @@ export function getProcessRuntimePaths(
   return resolveProcessRuntimeManifest(uiHints).manifest?.capabilities[action] || [];
 }
 
-export function toLegacyExecutionModesFromRuntimeManifest(
+export function buildProcessToolName(processCode: string) {
+  const normalized = String(processCode || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `process_${normalized || 'flow'}`;
+}
+
+export function buildProcessToolSchema(fields: ProcessToolSchemaField[]): Record<string, any> {
+  const normalizedFields = Array.isArray(fields) ? fields : [];
+  const properties = Object.fromEntries(normalizedFields.map((field) => {
+    const normalizedType = String(field.type || 'string').trim().toLowerCase();
+    const description = String(field.label || field.key || '').trim() || field.key;
+    if (normalizedType === 'file') {
+      return [field.key, {
+        type: field.multiple ? 'array' : 'object',
+        description,
+        ...(field.multiple
+          ? {
+              items: {
+                type: 'object',
+                properties: {
+                  filename: { type: 'string' },
+                  mimeType: { type: 'string' },
+                  contentBase64: { type: 'string' },
+                },
+                required: ['filename', 'contentBase64'],
+              },
+            }
+          : {
+              properties: {
+                filename: { type: 'string' },
+                mimeType: { type: 'string' },
+                contentBase64: { type: 'string' },
+              },
+              required: ['filename', 'contentBase64'],
+            }),
+      }];
+    }
+
+    const jsonType = normalizedType === 'number'
+      ? 'number'
+      : normalizedType === 'boolean'
+        ? 'boolean'
+        : normalizedType === 'array'
+          ? 'array'
+          : 'string';
+
+    return [field.key, {
+      type: jsonType,
+      description,
+    }];
+  }));
+
+  return {
+    type: 'object',
+    properties,
+    required: normalizedFields
+      .filter((field) => field.required)
+      .map((field) => field.key),
+  };
+}
+
+export function buildProcessToolRuntimeBundle(input: {
+  tenantId: string;
+  connectorId: string;
+  templateId: string;
+  templateVersion: number;
+  processCode: string;
+  processName: string;
+  description?: string | null;
+  accessMode?: string | null;
+  falLevel?: string | null;
+  schemaFields?: ProcessToolSchemaField[];
+  runtimeManifest?: ProcessRuntimeManifest | null;
+  validationResult?: Record<string, any> | null;
+  runtimeValidation?: {
+    runtimeEvidence?: Record<string, any> | null;
+    runtimeContract?: Record<string, any> | null;
+    validationDecision?: Record<string, any> | null;
+    criticReports?: Record<string, any>[] | null;
+  } | null;
+  metadata?: Record<string, any> | null;
+  sampleInput?: Record<string, any> | null;
+}) : ProcessToolRuntimeBundle {
+  return {
+    version: 1,
+    toolKind: 'process',
+    tenantId: input.tenantId,
+    connectorId: input.connectorId,
+    templateId: input.templateId,
+    templateVersion: Number.isFinite(Number(input.templateVersion)) ? Number(input.templateVersion) : 1,
+    processCode: String(input.processCode || '').trim(),
+    processName: String(input.processName || input.processCode || '').trim(),
+    ...(input.description ? { description: String(input.description).trim() } : {}),
+    ...(input.accessMode ? { accessMode: String(input.accessMode).trim() } : {}),
+    ...(input.falLevel ? { falLevel: String(input.falLevel).trim() } : {}),
+    ...(input.runtimeManifest ? { runtimeManifest: input.runtimeManifest } : {}),
+    schema: {
+      fields: Array.isArray(input.schemaFields) ? input.schemaFields : [],
+    },
+    validationResult: input.validationResult || null,
+    ...(input.runtimeValidation && typeof input.runtimeValidation === 'object'
+      ? { runtimeValidation: input.runtimeValidation }
+      : {}),
+    ...(input.sampleInput && typeof input.sampleInput === 'object'
+      ? { sampleInput: input.sampleInput }
+      : {}),
+    ...(input.metadata && typeof input.metadata === 'object'
+      ? { metadata: input.metadata }
+      : {}),
+  };
+}
+
+export type PublishedAccessModeKey =
+  | 'backend_api'
+  | 'direct_link'
+  | 'text_guide'
+  | 'hybrid'
+  | 'unknown';
+
+function normalizePublishedAccessMode(value: unknown): Exclude<PublishedAccessModeKey, 'hybrid' | 'unknown'> | null {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'backend_api' || normalized === 'direct_link' || normalized === 'text_guide') {
+    return normalized;
+  }
+  return null;
+}
+
+function normalizePublishedBootstrapMode(value: unknown): 'api_only' | 'page_flow_only' | 'hybrid' | null {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'api_only' || normalized === 'page_flow_only' || normalized === 'hybrid') {
+    return normalized;
+  }
+  return null;
+}
+
+export function resolveConfiguredAccessMode(authConfig: unknown): Exclude<PublishedAccessModeKey, 'hybrid' | 'unknown'> | null {
+  const config = asRecord(authConfig);
+  const explicit = normalizePublishedAccessMode(config.accessMode);
+  if (explicit) {
+    return explicit;
+  }
+
+  const bootstrapMode = normalizePublishedBootstrapMode(config.bootstrapMode);
+  if (bootstrapMode === 'api_only') {
+    return 'backend_api';
+  }
+
+  return null;
+}
+
+function hasTextGuideRuntimeHints(definition: unknown): boolean {
+  if (!definition || typeof definition !== 'object' || Array.isArray(definition)) {
+    return false;
+  }
+
+  const flow = definition as Record<string, any>;
+  const actions = asRecord(flow.actions);
+  return Boolean(actions.submit || actions.queryStatus || actions.cancel || actions.urge);
+}
+
+export function resolvePublishedAccessMode(input: {
+  uiHints?: unknown;
+  authConfig?: unknown;
+}): PublishedAccessModeKey {
+  const uiHints = asRecord(input.uiHints);
+  const authConfig = asRecord(input.authConfig);
+  const rawRuntimeDefinition = asRecord(uiHints.pageFlowDefinition);
+  const runtimeDefinition = getProcessRuntimeDefinition(uiHints);
+  const definitionLike = runtimeDefinition || (
+    Object.keys(rawRuntimeDefinition).length > 0
+      ? rawRuntimeDefinition as unknown as PageFlowDefinition
+      : undefined
+  );
+  const metadata = asRecord(definitionLike?.metadata);
+
+  const explicitAccessMode = normalizePublishedAccessMode(
+    uiHints.accessMode
+    || definitionLike?.accessMode,
+  );
+  if (explicitAccessMode) {
+    return explicitAccessMode;
+  }
+
+  const sourceType = String(
+    uiHints.pageFlowSourceType
+    || uiHints.sourceType
+    || definitionLike?.sourceType
+    || metadata.sourceType
+    || '',
+  ).trim().toLowerCase();
+  if (sourceType === 'direct_link') {
+    return 'direct_link';
+  }
+  if (sourceType === 'text_guide') {
+    return 'text_guide';
+  }
+
+  const submitPaths = getProcessRuntimePaths(uiHints, 'submit');
+  const queryStatusPaths = getProcessRuntimePaths(uiHints, 'queryStatus');
+  const runtimePaths = new Set([...submitPaths, ...queryStatusPaths]);
+  const hasUrlRuntime = runtimePaths.has('url');
+  const hasApiRuntime = runtimePaths.has('api');
+  const hasVisionRuntime = runtimePaths.has('vision');
+
+  if (hasUrlRuntime && hasApiRuntime) {
+    return resolveConfiguredAccessMode(authConfig) || 'hybrid';
+  }
+  if (hasUrlRuntime) {
+    return 'direct_link';
+  }
+  if (hasApiRuntime) {
+    return 'backend_api';
+  }
+  if (definitionLike && isDirectLinkPageFlowDefinition(definitionLike)) {
+    return 'direct_link';
+  }
+  if (hasVisionRuntime || hasTextGuideRuntimeHints(definitionLike)) {
+    return 'text_guide';
+  }
+
+  const fromAuthConfig = resolveConfiguredAccessMode(authConfig);
+  if (fromAuthConfig) {
+    return fromAuthConfig;
+  }
+
+  const bootstrapMode = normalizePublishedBootstrapMode(uiHints.bootstrapMode || authConfig.bootstrapMode);
+  if (bootstrapMode === 'hybrid') {
+    return 'hybrid';
+  }
+  if (bootstrapMode === 'api_only') {
+    return 'backend_api';
+  }
+
+  return 'unknown';
+}
+
+export function toExecutionModesFromRuntimeManifest(
   manifest: ProcessRuntimeManifest | null | undefined,
 ): {
   submit: string[];
@@ -798,8 +1315,8 @@ export interface BrowserSnapshotElement {
   required?: boolean;
   disabled?: boolean;
   value?: string;
-  bounds?: RpaTargetRegion;
-  targetHints?: RpaTargetDefinition[];
+  bounds?: PageTargetRegion;
+  targetHints?: PageTargetDefinition[];
 }
 
 export interface BrowserSnapshotRegion {
@@ -850,7 +1367,7 @@ export interface BrowserPageSnapshot {
   structuredText: string;
 }
 
-export function parseRpaFlowDefinitions(input: unknown): RpaFlowDefinition[] {
+export function parsePageFlowDefinitions(input: unknown): PageFlowDefinition[] {
   if (!input) return [];
 
   const normalized = typeof input === 'string'
@@ -858,7 +1375,7 @@ export function parseRpaFlowDefinitions(input: unknown): RpaFlowDefinition[] {
     : input;
 
   if (Array.isArray(normalized)) {
-    return normalized.filter(isRpaFlowDefinition);
+    return normalized.filter(isPageFlowDefinition);
   }
 
   if (
@@ -866,10 +1383,156 @@ export function parseRpaFlowDefinitions(input: unknown): RpaFlowDefinition[] {
     && typeof normalized === 'object'
     && Array.isArray((normalized as Record<string, unknown>).flows)
   ) {
-    return ((normalized as Record<string, unknown>).flows as unknown[]).filter(isRpaFlowDefinition);
+    return ((normalized as Record<string, unknown>).flows as unknown[]).filter(isPageFlowDefinition);
   }
 
   return [];
+}
+
+export function hasPageFlowNetworkRequest(value: unknown): value is PageNetworkRequestDefinition {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && typeof (value as Record<string, any>).url === 'string'
+    && (value as Record<string, any>).url.trim(),
+  );
+}
+
+export function hasCurrentBootstrapPageFlowSourceType(sourceType: unknown): boolean {
+  const normalized = String(sourceType || '').trim().toLowerCase();
+  return normalized === 'page_source_raw' || normalized === 'page_source_structured';
+}
+
+export function hasHistoricalBootstrapPageFlowSourceType(sourceType: unknown): boolean {
+  const normalized = String(sourceType || '').trim().toLowerCase();
+  return normalized === 'manual_page_flow' || normalized === 'page_flow_bundle';
+}
+
+export function hasAnyBootstrapPageFlowSourceType(sourceType: unknown): boolean {
+  return hasCurrentBootstrapPageFlowSourceType(sourceType)
+    || hasHistoricalBootstrapPageFlowSourceType(sourceType);
+}
+
+export function isDirectLinkPageFlowDefinition(definition: unknown): definition is PageFlowDefinition {
+  if (!definition || typeof definition !== 'object' || Array.isArray(definition)) {
+    return false;
+  }
+
+  const flow = definition as Record<string, any>;
+  const metadata = asRecord(flow.metadata);
+  const accessMode = String(flow.accessMode || metadata.accessMode || '').trim().toLowerCase();
+  const sourceType = String(flow.sourceType || metadata.sourceType || '').trim().toLowerCase();
+  const runtime = asRecord(flow.runtime);
+
+  return accessMode === 'direct_link'
+    || sourceType === 'direct_link'
+    || hasPageFlowNetworkRequest(runtime.networkSubmit)
+    || hasPageFlowNetworkRequest(runtime.networkStatus);
+}
+
+export function normalizeDirectLinkPageFlowDefinition(input: {
+  definition: PageFlowDefinition;
+  businessBaseUrl?: string | null;
+  targetBaseUrl?: string | null;
+}): PageFlowDefinition {
+  const flow = JSON.parse(JSON.stringify(input.definition || {})) as PageFlowDefinition;
+  if (!isDirectLinkPageFlowDefinition(flow)) {
+    return flow;
+  }
+
+  const metadata = asRecord(flow.metadata);
+  const platform = asRecord(flow.platform);
+  const runtime = asRecord(flow.runtime);
+  const existingNetworkSubmit = asRecord(runtime.networkSubmit);
+  const existingPreflight = asRecord(runtime.preflight);
+  const existingPreflightSteps = Array.isArray(existingPreflight.steps)
+    ? (existingPreflight.steps as PageStepDefinition[]).map((step) => ({ ...step }))
+    : [];
+  const submitSteps = Array.isArray(flow.actions?.submit?.steps)
+    ? (flow.actions?.submit?.steps as PageStepDefinition[])
+    : [];
+  const preflightSteps = existingPreflightSteps.length > 0
+    ? existingPreflightSteps
+    : buildDirectLinkPreflightSteps(flow, submitSteps);
+  const inferredJumpUrlTemplate = inferDirectLinkJumpUrlTemplate({
+    platform,
+    submitSteps,
+    preflightSteps,
+  });
+  const queryStatus = flow.actions?.queryStatus;
+  const normalizedBusinessBaseUrl = String(
+    platform.businessBaseUrl
+    || input.businessBaseUrl
+    || input.targetBaseUrl
+    || '',
+  ).trim();
+  const normalizedTargetBaseUrl = String(
+    platform.targetBaseUrl
+    || input.targetBaseUrl
+    || input.businessBaseUrl
+    || '',
+  ).trim();
+  const completionKind = normalizeCompletionKind(existingNetworkSubmit.completionKind)
+    || inferDirectLinkCompletionKind(submitSteps, preflightSteps);
+  const browserProvider = normalizeBrowserProvider(runtime.browserProvider) || 'playwright';
+  const snapshotMode = normalizeSnapshotMode(runtime.snapshotMode) || 'structured-text';
+  const successMode = normalizeSuccessMode(existingNetworkSubmit.successMode) || 'http2xx';
+
+  return {
+    ...flow,
+    accessMode: 'direct_link',
+    sourceType: 'direct_link',
+    platform: {
+      ...platform,
+      ...(normalizedBusinessBaseUrl ? { businessBaseUrl: normalizedBusinessBaseUrl } : {}),
+      ...(normalizedTargetBaseUrl ? { targetBaseUrl: normalizedTargetBaseUrl } : {}),
+      ...(!String(platform.jumpUrlTemplate || '').trim() && inferredJumpUrlTemplate
+        ? { jumpUrlTemplate: inferredJumpUrlTemplate }
+        : {}),
+    },
+    ...(queryStatus
+      ? {
+          actions: {
+            queryStatus,
+          },
+        }
+      : {
+          actions: undefined,
+        }),
+    runtime: {
+      ...runtime,
+      executorMode: 'http',
+      browserProvider,
+      headless: false,
+      snapshotMode,
+      preflight: {
+        ...existingPreflight,
+        steps: preflightSteps,
+      },
+      networkSubmit: {
+        url: String(existingNetworkSubmit.url || '').trim() || '{{preflight.submitCapture.action}}',
+        method: String(existingNetworkSubmit.method || '').trim() || '{{preflight.submitCapture.method}}',
+        bodyMode: String(existingNetworkSubmit.bodyMode || '').trim() || '{{preflight.submitBodyMode}}',
+        successMode,
+        completionKind,
+        headers: {
+          Origin: '{{preflight.submitOrigin}}',
+          Referer: '{{jumpUrl}}',
+          ...(asRecord(existingNetworkSubmit.headers) as Record<string, any>),
+        },
+        body: existingNetworkSubmit.body || {
+          source: 'preflight.submitFields',
+        },
+        ...(existingNetworkSubmit.responseMapping ? { responseMapping: existingNetworkSubmit.responseMapping } : {}),
+      },
+    },
+    metadata: {
+      ...metadata,
+      accessMode: 'direct_link',
+      sourceType: 'direct_link',
+    },
+  };
 }
 
 function safeParseJson(input: string): unknown {
@@ -880,10 +1543,334 @@ function safeParseJson(input: string): unknown {
   }
 }
 
+function buildDirectLinkPreflightSteps(
+  flow: PageFlowDefinition,
+  submitSteps: PageStepDefinition[],
+): PageStepDefinition[] {
+  const triggerIndex = findDirectLinkSubmitTriggerIndex(submitSteps);
+  const preparationSteps = (triggerIndex >= 0 ? submitSteps.slice(0, triggerIndex) : submitSteps)
+    .map((step) => ({ ...step }));
+
+  const canonicalJumpUrl = normalizeDirectLinkStepUrl(flow?.platform?.jumpUrlTemplate);
+  if (!canonicalJumpUrl) {
+    return [
+      ...preparationSteps,
+      buildDirectLinkCaptureStep(flow, submitSteps[triggerIndex]),
+    ];
+  }
+
+  const entryUrl = normalizeDirectLinkStepUrl(flow?.platform?.entryUrl);
+  const businessOrigin = tryGetUrlOrigin(
+    flow?.platform?.businessBaseUrl,
+    flow?.platform?.targetBaseUrl,
+    canonicalJumpUrl,
+  );
+  const normalizedPreparationSteps: PageStepDefinition[] = [];
+  let insertedCanonicalJump = false;
+
+  const insertCanonicalJump = () => {
+    if (insertedCanonicalJump) {
+      return;
+    }
+    normalizedPreparationSteps.push({
+      type: 'goto',
+      value: canonicalJumpUrl,
+      description: `访问 ${canonicalJumpUrl}`,
+    });
+    insertedCanonicalJump = true;
+  };
+
+  for (const step of preparationSteps) {
+    const stepType = String(step?.type || '').trim().toLowerCase();
+    if (stepType === 'goto') {
+      const stepUrl = normalizeDirectLinkStepUrl(step?.value);
+      if (!stepUrl) {
+        normalizedPreparationSteps.push(step);
+        continue;
+      }
+
+      if (stepUrl === canonicalJumpUrl) {
+        insertCanonicalJump();
+        continue;
+      }
+
+      const isStructuredEntryUrl = Boolean(entryUrl && stepUrl === entryUrl);
+      const isBusinessNavigationStep = Boolean(
+        businessOrigin
+        && safeSameOrigin(stepUrl, businessOrigin)
+        && !isStructuredEntryUrl,
+      );
+
+      if (isBusinessNavigationStep) {
+        insertCanonicalJump();
+        continue;
+      }
+
+      normalizedPreparationSteps.push(step);
+      continue;
+    }
+
+    insertCanonicalJump();
+    normalizedPreparationSteps.push(step);
+  }
+
+  insertCanonicalJump();
+  return [
+    ...normalizedPreparationSteps,
+    buildDirectLinkCaptureStep(flow, submitSteps[triggerIndex]),
+  ];
+}
+
+function findDirectLinkSubmitTriggerIndex(steps: PageStepDefinition[]) {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    if (String(steps[index]?.type || '').trim().toLowerCase() === 'click') {
+      return index;
+    }
+  }
+
+  return -1;
+}
+
+function buildDirectLinkCaptureStep(
+  flow: PageFlowDefinition,
+  triggerStep?: PageStepDefinition,
+): PageStepDefinition {
+  const fields = Array.isArray(flow?.fields) ? flow.fields as Array<Record<string, any>> : [];
+  const triggerLabel = String(
+    triggerStep?.target?.label
+    || triggerStep?.target?.value
+    || triggerStep?.value
+    || inferLastDirectLinkTriggerLabel(flow)
+    || '提交',
+  ).trim() || '提交';
+
+  return {
+    type: 'evaluate',
+    builtin: 'capture_form_submit',
+    description: `捕获“${triggerLabel}”对应的网络提交请求`,
+    options: {
+      fieldMappings: fields
+        .filter((field) => String(field?.type || '').trim().toLowerCase() !== 'file')
+        .map((field) => ({
+          fieldKey: field.key,
+          fieldType: field.type,
+          sources: [field.key, field.label].filter(Boolean),
+          ...(Array.isArray(field?.options) && field.options.length > 0
+            ? {
+                options: field.options.map((option) => ({
+                  label: String(option?.label || option?.value || '').trim(),
+                  value: String(option?.value || option?.label || '').trim(),
+                })).filter((option) => option.label && option.value),
+              }
+            : {}),
+          target: {
+            label: field.label,
+            ...(typeof field?.selector === 'string' && field.selector.trim()
+              ? { selector: field.selector.trim() }
+              : {}),
+            ...(typeof field?.id === 'string' && field.id.trim()
+              ? { id: field.id.trim() }
+              : {}),
+            ...(typeof field?.name === 'string' && field.name.trim()
+              ? { name: field.name.trim() }
+              : {}),
+            ...(typeof field?.placeholder === 'string' && field.placeholder.trim()
+              ? { placeholder: field.placeholder.trim() }
+              : {}),
+          },
+        })),
+      fileMappings: fields
+        .filter((field) => String(field?.type || '').trim().toLowerCase() === 'file')
+        .map((field) => ({
+          fieldKey: field.key,
+          target: {
+            label: field.label,
+            ...(typeof field?.selector === 'string' && field.selector.trim()
+              ? { selector: field.selector.trim() }
+              : {}),
+            ...(typeof field?.id === 'string' && field.id.trim()
+              ? { id: field.id.trim() }
+              : {}),
+            ...(typeof field?.name === 'string' && field.name.trim()
+              ? { name: field.name.trim() }
+              : {}),
+            ...(typeof field?.requestFieldName === 'string' && field.requestFieldName.trim()
+              ? { name: field.requestFieldName.trim() }
+              : {}),
+            ...(typeof field?.placeholder === 'string' && field.placeholder.trim()
+              ? { placeholder: field.placeholder.trim() }
+              : {}),
+          },
+        })),
+      trigger: {
+        text: triggerLabel,
+        exact: true,
+      },
+      output: {
+        captureKey: 'submitCapture',
+        captureCandidatesKey: 'submitCaptureCandidates',
+        captureEventsKey: 'submitCaptureEvents',
+        fieldsKey: 'submitFields',
+        csrfKey: 'csrfToken',
+        filledFieldsKey: 'filledFields',
+        captureEventCountKey: 'captureEventCount',
+        bodyModeKey: 'submitBodyMode',
+        originKey: 'submitOrigin',
+        attachmentFieldMapKey: 'attachmentFieldMap',
+        headersKey: 'submitRequestHeaders',
+        rawBodyKey: 'submitRawBody',
+      },
+    },
+  };
+}
+
+function inferLastDirectLinkTriggerLabel(flow: PageFlowDefinition) {
+  const preflightSteps = Array.isArray(flow?.runtime?.preflight?.steps)
+    ? flow.runtime.preflight.steps as PageStepDefinition[]
+    : [];
+  const captureStep = [...preflightSteps].reverse().find((step) => String(step?.builtin || '').trim() === 'capture_form_submit');
+  return String(captureStep?.options?.trigger?.text || '').trim() || undefined;
+}
+
+function inferDirectLinkJumpUrlTemplate(input: {
+  platform: Record<string, any>;
+  submitSteps: PageStepDefinition[];
+  preflightSteps: PageStepDefinition[];
+}) {
+  const businessOrigin = tryGetUrlOrigin(
+    input.platform.businessBaseUrl,
+    input.platform.targetBaseUrl,
+    input.platform.targetSystem,
+  );
+  const entryUrl = String(input.platform.entryUrl || '').trim();
+  const stepUrls = collectDirectLinkStepUrls([
+    ...input.submitSteps,
+    ...input.preflightSteps,
+  ]);
+
+  if (stepUrls.length === 0) {
+    return undefined;
+  }
+
+  if (businessOrigin) {
+    const matchedBusinessUrl = [...stepUrls]
+      .reverse()
+      .find((value) => safeSameOrigin(value, businessOrigin));
+    if (matchedBusinessUrl) {
+      return matchedBusinessUrl;
+    }
+  }
+
+  const matchedBusinessPath = [...stepUrls]
+    .reverse()
+    .find((value) => {
+      const normalized = normalizeDirectLinkStepUrl(value);
+      if (!normalized) {
+        return false;
+      }
+      if (entryUrl && normalized === entryUrl) {
+        return false;
+      }
+      return !safeSameOrigin(normalized, entryUrl);
+    });
+  if (matchedBusinessPath) {
+    return matchedBusinessPath;
+  }
+
+  return stepUrls[stepUrls.length - 1];
+}
+
+function collectDirectLinkStepUrls(steps: PageStepDefinition[]) {
+  return steps
+    .filter((step) => String(step?.type || '').trim().toLowerCase() === 'goto')
+    .map((step) => normalizeDirectLinkStepUrl(step?.value))
+    .filter((value): value is string => Boolean(value));
+}
+
+function normalizeDirectLinkStepUrl(value: unknown) {
+  const raw = String(value || '').trim();
+  if (!/^https?:\/\//i.test(raw)) {
+    return undefined;
+  }
+  return raw;
+}
+
+function tryGetUrlOrigin(...values: unknown[]) {
+  for (const value of values) {
+    const raw = String(value || '').trim();
+    if (!raw) {
+      continue;
+    }
+    try {
+      return new URL(raw).origin;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+function safeSameOrigin(left: string, right: string) {
+  if (!left || !right) {
+    return false;
+  }
+  try {
+    return new URL(left).origin === new URL(right).origin;
+  } catch {
+    return left === right;
+  }
+}
+
+function inferDirectLinkCompletionKind(
+  submitSteps: PageStepDefinition[],
+  preflightSteps: PageStepDefinition[],
+): 'draft' | 'submitted' {
+  const clickLabels = [...submitSteps, ...preflightSteps]
+    .filter((step) => String(step?.type || '').trim().toLowerCase() === 'click')
+    .map((step) => String(step?.target?.label || step?.target?.value || step?.value || '').trim())
+    .filter(Boolean);
+  const triggerLabel = clickLabels[clickLabels.length - 1] || inferLastDirectLinkTriggerLabel({
+    processCode: '',
+    processName: '',
+    runtime: { preflight: { steps: preflightSteps } },
+  }) || '';
+  return /保存|草稿|待发/u.test(triggerLabel) ? 'draft' : 'submitted';
+}
+
+function normalizeBrowserProvider(value: unknown): 'playwright' | 'stub' | undefined {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'playwright' || normalized === 'stub') {
+    return normalized;
+  }
+  return undefined;
+}
+
+function normalizeSnapshotMode(value: unknown): 'structured-text' | undefined {
+  return String(value || '').trim().toLowerCase() === 'structured-text'
+    ? 'structured-text'
+    : undefined;
+}
+
+function normalizeSuccessMode(value: unknown): 'submissionId' | 'http2xx' | undefined {
+  const normalized = String(value || '').trim();
+  if (normalized === 'submissionId' || normalized === 'http2xx') {
+    return normalized;
+  }
+  return undefined;
+}
+
+function normalizeCompletionKind(value: unknown): 'draft' | 'submitted' | undefined {
+  const normalized = String(value || '').trim();
+  if (normalized === 'draft' || normalized === 'submitted') {
+    return normalized;
+  }
+  return undefined;
+}
+
 function normalizeProcessRuntimeManifest(input: unknown): ProcessRuntimeManifest | null {
   const raw = asRecord(input);
   const capabilities = asRecord(raw.capabilities);
-  const definition = parseRpaFlowDefinitions(raw.definition ? [raw.definition] : [])[0];
+  const definition = parsePageFlowDefinitions(raw.definition ? [raw.definition] : [])[0];
   const endpoints = normalizeProcessRuntimeEndpoints(raw.endpoints);
   const manifest = buildProcessRuntimeManifest({
     submitPaths: capabilities.submit,
@@ -904,7 +1891,7 @@ function normalizeProcessRuntimeManifest(input: unknown): ProcessRuntimeManifest
 
 function buildLegacyProcessRuntimeManifest(uiHints: Record<string, unknown>): ProcessRuntimeManifest | null {
   const executionModes = asRecord(uiHints.executionModes);
-  const definition = parseRpaFlowDefinitions(uiHints.rpaDefinition ? [uiHints.rpaDefinition] : [])[0];
+  const definition = parsePageFlowDefinitions(uiHints.pageFlowDefinition ? [uiHints.pageFlowDefinition] : [])[0];
   const endpoints = normalizeProcessRuntimeEndpoints(uiHints.endpoints);
   const manifest = buildProcessRuntimeManifest({
     submitPaths: normalizeLegacyRuntimePaths(executionModes.submit),
@@ -1004,7 +1991,7 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function isRpaFlowDefinition(value: unknown): value is RpaFlowDefinition {
+function isPageFlowDefinition(value: unknown): value is PageFlowDefinition {
   if (!value || typeof value !== 'object') {
     return false;
   }

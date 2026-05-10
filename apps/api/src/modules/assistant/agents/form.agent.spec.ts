@@ -258,27 +258,27 @@ describe('FormAgent', () => {
     const schema = {
       fields: [
         {
-          key: 'seal_attachment',
-          label: '用印附件',
+          key: 'supporting_files',
+          label: '附件材料',
           type: 'file',
           required: true,
-          description: '请上传需要盖章的完整材料',
-          example: '盖章申请表.pdf',
+          description: '请上传本次办理所需的完整材料',
+          example: '申请材料.pdf',
           multiple: true,
         },
       ],
     };
 
-    const result = await agent.extractFields('expense_submit', schema, '我要申请用印');
+    const result = await agent.extractFields('generic_submit', schema, '我要办理一个申请');
 
     expect(result.missingFields).toHaveLength(1);
     expect(result.missingFields[0]).toMatchObject({
-      key: 'seal_attachment',
-      description: '请上传需要盖章的完整材料',
-      example: '盖章申请表.pdf',
+      key: 'supporting_files',
+      description: '请上传本次办理所需的完整材料',
+      example: '申请材料.pdf',
       multiple: true,
     });
-    expect(result.missingFields[0].question).toContain('还需要上传用印附件');
+    expect(result.missingFields[0].question).toContain('还需要上传附件材料');
     expect(result.missingFields[0].question).toContain('支持上传多份文件');
     expect(result.missingFields[0].question).not.toContain('说明：');
     expect(result.missingFields[0].question).not.toContain('示例：');
@@ -288,12 +288,12 @@ describe('FormAgent', () => {
     const schema = {
       fields: [
         {
-          key: 'seal_types',
-          label: '用印类型',
+          key: 'choice_values',
+          label: '选项组',
           type: 'select',
           required: true,
           multiple: true,
-          options: ['党委公章', '学校公章', '书记签名章'],
+          options: ['选项甲', '选项乙', '选项丙'],
         },
       ],
     };
@@ -302,23 +302,23 @@ describe('FormAgent', () => {
       chat: jest.fn().mockResolvedValue({
         content: JSON.stringify({
           modifiedFields: {
-            seal_types: '党委公章、学校公章',
+            choice_values: '选项甲、选项乙',
           },
         }),
       }),
     };
 
     const result = await agent.extractModifications(
-      'seal_apply',
+      'generic_apply',
       schema,
-      '把用印类型改成党委公章、学校公章',
+      '把选项组改成选项甲、选项乙',
       {
-        seal_types: ['党委公章'],
+        choice_values: ['选项甲'],
       },
     );
 
-    expect(result.modifiedFields.seal_types).toEqual(['党委公章', '学校公章']);
-    expect(agent.normalizeDirectFieldValue('seal_apply', schema, 'seal_types', '党委公章、学校公章')).toEqual(['党委公章', '学校公章']);
+    expect(result.modifiedFields.choice_values).toEqual(['选项甲', '选项乙']);
+    expect(agent.normalizeDirectFieldValue('generic_apply', schema, 'choice_values', '选项甲、选项乙')).toEqual(['选项甲', '选项乙']);
   });
 
   it('does not use regex fallback for option modifications when llm is unavailable', async () => {
@@ -361,16 +361,16 @@ describe('FormAgent', () => {
     const schema = {
       fields: [
         {
-          key: 'seal_types',
-          label: '用印类型',
+          key: 'choice_values',
+          label: '选项组',
           type: 'select',
           required: true,
-          options: ['党委公章', '学校公章', '书记签名章'],
+          options: ['选项甲', '选项乙', '选项丙'],
         },
       ],
     };
 
-    expect(agent.normalizeDirectFieldValue('seal_apply', schema, 'seal_types', '公章')).toBeUndefined();
+    expect(agent.normalizeDirectFieldValue('generic_apply', schema, 'choice_values', '第一个')).toBeUndefined();
   });
 
   it('includes options in missing-field prompts and metadata for option-like fields', async () => {
@@ -381,42 +381,42 @@ describe('FormAgent', () => {
     const schema = {
       fields: [
         {
-          key: 'seal_types',
-          label: '用印类型',
+          key: 'choice_values',
+          label: '选项组',
           type: 'checkbox',
           required: true,
           multiple: true,
-          options: ['党委公章', '学校公章', '书记签名章'],
+          options: ['选项甲', '选项乙', '选项丙'],
         },
       ],
     };
 
-    const result = await agent.extractFields('seal_apply', schema, '我要申请用印');
+    const result = await agent.extractFields('generic_apply', schema, '我要办理一个申请');
 
     expect(result.missingFields).toHaveLength(1);
     expect(result.missingFields[0]).toMatchObject({
-      key: 'seal_types',
+      key: 'choice_values',
       type: 'checkbox',
       multiple: true,
       options: [
-        { label: '党委公章', value: '党委公章' },
-        { label: '学校公章', value: '学校公章' },
-        { label: '书记签名章', value: '书记签名章' },
+        { label: '选项甲', value: '选项甲' },
+        { label: '选项乙', value: '选项乙' },
+        { label: '选项丙', value: '选项丙' },
       ],
     });
-    expect(result.missingFields[0].question).toContain('可选项有：党委公章、学校公章、书记签名章');
+    expect(result.missingFields[0].question).toContain('可选项有：选项甲、选项乙、选项丙');
   });
 
   it('does not treat a process name mention as a field value when llm follows conservative extraction', async () => {
     const schema = {
       fields: [
         {
-          key: 'seal_types',
-          label: '用印类型',
+          key: 'choice_values',
+          label: '选项组',
           type: 'checkbox',
           required: true,
           multiple: true,
-          options: ['党委公章', '学校公章', '书记签名章'],
+          options: ['选项甲', '选项乙', '选项丙'],
         },
         {
           key: 'file_summary',
@@ -432,7 +432,7 @@ describe('FormAgent', () => {
         content: JSON.stringify({
           extractedFields: {},
           missingFieldQuestions: {
-            seal_types: '请问您需要哪些用印类型？',
+            choice_values: '请问您需要哪些选项？',
             file_summary: '请提供文件类型、名称及份数。',
           },
         }),
@@ -440,14 +440,14 @@ describe('FormAgent', () => {
     };
 
     const result = await agent.extractFields(
-      'seal_apply',
+      'generic_apply',
       schema,
-      '我要办理西安工程大学用印申请单',
+      '我要办理通用选项申请',
     );
 
     expect(result.extractedFields).toEqual({});
     expect(result.missingFields.map((field) => field.key)).toEqual([
-      'seal_types',
+      'choice_values',
       'file_summary',
     ]);
   });

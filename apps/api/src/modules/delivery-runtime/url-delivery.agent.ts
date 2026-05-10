@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import {
   getProcessRuntimeDefinition,
   getProcessRuntimePaths,
+  hasPageFlowNetworkRequest,
+  isDirectLinkPageFlowDefinition,
   type DeliveryPath,
   URL_DELIVERY_PATH,
   VISION_DELIVERY_PATH,
@@ -35,8 +37,9 @@ export class UrlDeliveryAgent implements DeliveryAgent {
       userId: input.userId,
       uiHints: input.uiHints,
     });
+    const pageFlow = prepared.pageFlow;
 
-    if (!prepared.rpaFlow || !this.hasUrlCapability(prepared.rpaFlow.rpaDefinition, input.uiHints, 'submit')) {
+    if (!pageFlow || !this.hasUrlCapability(pageFlow.definition, input.uiHints, 'submit')) {
       return {
         submitResult: {
           success: false,
@@ -93,8 +96,9 @@ export class UrlDeliveryAgent implements DeliveryAgent {
       userId: input.userId,
       uiHints: input.uiHints,
     });
+    const pageFlow = prepared.pageFlow;
 
-    if (!prepared.rpaFlow || !this.hasUrlCapability(prepared.rpaFlow.rpaDefinition, input.uiHints, 'queryStatus')) {
+    if (!pageFlow || !this.hasUrlCapability(pageFlow.definition, input.uiHints, 'queryStatus')) {
       return {
         statusResult: {
           status: 'error',
@@ -155,26 +159,10 @@ export class UrlDeliveryAgent implements DeliveryAgent {
   }
 
   private isDirectLinkDefinition(definition: Record<string, any> | undefined) {
-    if (!definition || typeof definition !== 'object') {
-      return false;
-    }
-
-    const metadata = definition.metadata && typeof definition.metadata === 'object'
-      ? definition.metadata as Record<string, any>
-      : {};
-    const accessMode = String(definition.accessMode || metadata.accessMode || '').trim().toLowerCase();
-    const sourceType = String(definition.sourceType || metadata.sourceType || '').trim().toLowerCase();
-
-    return accessMode === 'direct_link' || sourceType === 'direct_link';
+    return isDirectLinkPageFlowDefinition(definition);
   }
 
   private hasNetworkRequest(value: unknown) {
-    return Boolean(
-      value
-      && typeof value === 'object'
-      && !Array.isArray(value)
-      && typeof (value as Record<string, any>).url === 'string'
-      && (value as Record<string, any>).url.trim(),
-    );
+    return hasPageFlowNetworkRequest(value);
   }
 }

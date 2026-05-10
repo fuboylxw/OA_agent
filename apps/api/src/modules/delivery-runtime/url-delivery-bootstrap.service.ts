@@ -5,6 +5,7 @@ import { PlatformTicketBroker } from '../adapter-runtime/platform-ticket-broker'
 import { OaBackendLoginService } from '../adapter-runtime/oa-backend-login.service';
 import type { UrlDeliveryExecutionContext } from './delivery-bootstrap.types';
 import { UrlPortalSsoBridgeService } from './url-portal-sso-bridge.service';
+import { resolveInlineLoadedPageFlow } from './inline-page-flow.util';
 
 @Injectable()
 export class UrlDeliveryBootstrapService {
@@ -30,17 +31,24 @@ export class UrlDeliveryBootstrapService {
       tenantId: input.tenantId,
       userId: input.userId,
     });
-    const [loadedRpaFlow] = await this.adapterRuntimeService.loadRpaFlowsForConnector(
-      input.connectorId,
-      [{ flowCode: input.processCode, flowName: input.processName }],
-    );
-    const rpaFlow = loadedRpaFlow?.rpaDefinition
+    const inlinePageFlow = resolveInlineLoadedPageFlow({
+      processCode: input.processCode,
+      processName: input.processName,
+      uiHints: input.uiHints,
+    });
+    const [loadedPageFlow] = inlinePageFlow
+      ? [inlinePageFlow]
+      : await this.adapterRuntimeService.loadPageFlowsForConnector(
+        input.connectorId,
+        [{ flowCode: input.processCode, flowName: input.processName }],
+      );
+    const pageFlow = loadedPageFlow?.definition
       ? {
-          ...loadedRpaFlow,
-          rpaDefinition: this.enrichFlowDefinitionForExecution(loadedRpaFlow.rpaDefinition, authConfig),
+          ...loadedPageFlow,
+          definition: this.enrichFlowDefinitionForExecution(loadedPageFlow.definition, authConfig),
         }
-      : loadedRpaFlow;
-    const definition = rpaFlow?.rpaDefinition;
+      : loadedPageFlow;
+    const definition = pageFlow?.definition;
     authConfig = await this.refreshBackendLoginIfNeeded({
       connector,
       authConfig,
@@ -56,7 +64,7 @@ export class UrlDeliveryBootstrapService {
           authConfig,
           flow: definition,
         })
-      : { metadata: { source: 'missing_rpa_flow' } };
+      : { metadata: { source: 'missing_page_flow' } };
     const bridgeResult = definition
       ? await this.urlPortalSsoBridgeService.resolve({
           connectorId: input.connectorId,
@@ -76,7 +84,7 @@ export class UrlDeliveryBootstrapService {
       path: URL_DELIVERY_PATH,
       action: input.action,
       authConfig: bridgeResult.authConfig,
-      rpaFlow,
+      pageFlow,
       ticket: bridgeResult.ticket,
       runtime: {
         ...(definition?.runtime || {}),

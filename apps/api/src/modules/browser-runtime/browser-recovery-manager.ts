@@ -1,5 +1,5 @@
-import type { BrowserPageSnapshot, RpaStepDefinition } from '@uniflow/shared-types';
-import type { RpaRecoveryAttempt } from '../adapter-runtime/rpa-executor';
+import type { BrowserPageSnapshot, PageStepDefinition } from '@uniflow/shared-types';
+import type { PageFlowRecoveryAttempt } from '../adapter-runtime/page-flow-executor';
 import { ElementRefCache } from './element-ref-cache';
 import { PageSnapshotGenerator } from './page-snapshot-generator';
 import type { BrowserSessionRecord, BrowserTabRecord } from './browser-runtime.types';
@@ -14,10 +14,10 @@ export class BrowserRecoveryManager {
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
     stepIndex: number,
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     reason: string,
   ): {
-    attempt: RpaRecoveryAttempt;
+    attempt: PageFlowRecoveryAttempt;
     snapshot: BrowserPageSnapshot;
     recoveredElement?: ReturnType<ElementRefCache['resolveElement']>;
   } {

@@ -1,12 +1,12 @@
-import type { RpaActionDefinition, RpaFlowDefinition, RpaStepDefinition } from '@uniflow/shared-types';
-import type { RpaExecutionInput, RpaExecutionResult, RpaExecutor } from './rpa-executor';
+import type { PageActionDefinition, PageFlowDefinition, PageStepDefinition } from '@uniflow/shared-types';
+import type { PageFlowExecutionInput, PageFlowExecutionResult, PageFlowExecutor } from './page-flow-executor';
 import {
   detectAuthCredentialFieldKind,
   resolveAuthCredentialValue,
 } from '../common/auth-field.util';
 
-export class LocalRpaExecutor implements RpaExecutor {
-  async execute(input: RpaExecutionInput): Promise<RpaExecutionResult> {
+export class LocalPageFlowExecutor implements PageFlowExecutor {
+  async execute(input: PageFlowExecutionInput): Promise<PageFlowExecutionResult> {
     const actionDefinition = this.getActionDefinition(input.flow, input.action);
     const executedSteps = (actionDefinition?.steps || []).map((step, index) =>
       this.toExecutedStep(step, index, input.payload),
@@ -20,6 +20,7 @@ export class LocalRpaExecutor implements RpaExecutor {
         status: 'submitted',
         message: `${input.flow.processName} submitted through local RPA executor`,
         executedSteps,
+        extractedValues: {},
         jumpUrl: input.ticket.jumpUrl,
         ticketIssued: !!input.ticket.ticket,
         ticketMetadata: input.ticket.metadata,
@@ -44,6 +45,7 @@ export class LocalRpaExecutor implements RpaExecutor {
         comment: `Derived from local simulation for ${input.payload.submissionId || 'unknown submission'}`,
       }],
       executedSteps,
+      extractedValues: {},
       jumpUrl: input.ticket.jumpUrl,
       ticketIssued: !!input.ticket.ticket,
       ticketMetadata: input.ticket.metadata,
@@ -56,14 +58,14 @@ export class LocalRpaExecutor implements RpaExecutor {
     };
   }
 
-  private getActionDefinition(flow: RpaFlowDefinition, action: 'submit' | 'queryStatus'): RpaActionDefinition | undefined {
+  private getActionDefinition(flow: PageFlowDefinition, action: 'submit' | 'queryStatus'): PageActionDefinition | undefined {
     if (action === 'submit') {
       return flow.actions?.submit;
     }
     return flow.actions?.queryStatus;
   }
 
-  private toExecutedStep(step: RpaStepDefinition, index: number, payload: Record<string, any>) {
+  private toExecutedStep(step: PageStepDefinition, index: number, payload: Record<string, any>) {
     const authKind = step.fieldKey
       ? detectAuthCredentialFieldKind({
           key: step.fieldKey,

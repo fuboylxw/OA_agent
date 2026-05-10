@@ -1,12 +1,13 @@
-import path from 'node:path';
-import fs from 'node:fs';
-import https from 'node:https';
-import crypto from 'node:crypto';
+import * as path from 'node:path';
+import * as fs from 'node:fs';
+import * as https from 'node:https';
+import * as crypto from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 import { chromium } from 'playwright';
 import { sm2 } from 'sm-crypto';
-import { parseRpaFlowDefinitions, type RpaFlowDefinition } from '@uniflow/shared-types';
+import type { PageFlowDefinition } from '@uniflow/shared-types';
 import { BrowserTaskRuntime } from '../src/modules/browser-runtime/browser-task-runtime';
+import { loadPageFlowDefinition } from './shared-page-flow-loader';
 
 type BrowserCookie = {
   name: string;
@@ -201,42 +202,7 @@ async function captureSsoUrl(page: any, portalUrl: string, oaInfoUrl?: string) {
   return bridgePromise;
 }
 
-async function loadFlow(prisma: PrismaClient, connectorId: string, processCode: string) {
-  const template = await prisma.processTemplate.findFirst({
-    where: {
-      connectorId,
-      processCode,
-      status: 'published',
-    },
-    select: {
-      id: true,
-      processCode: true,
-      processName: true,
-      uiHints: true,
-    },
-    orderBy: [
-      { version: 'desc' },
-      { updatedAt: 'desc' },
-    ],
-  });
-
-  if (!template) {
-    throw new Error(`No published template found for ${processCode}`);
-  }
-
-  const uiHints = (template.uiHints as Record<string, any> | null) || {};
-  const flow = parseRpaFlowDefinitions(uiHints.rpaDefinition ? [uiHints.rpaDefinition] : [])[0];
-  if (!flow) {
-    throw new Error(`Template ${template.id} does not contain a valid rpaDefinition`);
-  }
-
-  return {
-    templateId: template.id,
-    flow,
-  };
-}
-
-function resolveTargetTourl(flow: RpaFlowDefinition) {
+function resolveTargetTourl(flow: PageFlowDefinition) {
   const explicit = String(flow.platform?.portalSsoBridge?.targetPathTemplate || '').trim();
   if (explicit) {
     return explicit;
@@ -316,11 +282,20 @@ async function main() {
   loadRootEnv();
   const connectorId = getArg('--connector-id', '234a8eaa-9297-4c69-a9f5-29fb8e23dd5e');
   const processCode = getArg('--process-code', 'leave_request');
+  const processName = getArg('--process-name', '');
+  const bootstrapJobId = getArg('--bootstrap-job-id', '');
+  const artifactKey = getArg('--artifact-key', '');
   const account = getArg('--account', 'cloudcam');
   const prisma = new PrismaClient();
 
   try {
-    const loaded = await loadFlow(prisma, String(connectorId), String(processCode));
+    const loaded = await loadPageFlowDefinition(prisma, {
+      connectorId: String(connectorId || ''),
+      processCode: String(processCode || ''),
+      processName: String(processName || ''),
+      bootstrapJobId: String(bootstrapJobId || ''),
+      artifactKey: String(artifactKey || ''),
+    });
     const flow = loaded.flow;
     const portalUrl = getArg(
       '--portal-url',
@@ -385,9 +360,13 @@ async function main() {
     fs.mkdirSync(outputDir, { recursive: true });
     const outputPath = path.join(outputDir, `verify-xpu-leave-preflight-runtime-${Date.now()}.json`);
     const output = {
+      source: loaded.source,
       templateId: loaded.templateId,
+      artifactId: loaded.artifactId,
+      artifactKey: loaded.artifactKey,
+      bootstrapJobId: loaded.bootstrapJobId,
       connectorId,
-      processCode,
+      processCode: loaded.processCode,
       account,
       portalUrl,
       oaInfoUrl,

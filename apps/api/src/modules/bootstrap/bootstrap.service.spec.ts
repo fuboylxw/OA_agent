@@ -1,11 +1,14 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { Queue } from 'bull';
 import axios from 'axios';
 import { PrismaService } from '../common/prisma.service';
+import { BootstrapRecoveryService } from './bootstrap-recovery.service';
 import { BootstrapService } from './bootstrap.service';
 import { TextGuideLlmParserService } from './text-guide-llm-parser.service';
 import { WorkerAvailabilityService } from './worker-availability.service';
-import { buildPageAutomationFlowBundle } from '../process-library/process-library-authoring.util';
+import {
+  buildPageAutomationFlowBundle,
+  buildPageAutomationFlowBundleFromStructuredGuideDocument,
+} from '../process-library/process-library-authoring.util';
 
 jest.mock('axios');
 
@@ -13,9 +16,9 @@ describe('BootstrapService', () => {
   let service: BootstrapService;
   let prisma: PrismaService;
 
-  const mockQueue = {
-    add: jest.fn(),
-  } as unknown as Queue;
+  const mockBootstrapRecoveryService = {
+    enqueueBootstrapJob: jest.fn(),
+  };
 
   const mockWorkerAvailabilityService = {
     assertBootstrapWorkerAvailable: jest.fn(),
@@ -28,33 +31,39 @@ describe('BootstrapService', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     mockTextGuideLlmParserService.parse.mockResolvedValue(null);
+    mockBootstrapRecoveryService.enqueueBootstrapJob.mockResolvedValue(undefined);
+
+    const prismaMock = {
+      connector: {
+        findFirst: jest.fn(),
+        delete: jest.fn(),
+      },
+      bootstrapJob: {
+        create: jest.fn(),
+        findFirst: jest.fn(),
+        findUnique: jest.fn(),
+        findMany: jest.fn(),
+        update: jest.fn(),
+        delete: jest.fn(),
+      },
+      bootstrapSource: {
+        create: jest.fn(),
+      },
+      bootstrapReport: {
+        findFirst: jest.fn(),
+      },
+      bootstrapRepairAttempt: {
+        deleteMany: jest.fn(),
+      },
+    };
+    (prismaMock as any).$transaction = jest.fn(async (callback: any) => callback(prismaMock));
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         BootstrapService,
         {
           provide: PrismaService,
-          useValue: {
-            connector: {
-              findFirst: jest.fn(),
-            },
-            bootstrapJob: {
-              create: jest.fn(),
-              findFirst: jest.fn(),
-              findUnique: jest.fn(),
-              findMany: jest.fn(),
-              update: jest.fn(),
-            },
-            bootstrapSource: {
-              create: jest.fn(),
-            },
-            bootstrapReport: {
-              findFirst: jest.fn(),
-            },
-            bootstrapRepairAttempt: {
-              deleteMany: jest.fn(),
-            },
-          },
+          useValue: prismaMock,
         },
         {
           provide: WorkerAvailabilityService,
@@ -65,8 +74,8 @@ describe('BootstrapService', () => {
           useValue: mockTextGuideLlmParserService,
         },
         {
-          provide: 'BullQueue_bootstrap',
-          useValue: mockQueue,
+          provide: BootstrapRecoveryService,
+          useValue: mockBootstrapRecoveryService,
         },
       ],
     }).compile();
@@ -74,6 +83,30 @@ describe('BootstrapService', () => {
     service = module.get<BootstrapService>(BootstrapService);
     prisma = module.get<PrismaService>(PrismaService);
   });
+
+  const getCreatedSource = (sourceType: string) => (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
+    ([call]) => call.data?.sourceType === sourceType,
+  )?.[0];
+
+  const compileStructuredSource = (input: {
+    accessMode: 'text_guide' | 'direct_link';
+    connectorBaseUrl?: string;
+    processName?: string;
+  }): any => {
+    const createdSource = getCreatedSource('page_source_structured');
+    expect(createdSource).toBeDefined();
+    const parsedContent = JSON.parse(createdSource.data.sourceContent);
+    if (Array.isArray(parsedContent?.flows) && parsedContent.flows.some((flow: any) => flow?.runtime || flow?.actions)) {
+      return parsedContent;
+    }
+    return buildPageAutomationFlowBundleFromStructuredGuideDocument({
+      parsedDocument: parsedContent,
+      accessMode: input.accessMode,
+      connectorBaseUrl: input.connectorBaseUrl,
+      platformConfig: createdSource.data?.metadata?.platformConfig || undefined,
+      processName: input.processName,
+    }) as any;
+  };
 
   it('should be defined', () => {
     expect(service).toBeDefined();
@@ -110,12 +143,36 @@ describe('BootstrapService', () => {
         queueJobId: 'queue-job-id',
       });
       expect(prisma.bootstrapJob.create).toHaveBeenCalled();
-      expect(prisma.bootstrapJob.update).toHaveBeenCalled();
-      expect(mockQueue.add).toHaveBeenCalledWith(
-        'process',
-        expect.objectContaining({ jobId: mockJob.id, queueJobId: expect.any(String) }),
-        expect.objectContaining({ jobId: expect.any(String) }),
-      );
+      expect(mockBootstrapRecoveryService.enqueueBootstrapJob).toHaveBeenCalledWith(mockJob.id, 'CREATED');
+    });
+
+    it('persists the bootstrap initiator userId when provided', async () => {
+      const mockJob = {
+        id: 'job-with-user',
+        tenantId: 'default-tenant',
+        status: 'CREATED',
+      };
+
+      jest.spyOn(prisma.bootstrapJob, 'create').mockResolvedValue(mockJob as any);
+      jest.spyOn(prisma.bootstrapJob, 'findUnique').mockResolvedValue({
+        ...mockJob,
+        queueJobId: 'queue-job-id',
+      } as any);
+
+      await service.createJob({
+        tenantId: 'default-tenant',
+        createdByUserId: 'user-1',
+        accessMode: 'direct_link',
+        oaUrl: 'https://oa.example.com',
+        identityScope: 'both',
+        pageFlowContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
+      });
+
+      expect(prisma.bootstrapJob.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          createdByUserId: 'user-1',
+        }),
+      }));
     });
 
     it('creates a direct-link bootstrap job with page flow content only', async () => {
@@ -136,7 +193,7 @@ describe('BootstrapService', () => {
         accessMode: 'direct_link',
         oaUrl: 'https://oa.example.com',
         identityScope: 'both',
-        rpaFlowContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
+        pageFlowContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
         platformConfig: {
           entryUrl: 'https://portal.example.com/sso',
           targetSystem: 'expense-oa',
@@ -150,28 +207,17 @@ describe('BootstrapService', () => {
       expect(prisma.bootstrapSource.create).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({
           bootstrapJobId: mockJob.id,
-          sourceType: 'manual_rpa',
-          sourceContent: expect.any(String),
+          sourceType: 'page_source_raw',
+          sourceContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
           metadata: expect.objectContaining({
             accessMode: 'direct_link',
-            sourceType: 'direct_link',
+            bootstrapMode: 'page_flow_only',
           }),
         }),
       }));
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const normalizedFlow = JSON.parse(createdSource.data.sourceContent);
-      expect(normalizedFlow.flows[0]).toEqual(expect.objectContaining({
-        accessMode: 'direct_link',
-        sourceType: 'direct_link',
-        runtime: expect.objectContaining({
-          networkSubmit: expect.objectContaining({
-            url: '{{preflight.submitCapture.action}}',
-          }),
-        }),
-      }));
-      expect(normalizedFlow.flows[0].actions).toBeUndefined();
+      expect((prisma.bootstrapSource.create as jest.Mock).mock.calls.some(
+        ([call]) => ['manual_page_flow', 'page_flow_bundle'].includes(call.data?.sourceType),
+      )).toBe(false);
     });
 
     it('binds the bootstrap job to an existing source system when connectorId is provided', async () => {
@@ -189,7 +235,7 @@ describe('BootstrapService', () => {
         authConfig: {
           authType: 'oauth2',
           accessMode: 'direct_link',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           delegatedAuth: {
             enabled: true,
             mode: 'mock',
@@ -208,7 +254,7 @@ describe('BootstrapService', () => {
         authConfig: {
           authType: 'oauth2',
           accessMode: 'direct_link',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           delegatedAuth: {
             enabled: true,
             mode: 'mock',
@@ -221,7 +267,7 @@ describe('BootstrapService', () => {
         tenantId: 'default-tenant',
         connectorId: 'connector-1',
         accessMode: 'direct_link',
-        rpaFlowContent: JSON.stringify({
+        pageFlowContent: JSON.stringify({
           flows: [{
             processCode: 'expense_submit',
             processName: 'Expense Submit',
@@ -259,7 +305,7 @@ describe('BootstrapService', () => {
           authConfig: expect.objectContaining({
             authType: 'oauth2',
             accessMode: 'direct_link',
-            bootstrapMode: 'rpa_only',
+            bootstrapMode: 'page_flow_only',
             delegatedAuth: {
               enabled: true,
               mode: 'mock',
@@ -278,10 +324,10 @@ describe('BootstrapService', () => {
       expect(prisma.bootstrapSource.create).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({
           bootstrapJobId: mockJob.id,
-          sourceType: 'manual_rpa',
+          sourceType: 'page_source_raw',
           metadata: expect.objectContaining({
             accessMode: 'direct_link',
-            sourceType: 'direct_link',
+            bootstrapMode: 'page_flow_only',
           }),
         }),
       }));
@@ -294,7 +340,7 @@ describe('BootstrapService', () => {
         authConfig: expect.objectContaining({
           authType: 'oauth2',
           accessMode: 'direct_link',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           delegatedAuth: {
             enabled: true,
             mode: 'mock',
@@ -318,7 +364,7 @@ describe('BootstrapService', () => {
         authConfig: {
           authType: 'oauth2',
           accessMode: 'direct_link',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           accessToken: 'secret-access-token',
           delegatedAuth: {
             enabled: true,
@@ -352,7 +398,7 @@ describe('BootstrapService', () => {
           entryUrl: 'https://portal.example.com/sso',
           serviceToken: 'secret-service-token',
         },
-        rpaFlowContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
+        pageFlowContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
       });
 
       expect(prisma.bootstrapJob.create).toHaveBeenCalledWith(expect.objectContaining({
@@ -360,7 +406,7 @@ describe('BootstrapService', () => {
           authConfig: expect.objectContaining({
             authType: 'oauth2',
             accessMode: 'direct_link',
-            bootstrapMode: 'rpa_only',
+            bootstrapMode: 'page_flow_only',
             delegatedAuth: {
               enabled: true,
               mode: 'mock',
@@ -380,7 +426,7 @@ describe('BootstrapService', () => {
         authConfig: {
           authType: 'oauth2',
           accessMode: 'direct_link',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           delegatedAuth: {
             enabled: true,
             mode: 'mock',
@@ -402,11 +448,11 @@ describe('BootstrapService', () => {
         accessMode: 'direct_link',
         oaUrl: 'https://oa.example.com',
         identityScope: 'both',
-        rpaFlowContent: '{"flows":[{"name":"missing-process-code"}]}',
+        pageFlowContent: '{"flows":[{"name":"missing-process-code"}]}',
       })).rejects.toThrow('页面流程内容无效，无法识别可执行步骤');
 
       expect(prisma.bootstrapJob.create).not.toHaveBeenCalled();
-      expect(mockQueue.add).not.toHaveBeenCalled();
+      expect(mockBootstrapRecoveryService.enqueueBootstrapJob).not.toHaveBeenCalled();
     });
 
     it('accepts structured text-guide templates and converts them into generated page flows', async () => {
@@ -428,7 +474,7 @@ describe('BootstrapService', () => {
         name: '请假申请',
         oaUrl: 'https://portal.example.com',
         identityScope: 'student',
-        rpaFlowContent: [
+        pageFlowContent: [
           '流程: 请假申请',
           '流程编码: leave_request',
           '用户办理时需要补充的信息:',
@@ -451,19 +497,19 @@ describe('BootstrapService', () => {
 
       expect(prisma.bootstrapSource.create).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({
-          sourceType: 'manual_rpa',
+          sourceType: 'page_source_structured',
           metadata: expect.objectContaining({
             accessMode: 'text_guide',
-            sourceType: 'text_guide',
-            guideText: expect.stringContaining('流程: 请假申请'),
+            bootstrapMode: 'page_flow_only',
           }),
         }),
       }));
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'text_guide',
+        connectorBaseUrl: 'https://portal.example.com',
+        processName: '请假申请',
+      });
 
       expect(generatedFlow.flows[0]).toMatchObject({
         processCode: 'leave_request',
@@ -536,39 +582,111 @@ describe('BootstrapService', () => {
         name: 'Leave Request',
         oaUrl: 'https://portal.example.com',
         identityScope: 'both',
-        rpaFlowContent: 'free form guide',
+        pageFlowContent: 'free form guide',
       });
-
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
 
       expect(mockTextGuideLlmParserService.parse).toHaveBeenCalledWith(expect.objectContaining({
         guideText: 'free form guide',
         connectorName: 'Leave Request',
       }));
-      expect(generatedFlow.flows[0]).toMatchObject({
-        processCode: 'leave_request',
-        processName: 'Leave Request',
-        fields: expect.arrayContaining([
-          expect.objectContaining({
-            label: 'Reason',
-            description: '请填写请假原因说明',
-            example: '因家中有事请假',
+      expect(prisma.bootstrapSource.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          bootstrapJobId: mockJob.id,
+          sourceType: 'page_source_structured',
+          sourceContent: expect.any(String),
+          metadata: expect.objectContaining({
+            accessMode: 'text_guide',
+            bootstrapMode: 'page_flow_only',
           }),
-        ]),
-        platform: {
-          entryUrl: 'https://portal.example.com/workbench',
-        },
+        }),
+      }));
+      const structuredSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
+        ([call]) => call.data?.sourceType === 'page_source_structured',
+      )?.[0];
+      expect(structuredSource).toBeDefined();
+      expect(JSON.parse(structuredSource.data.sourceContent)).toMatchObject({
+        flows: [
+          expect.objectContaining({
+            processCode: 'leave_request',
+            processName: 'Leave Request',
+            fields: expect.arrayContaining([
+              expect.objectContaining({
+                label: 'Reason',
+                description: '请填写请假原因说明',
+                example: '因家中有事请假',
+              }),
+            ]),
+            actions: expect.objectContaining({
+              submit: expect.objectContaining({
+                steps: expect.arrayContaining([
+                  expect.objectContaining({
+                    type: 'click',
+                    target: expect.objectContaining({ label: 'Leave Application' }),
+                  }),
+                ]),
+              }),
+            }),
+            platform: expect.objectContaining({
+              entryUrl: 'https://portal.example.com/workbench',
+            }),
+            runtime: expect.objectContaining({
+              executorMode: 'browser',
+            }),
+          }),
+        ],
       });
-      expect(generatedFlow.flows[0].actions.submit.steps).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ type: 'goto', value: 'https://portal.example.com/workbench' }),
-          expect.objectContaining({ type: 'input', value: '{{auth.username}}' }),
-          expect.objectContaining({ type: 'click', target: expect.objectContaining({ value: 'Leave Application' }) }),
-        ]),
-      );
+      expect((prisma.bootstrapSource.create as jest.Mock).mock.calls.some(
+        ([call]) => call.data?.sourceType === 'manual_page_flow',
+      )).toBe(false);
+    });
+
+    it('does not persist compat bridge bundles for guide-based direct-link input when raw and structured sources already exist', async () => {
+      const mockJob = {
+        id: 'guide-direct-link-runtime-only-job-id',
+        tenantId: 'default-tenant',
+        status: 'CREATED',
+      };
+
+      jest.spyOn(prisma.bootstrapJob, 'create').mockResolvedValue(mockJob as any);
+      jest.spyOn(prisma.bootstrapJob, 'findUnique').mockResolvedValue({
+        ...mockJob,
+        queueJobId: 'queue-job-id',
+      } as any);
+
+      await service.createJob({
+        tenantId: 'default-tenant',
+        accessMode: 'direct_link',
+        name: '综合 OA',
+        oaUrl: 'https://oa.example.com',
+        identityScope: 'both',
+        pageFlowContent: [
+          '# 全局',
+          '系统网址: https://oa.example.com',
+          '## 流程: 请假申请',
+          '流程编码: leave_request',
+          '参数:',
+          '- 请假事由 | textarea | 必填',
+          '步骤:',
+          '- 访问 https://oa.example.com/leave/new',
+          '- 填写 请假事由',
+          '- 点击 保存待发',
+          '- 看到 提交成功 就结束',
+        ].join('\n'),
+      });
+
+      expect(prisma.bootstrapSource.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          sourceType: 'page_source_raw',
+        }),
+      }));
+      expect(prisma.bootstrapSource.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          sourceType: 'page_source_structured',
+        }),
+      }));
+      expect((prisma.bootstrapSource.create as jest.Mock).mock.calls.some(
+        ([call]) => call.data?.sourceType === 'manual_page_flow',
+      )).toBe(false);
     });
 
     it('uses deterministic structured-template parsing first and keeps llm as fallback only', async () => {
@@ -609,7 +727,7 @@ describe('BootstrapService', () => {
         name: 'Fallback Flow',
         oaUrl: 'https://portal.example.com',
         identityScope: 'both',
-        rpaFlowContent: [
+        pageFlowContent: [
           '流程: Fallback Flow',
           '流程编码: fallback_flow',
           '办理步骤:',
@@ -620,20 +738,22 @@ describe('BootstrapService', () => {
         ].join('\n'),
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
-
       expect(mockTextGuideLlmParserService.parse).not.toHaveBeenCalled();
-      expect(generatedFlow.flows[0]).toMatchObject({
-        processCode: 'fallback_flow',
-        processName: 'Fallback Flow',
+      const structuredSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
+        ([call]) => call.data?.sourceType === 'page_source_structured',
+      )?.[0];
+      expect(structuredSource).toBeDefined();
+      expect(JSON.parse(structuredSource.data.sourceContent)).toMatchObject({
+        flows: [
+          expect.objectContaining({
+            processCode: 'fallback_flow',
+            processName: 'Fallback Flow',
+          }),
+        ],
       });
-      expect(generatedFlow.flows[0].actions.submit.successAssert).toEqual({
-        type: 'text',
-        value: '\u63d0\u4ea4\u6210\u529f',
-      });
+      expect((prisma.bootstrapSource.create as jest.Mock).mock.calls.some(
+        ([call]) => call.data?.sourceType === 'manual_page_flow',
+      )).toBe(false);
     });
 
     it('rejects free-form text-guide input when llm parsing fails instead of rule-guessing', async () => {
@@ -645,7 +765,7 @@ describe('BootstrapService', () => {
         name: 'Fallback Flow',
         oaUrl: 'https://portal.example.com',
         identityScope: 'both',
-        rpaFlowContent: [
+        pageFlowContent: [
           '\u70b9\u51fb \u65b0\u5efa\u7533\u8bf7',
           '\u8f93\u5165 \u539f\u56e0 \u4e3a \u5bb6\u4e2d\u6709\u4e8b',
           '\u70b9\u51fb \u63d0\u4ea4',
@@ -654,7 +774,7 @@ describe('BootstrapService', () => {
       })).rejects.toThrow('页面流程内容无效，无法识别可执行步骤');
 
       expect(prisma.bootstrapJob.create).not.toHaveBeenCalled();
-      expect(mockQueue.add).not.toHaveBeenCalled();
+      expect(mockBootstrapRecoveryService.enqueueBootstrapJob).not.toHaveBeenCalled();
     });
 
     it('accepts a multi-flow text-guide document and generates multiple flows with shared steps', async () => {
@@ -676,7 +796,7 @@ describe('BootstrapService', () => {
         name: '综合 OA',
         oaUrl: 'https://portal.example.com',
         identityScope: 'both',
-        rpaFlowContent: [
+        pageFlowContent: [
           '# 全局',
           '入口链接: https://portal.example.com/workbench',
           '执行方式: 浏览器',
@@ -703,10 +823,11 @@ describe('BootstrapService', () => {
         ].join('\n'),
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'text_guide',
+        connectorBaseUrl: 'https://portal.example.com',
+        processName: '综合 OA',
+      });
 
       expect(generatedFlow.flows).toHaveLength(2);
       expect(generatedFlow.flows[0]).toMatchObject({
@@ -765,7 +886,7 @@ describe('BootstrapService', () => {
         name: '综合 OA',
         oaUrl: 'https://oa.example.com',
         identityScope: 'both',
-        rpaFlowContent: [
+        pageFlowContent: [
           '# 全局',
           '认证入口: https://sz.xpu.edu.cn/',
           '系统网址: https://oa.example.com',
@@ -804,19 +925,19 @@ describe('BootstrapService', () => {
 
       expect(prisma.bootstrapSource.create).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({
-          sourceType: 'manual_rpa',
+          sourceType: 'page_source_structured',
           metadata: expect.objectContaining({
             accessMode: 'direct_link',
-            sourceType: 'direct_link',
-            guideText: expect.stringContaining('流程: 请假申请'),
+            bootstrapMode: 'page_flow_only',
           }),
         }),
       }));
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'direct_link',
+        connectorBaseUrl: 'https://oa.example.com',
+        processName: '综合 OA',
+      });
 
       expect(generatedFlow.flows).toHaveLength(2);
       expect(generatedFlow.flows[0]).toMatchObject({
@@ -841,6 +962,7 @@ describe('BootstrapService', () => {
             url: '{{preflight.submitCapture.action}}',
             method: '{{preflight.submitCapture.method}}',
             bodyMode: '{{preflight.submitBodyMode}}',
+            completionKind: 'draft',
             body: {
               source: 'preflight.submitFields',
             },
@@ -954,31 +1076,32 @@ describe('BootstrapService', () => {
         name: '请假申请',
         oaUrl: 'https://portal.example.com',
         identityScope: 'teacher',
-        rpaFlowContent: 'free form guide',
+        pageFlowContent: 'free form guide',
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent).flows[0];
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'text_guide',
+        connectorBaseUrl: 'https://portal.example.com',
+        processName: '请假申请',
+      }).flows[0];
 
       expect(generatedFlow.fields).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
             label: '开始日期',
-            type: 'date',
+            type: 'text',
             description: '请填写请假开始日期',
             example: '2026-04-20',
           }),
           expect.objectContaining({
             label: '结束日期',
-            type: 'date',
+            type: 'text',
             description: '请填写请假结束日期',
             example: '2026-04-21',
           }),
           expect.objectContaining({
             label: '请假事由',
-            type: 'textarea',
+            type: 'text',
             description: '填写本次请假的详细原因说明',
             example: '家中有事，需要请假半天',
           }),
@@ -1026,13 +1149,14 @@ describe('BootstrapService', () => {
         name: '综合 OA',
         oaUrl: 'https://oa.example.com',
         identityScope: 'both',
-        rpaFlowContent: directLinkGuide,
+        pageFlowContent: directLinkGuide,
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'direct_link',
+        connectorBaseUrl: 'https://oa.example.com',
+        processName: '综合 OA',
+      });
       const expectedBundle = buildPageAutomationFlowBundle({
         content: directLinkGuide,
         accessMode: 'direct_link',
@@ -1085,13 +1209,14 @@ describe('BootstrapService', () => {
         name: '用印申请',
         oaUrl: 'https://portal.example.com',
         identityScope: 'teacher',
-        rpaFlowContent: textGuide,
+        pageFlowContent: textGuide,
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'text_guide',
+        connectorBaseUrl: 'https://portal.example.com',
+        processName: '用印申请',
+      });
       const expectedBundle = buildPageAutomationFlowBundle({
         content: textGuide,
         accessMode: 'text_guide',
@@ -1176,7 +1301,7 @@ describe('BootstrapService', () => {
         name: '综合 OA',
         oaUrl: 'https://oa.example.com',
         identityScope: 'both',
-        rpaFlowContent: [
+        pageFlowContent: [
           '# 全局',
           '系统网址: https://oa.example.com',
           '## 流程: 请假申请',
@@ -1188,10 +1313,11 @@ describe('BootstrapService', () => {
         ].join('\n'),
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'direct_link',
+        connectorBaseUrl: 'https://oa.example.com',
+        processName: '综合 OA',
+      });
 
       expect(generatedFlow.flows[0].processCode).toMatch(/^flow_[a-f0-9]{8}$/);
     });
@@ -1215,7 +1341,7 @@ describe('BootstrapService', () => {
         name: '请假申请',
         oaUrl: 'https://portal.example.com',
         identityScope: 'teacher',
-        rpaFlowContent: [
+        pageFlowContent: [
           '## 流程: 请假申请',
           '流程编码: leave_request',
           '参数:',
@@ -1237,10 +1363,11 @@ describe('BootstrapService', () => {
         ].join('\n'),
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'text_guide',
+        connectorBaseUrl: 'https://portal.example.com',
+        processName: '请假申请',
+      });
       const flow = generatedFlow.flows[0];
       const startDateStep = flow.actions.submit.steps.find((step: any) => step.fieldKey === 'field_1');
 
@@ -1288,7 +1415,7 @@ describe('BootstrapService', () => {
         name: '用印申请',
         oaUrl: 'https://portal.example.com',
         identityScope: 'teacher',
-        rpaFlowContent: [
+        pageFlowContent: [
           '# 系统基本信息',
           '系统名称: 示例 OA',
           '系统网址: https://portal.example.com',
@@ -1318,10 +1445,11 @@ describe('BootstrapService', () => {
         ].join('\n'),
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'text_guide',
+        connectorBaseUrl: 'https://portal.example.com',
+        processName: '用印申请',
+      });
       const flow = generatedFlow.flows[0];
       const sealTypeField = flow.fields.find((field: any) => field.label === '用印类型');
       const attachmentField = flow.fields.find((field: any) => field.label === '用印附件');
@@ -1369,6 +1497,61 @@ describe('BootstrapService', () => {
       }));
     });
 
+    it('does not create undeclared applicant fields from test-sample lines', async () => {
+      const mockJob = {
+        id: 'sample-cleanup-job-id',
+        tenantId: 'default-tenant',
+        status: 'CREATED',
+      };
+
+      jest.spyOn(prisma.bootstrapJob, 'create').mockResolvedValue(mockJob as any);
+      jest.spyOn(prisma.bootstrapJob, 'findUnique').mockResolvedValue({
+        ...mockJob,
+        queueJobId: 'queue-job-id',
+      } as any);
+
+      await service.createJob({
+        tenantId: 'default-tenant',
+        accessMode: 'text_guide',
+        name: '事项申请',
+        oaUrl: 'https://portal.example.com',
+        identityScope: 'teacher',
+        pageFlowContent: [
+          '流程: 事项申请',
+          '用户办理时需要补充的信息:',
+          '- 事项名称 | 必填 | 说明: 填写申请事项名称 | 示例: 网络开通申请',
+          '办理步骤:',
+          '- 输入 事项名称',
+          '- 点击 保存待发',
+          '测试样例:',
+          '- 事项名称: 网络开通申请',
+          '- 提案须知: 这是一段说明文字，不是申请人字段',
+          '- 例如: 示例提示，也不是申请人字段',
+        ].join('\n'),
+      });
+
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'text_guide',
+        connectorBaseUrl: 'https://portal.example.com',
+        processName: '事项申请',
+      });
+      const flow = generatedFlow.flows[0];
+      const labels = flow.fields.map((field: any) => field.label);
+
+      expect(labels).toEqual(['事项名称']);
+      expect(flow.metadata?.textGuide?.sampleData).toEqual(
+        expect.objectContaining({
+          [flow.fields[0].key]: '网络开通申请',
+        }),
+      );
+      expect(Object.values(flow.metadata?.textGuide?.sampleData || {})).not.toEqual(
+        expect.arrayContaining([
+          '这是一段说明文字，不是申请人字段',
+          '示例提示，也不是申请人字段',
+        ]),
+      );
+    });
+
     it('keeps fallback fill-fields conservative and does not infer file type only from attachment-like wording', () => {
       const bundle = buildPageAutomationFlowBundle({
         content: [
@@ -1403,7 +1586,7 @@ describe('BootstrapService', () => {
       );
     });
 
-    it('infers date and textarea field types conservatively from inline labels, descriptions, and examples', () => {
+    it('keeps deterministic inline field typing conservative when the template does not explicitly declare types', () => {
       const bundle = buildPageAutomationFlowBundle({
         content: [
           '流程: 请假申请',
@@ -1421,17 +1604,17 @@ describe('BootstrapService', () => {
       const flow = bundle.flows[0] as any;
       expect(flow.fields.find((field: any) => field.label === '请假事由')).toEqual(
         expect.objectContaining({
-          type: 'textarea',
+          type: 'text',
         }),
       );
       expect(flow.fields.find((field: any) => field.label === '开始日期')).toEqual(
         expect.objectContaining({
-          type: 'date',
+          type: 'text',
         }),
       );
       expect(flow.fields.find((field: any) => field.label === '结束日期')).toEqual(
         expect.objectContaining({
-          type: 'date',
+          type: 'text',
         }),
       );
     });
@@ -1455,7 +1638,7 @@ describe('BootstrapService', () => {
         name: '用印申请',
         oaUrl: 'https://oa.example.com',
         identityScope: 'teacher',
-        rpaFlowContent: [
+        pageFlowContent: [
           '# 全局',
           '认证入口: https://auth.example.com/',
           '系统网址: https://oa.example.com/',
@@ -1473,10 +1656,11 @@ describe('BootstrapService', () => {
         ].join('\n'),
       });
 
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const generatedFlow = JSON.parse(createdSource.data.sourceContent);
+      const generatedFlow = compileStructuredSource({
+        accessMode: 'direct_link',
+        connectorBaseUrl: 'https://oa.example.com',
+        processName: '用印申请',
+      });
       const flow = generatedFlow.flows[0];
       const attachmentField = flow.fields.find((field: any) => field.label === '用印附件');
       const sealTypeField = flow.fields.find((field: any) => field.label === '用印类型');
@@ -1516,6 +1700,219 @@ describe('BootstrapService', () => {
   });
 
   describe('reactivate', () => {
+    it('preserves the existing connector binding for unfinished auth-pending jobs', async () => {
+      const existingJob = {
+        id: 'job-auth-pending',
+        openApiUrl: null,
+        oaUrl: 'https://portal.example.com',
+        status: 'AUTH_PENDING',
+        connectorId: 'connector-auth-pending',
+        createdByUserId: 'user-old',
+        identityScope: 'both',
+        authConfig: {
+          authType: 'oauth2',
+          accessMode: 'direct_link',
+          bootstrapMode: 'page_flow_only',
+        },
+        sources: [
+          {
+            sourceType: 'page_source_raw',
+            sourceContent: JSON.stringify({
+              flows: [{
+                processCode: 'leave_request',
+                processName: '请假申请',
+                accessMode: 'direct_link',
+                sourceType: 'direct_link',
+                runtime: {
+                  networkSubmit: {
+                    url: 'https://oa.example.com/api/submit',
+                  },
+                },
+              }],
+            }),
+            createdAt: new Date('2026-03-16T10:00:00.000Z'),
+          },
+        ],
+      };
+
+      jest.spyOn(prisma.bootstrapJob, 'findFirst').mockResolvedValue(existingJob as any);
+      jest.spyOn(prisma.bootstrapJob, 'update').mockResolvedValue({ id: 'job-auth-pending' } as any);
+
+      await service.reactivate('job-auth-pending', 'default-tenant', 'reuse', undefined, {
+        userId: 'user-new',
+      });
+
+      expect(prisma.bootstrapJob.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'job-auth-pending' },
+        data: expect.objectContaining({
+          connectorId: 'connector-auth-pending',
+          createdByUserId: 'user-new',
+        }),
+      }));
+    });
+
+    it('infers direct-link access mode from historical page_flow_only page-flow materials during reuse', async () => {
+      const existingJob = {
+        id: 'job-reuse-direct-link-compat',
+        openApiUrl: null,
+        oaUrl: 'https://portal.example.com',
+        status: 'FAILED',
+        connectorId: null,
+        identityScope: 'both',
+        authConfig: {
+          authType: 'oauth2',
+          bootstrapMode: 'page_flow_only',
+        },
+        sources: [
+          {
+            sourceType: 'page_source_raw',
+            sourceContent: JSON.stringify({
+              flows: [{
+                processCode: 'leave_request',
+                processName: '请假申请',
+                accessMode: 'direct_link',
+                sourceType: 'direct_link',
+                runtime: {
+                  networkSubmit: {
+                    url: 'https://oa.example.com/api/submit',
+                  },
+                },
+              }],
+            }),
+            createdAt: new Date('2026-03-16T10:00:00.000Z'),
+          },
+        ],
+      };
+
+      jest.spyOn(prisma.bootstrapJob, 'findFirst').mockResolvedValue(existingJob as any);
+      jest.spyOn(prisma.bootstrapJob, 'update').mockResolvedValue({ id: 'job-reuse-direct-link-compat' } as any);
+
+      const result = await service.reactivate('job-reuse-direct-link-compat', 'default-tenant', 'reuse');
+
+      expect(result).toEqual({ jobId: 'job-reuse-direct-link-compat', mode: 'reuse', status: 'CREATED' });
+      expect(prisma.bootstrapJob.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'job-reuse-direct-link-compat' },
+        data: expect.objectContaining({
+          authConfig: expect.objectContaining({
+            accessMode: 'direct_link',
+            bootstrapMode: 'page_flow_only',
+          }),
+        }),
+      }));
+    });
+
+    it('falls back to text-guide access mode when historical page_flow_only materials have no direct-link runtime hints', async () => {
+      const existingJob = {
+        id: 'job-reuse-text-guide-compat',
+        openApiUrl: null,
+        oaUrl: 'https://portal.example.com',
+        status: 'FAILED',
+        connectorId: null,
+        identityScope: 'both',
+        authConfig: {
+          authType: 'oauth2',
+          bootstrapMode: 'page_flow_only',
+        },
+        sources: [
+          {
+            sourceType: 'page_source_raw',
+            sourceContent: JSON.stringify({
+              flows: [{
+                processCode: 'expense_submit',
+                processName: 'Expense Submit',
+                actions: {
+                  submit: {
+                    steps: [{ type: 'click', target: { kind: 'text', value: '提交' } }],
+                  },
+                },
+              }],
+            }),
+            createdAt: new Date('2026-03-16T10:00:00.000Z'),
+          },
+        ],
+      };
+
+      jest.spyOn(prisma.bootstrapJob, 'findFirst').mockResolvedValue(existingJob as any);
+      jest.spyOn(prisma.bootstrapJob, 'update').mockResolvedValue({ id: 'job-reuse-text-guide-compat' } as any);
+
+      const result = await service.reactivate('job-reuse-text-guide-compat', 'default-tenant', 'reuse');
+
+      expect(result).toEqual({ jobId: 'job-reuse-text-guide-compat', mode: 'reuse', status: 'CREATED' });
+      expect(prisma.bootstrapJob.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'job-reuse-text-guide-compat' },
+        data: expect.objectContaining({
+          authConfig: expect.objectContaining({
+            accessMode: 'text_guide',
+            bootstrapMode: 'page_flow_only',
+          }),
+        }),
+      }));
+    });
+
+    it('treats raw and structured page sources as reusable rpa materials', async () => {
+      const existingJob = {
+        id: 'job-reuse-runtime-sources',
+        openApiUrl: null,
+        oaUrl: 'https://portal.example.com',
+        status: 'FAILED',
+        connectorId: null,
+        authConfig: {
+          authType: 'oauth2',
+          accessMode: 'direct_link',
+          bootstrapMode: 'page_flow_only',
+        },
+        sources: [
+          {
+            sourceType: 'page_source_raw',
+            sourceContent: [
+              '# 系统基本信息',
+              '系统网址: https://oa.example.com',
+              '## 流程: 请假申请',
+              '办理步骤:',
+              '- 访问 https://oa.example.com/leave/new',
+              '- 输入 请假原因',
+              '- 点击 保存待发',
+            ].join('\n'),
+            createdAt: new Date('2026-03-16T10:00:00.000Z'),
+          },
+          {
+            sourceType: 'page_source_structured',
+            sourceContent: JSON.stringify({
+              platformConfig: {
+                entryUrl: 'https://portal.example.com/workbench',
+              },
+              flows: [{
+                processName: '请假申请',
+                processCode: 'leave_request',
+                steps: [
+                  '访问 https://oa.example.com/leave/new',
+                  '输入 请假原因',
+                  '点击 保存待发',
+                ],
+              }],
+            }),
+            createdAt: new Date('2026-03-16T10:05:00.000Z'),
+          },
+        ],
+      };
+
+      jest.spyOn(prisma.bootstrapJob, 'findFirst').mockResolvedValue(existingJob as any);
+      jest.spyOn(prisma.bootstrapJob, 'update').mockResolvedValue({ id: 'job-reuse-runtime-sources' } as any);
+
+      const result = await service.reactivate('job-reuse-runtime-sources', 'default-tenant', 'reuse');
+
+      expect(result).toEqual({ jobId: 'job-reuse-runtime-sources', mode: 'reuse', status: 'CREATED' });
+      expect(prisma.bootstrapJob.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'job-reuse-runtime-sources' },
+        data: expect.objectContaining({
+          status: 'CREATED',
+          currentStage: 'CREATED',
+        }),
+      }));
+      expect(prisma.bootstrapSource.create).not.toHaveBeenCalled();
+      expect(mockBootstrapRecoveryService.enqueueBootstrapJob).toHaveBeenCalledWith('job-reuse-runtime-sources', 'CREATED');
+    });
+
     it('reactivates with new direct-link flow content', async () => {
       const existingJob = {
         id: 'job-1',
@@ -1526,11 +1923,11 @@ describe('BootstrapService', () => {
         authConfig: {
           authType: 'oauth2',
           accessMode: 'direct_link',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
         },
         sources: [
           {
-            sourceType: 'manual_rpa',
+            sourceType: 'manual_page_flow',
             sourceContent: '{"flows":[{"processCode":"old_flow","processName":"Old Flow"}]}',
             createdAt: new Date('2026-03-16T10:00:00.000Z'),
           },
@@ -1542,7 +1939,7 @@ describe('BootstrapService', () => {
 
       const result = await service.reactivate('job-1', 'default-tenant', 'new', {
         accessMode: 'direct_link',
-        rpaFlowContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
+        pageFlowContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
         platformConfig: {
           entryUrl: 'https://portal.example.com/sso',
           targetSystem: 'expense-oa',
@@ -1556,29 +1953,23 @@ describe('BootstrapService', () => {
       expect(prisma.bootstrapSource.create).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({
           bootstrapJobId: 'job-1',
-          sourceType: 'manual_rpa',
-          sourceContent: expect.any(String),
+          sourceType: 'page_source_raw',
+          sourceContent: '{"flows":[{"processCode":"expense_submit","processName":"Expense Submit"}]}',
           metadata: expect.objectContaining({
             accessMode: 'direct_link',
-            sourceType: 'direct_link',
+            bootstrapMode: 'page_flow_only',
+            platformConfig: {
+              entryUrl: 'https://portal.example.com/sso',
+              targetSystem: 'expense-oa',
+            },
           }),
         }),
       }));
-      const createdSource = (prisma.bootstrapSource.create as jest.Mock).mock.calls.find(
-        ([call]) => call.data?.bootstrapJobId === 'job-1' && call.data?.sourceType === 'manual_rpa',
-      )?.[0];
-      const normalizedFlow = JSON.parse(createdSource.data.sourceContent);
-      expect(normalizedFlow.flows[0]).toEqual(expect.objectContaining({
-        processCode: 'expense_submit',
-        processName: 'Expense Submit',
-        accessMode: 'direct_link',
-        sourceType: 'direct_link',
-        runtime: expect.objectContaining({
-          networkSubmit: expect.objectContaining({
-            url: '{{preflight.submitCapture.action}}',
-          }),
-        }),
-      }));
+      expect((prisma.bootstrapSource.create as jest.Mock).mock.calls.some(
+        ([call]) =>
+          call.data?.bootstrapJobId === 'job-1'
+          && ['manual_page_flow', 'page_flow_bundle'].includes(call.data?.sourceType),
+      )).toBe(false);
       expect(prisma.bootstrapJob.update).toHaveBeenCalledWith(expect.objectContaining({
         where: { id: 'job-1' },
         data: expect.objectContaining({
@@ -1587,7 +1978,7 @@ describe('BootstrapService', () => {
           authConfig: expect.objectContaining({
             authType: 'oauth2',
             accessMode: 'direct_link',
-            bootstrapMode: 'rpa_only',
+            bootstrapMode: 'page_flow_only',
             platformConfig: {
               entryUrl: 'https://portal.example.com/sso',
               targetSystem: 'expense-oa',
@@ -1595,7 +1986,7 @@ describe('BootstrapService', () => {
           }),
         }),
       }));
-      expect(mockQueue.add).toHaveBeenCalled();
+      expect(mockBootstrapRecoveryService.enqueueBootstrapJob).toHaveBeenCalledWith('job-1', 'CREATED');
     });
 
     it('rejects direct-link flow definitions when text-guide mode is selected', async () => {
@@ -1604,12 +1995,32 @@ describe('BootstrapService', () => {
         accessMode: 'text_guide',
         oaUrl: 'https://oa.example.com',
         identityScope: 'both',
-        rpaFlowContent: JSON.stringify({
+        pageFlowContent: JSON.stringify({
           flows: [{
             processCode: 'leave_request',
             processName: '请假申请',
             accessMode: 'direct_link',
             sourceType: 'direct_link',
+            runtime: {
+              networkSubmit: {
+                url: 'https://oa.example.com/api/submit',
+              },
+            },
+          }],
+        }),
+      })).rejects.toThrow('文字示教接入不能使用链接直达流程定义，请改为链接直达模式');
+    });
+
+    it('rejects network-only url runtime definitions when text-guide mode is selected', async () => {
+      await expect(service.createJob({
+        tenantId: 'default-tenant',
+        accessMode: 'text_guide',
+        oaUrl: 'https://oa.example.com',
+        identityScope: 'both',
+        pageFlowContent: JSON.stringify({
+          flows: [{
+            processCode: 'leave_request',
+            processName: '请假申请',
             runtime: {
               networkSubmit: {
                 url: 'https://oa.example.com/api/submit',
@@ -1636,7 +2047,6 @@ describe('BootstrapService', () => {
     });
 
     it('allows deleting a published bootstrap job after its connector has been removed', async () => {
-      (prisma.bootstrapJob as any).delete = jest.fn().mockResolvedValue({ id: 'job-1' });
       jest.spyOn(prisma.bootstrapJob, 'findFirst').mockResolvedValue({
         id: 'job-1',
         tenantId: 'default-tenant',
@@ -1651,6 +2061,35 @@ describe('BootstrapService', () => {
       });
       expect(result).toEqual({ deleted: true, jobId: 'job-1' });
     });
+
+    it('cascades deletion of an unpublished provisioned connector when the bootstrap job is its only artifact', async () => {
+      jest.spyOn(prisma.bootstrapJob, 'findFirst').mockResolvedValue({
+        id: 'job-auth-pending',
+        tenantId: 'default-tenant',
+        status: 'AUTH_PENDING',
+        connectorId: 'connector-auth-pending',
+      } as any);
+      jest.spyOn((prisma as any).connector, 'findFirst').mockResolvedValue({
+        id: 'connector-auth-pending',
+        _count: {
+          bootstrapJobs: 0,
+          processTemplates: 0,
+          remoteProcesses: 0,
+          mcpTools: 0,
+          toolRegistries: 0,
+          toolVersions: 0,
+          verificationLedgers: 0,
+          referenceDatasets: 0,
+          apiUploadJobs: 0,
+        },
+      } as any);
+
+      await service.deleteJob('job-auth-pending', 'default-tenant');
+
+      expect((prisma as any).connector.delete).toHaveBeenCalledWith({
+        where: { id: 'connector-auth-pending' },
+      });
+    });
   });
 
   describe('sanitization', () => {
@@ -1660,7 +2099,7 @@ describe('BootstrapService', () => {
           id: 'job-1',
           authConfig: {
             accessMode: 'direct_link',
-            bootstrapMode: 'rpa_only',
+            bootstrapMode: 'page_flow_only',
             username: 'admin',
             password: 'secret',
             token: 'token-123',
@@ -1679,7 +2118,7 @@ describe('BootstrapService', () => {
           id: 'job-1',
           authConfig: {
             accessMode: 'direct_link',
-            bootstrapMode: 'rpa_only',
+            bootstrapMode: 'page_flow_only',
             platformConfig: {
               entryUrl: 'https://portal.example.com',
             },

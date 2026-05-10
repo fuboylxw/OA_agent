@@ -1170,7 +1170,7 @@ describe('AssistantService', () => {
         processName: '请假申请',
         processCategory: '人事',
         uiHints: {
-          rpaDefinition: {
+          pageFlowDefinition: {
             runtime: {
               networkSubmit: {
                 completionKind: 'draft',

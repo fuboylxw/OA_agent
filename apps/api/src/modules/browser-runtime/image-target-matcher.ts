@@ -1,4 +1,4 @@
-import type { BrowserSnapshotElement, RpaTargetDefinition } from '@uniflow/shared-types';
+import type { BrowserSnapshotElement, PageTargetDefinition } from '@uniflow/shared-types';
 
 export interface ImageTargetMatchResult {
   element?: BrowserSnapshotElement;
@@ -7,7 +7,7 @@ export interface ImageTargetMatchResult {
 }
 
 export class ImageTargetMatcher {
-  match(target: RpaTargetDefinition, elements: BrowserSnapshotElement[]): ImageTargetMatchResult {
+  match(target: PageTargetDefinition, elements: BrowserSnapshotElement[]): ImageTargetMatchResult {
     let best: ImageTargetMatchResult = { score: 0 };
 
     for (const element of elements) {
@@ -20,7 +20,7 @@ export class ImageTargetMatcher {
     return best;
   }
 
-  private scoreElement(target: RpaTargetDefinition, element: BrowserSnapshotElement): ImageTargetMatchResult {
+  private scoreElement(target: PageTargetDefinition, element: BrowserSnapshotElement): ImageTargetMatchResult {
     let score = 0;
     const reasons: string[] = [];
     const targetValue = this.normalize(target.value);

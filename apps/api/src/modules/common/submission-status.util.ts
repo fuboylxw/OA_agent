@@ -9,6 +9,8 @@ export const ACTIVE_SUBMISSION_STATUSES = ['pending', 'submitted'] as const;
 
 const UNSUPPORTED_STATUS_QUERY_ERROR_PATTERNS = [
   'no rpa status query flow configured',
+  'no page-flow status query definition configured',
+  'no page flow status query definition configured',
   'status query is not configured',
   'query status is not configured',
   'no adapter available for status query',

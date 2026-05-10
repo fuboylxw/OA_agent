@@ -1,7 +1,7 @@
 import * as http from 'http';
 import * as fs from 'fs';
 import type { AddressInfo } from 'net';
-import type { RpaFlowDefinition } from '@uniflow/shared-types';
+import type { PageFlowDefinition } from '@uniflow/shared-types';
 import { BrowserTaskRuntime } from './browser-task-runtime';
 
 jest.setTimeout(30000);
@@ -119,7 +119,7 @@ describeIfPlaywright('BrowserTaskRuntime Playwright integration', () => {
   });
 });
 
-function buildFlow(baseUrl: string, templateBase64: string): RpaFlowDefinition {
+function buildFlow(baseUrl: string, templateBase64: string): PageFlowDefinition {
   return {
     processCode: 'expense_submit',
     processName: 'Expense Submit',

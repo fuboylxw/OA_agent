@@ -19,6 +19,7 @@ import {
   logSchemaCompatibilityUnavailable,
   SchemaAvailabilitySnapshot,
 } from '../common/prisma-schema-compat';
+import { BootstrapRecoveryService } from '../bootstrap/bootstrap-recovery.service';
 import { decryptAuthBindingPayload, encryptAuthBindingPayload } from './auth-binding-crypto';
 import { CreateAuthBindingDto, UpsertAuthSessionAssetDto } from './dto';
 
@@ -157,7 +158,10 @@ export class AuthBindingService {
   private readonly schemaWarnings = new Set<string>();
   private bindingSchemaSnapshot?: SchemaAvailabilitySnapshot;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly bootstrapRecoveryService: BootstrapRecoveryService,
+  ) {}
 
   async createBinding(actor: BindingActor, dto: CreateAuthBindingDto) {
     await this.assertConnectorAccessible(dto.connectorId, actor.tenantId);
@@ -165,7 +169,7 @@ export class AuthBindingService {
     const ownerType = dto.ownerType || 'user';
     const targetUserId = this.resolveTargetUserId(actor, ownerType, dto.userId);
 
-    return this.prisma.$transaction(async (tx) => {
+    const sanitized = await this.prisma.$transaction(async (tx) => {
       if (dto.isDefault) {
         await tx.authBinding.updateMany({
           where: {
@@ -203,6 +207,13 @@ export class AuthBindingService {
 
       return this.sanitizeBinding(created);
     });
+
+    void this.resumeRelatedBootstrapJobs({
+      tenantId: actor.tenantId,
+      connectorId: dto.connectorId,
+      bindingId: sanitized.id,
+    });
+    return sanitized;
   }
 
   async listBindings(
@@ -253,7 +264,7 @@ export class AuthBindingService {
     const binding = await this.loadBindingOrThrow(id, actor.tenantId);
     this.assertBindingAccess(binding, actor, 'write');
 
-    return this.prisma.$transaction(async (tx) => {
+    const sanitized = await this.prisma.$transaction(async (tx) => {
       await tx.authBinding.updateMany({
         where: {
           tenantId: binding.tenantId,
@@ -282,6 +293,13 @@ export class AuthBindingService {
 
       return this.sanitizeBinding(updated);
     });
+
+    void this.resumeRelatedBootstrapJobs({
+      tenantId: binding.tenantId,
+      connectorId: binding.connectorId,
+      bindingId: binding.id,
+    });
+    return sanitized;
   }
 
   async upsertSessionAsset(actor: BindingActor, bindingId: string, dto: UpsertAuthSessionAssetDto) {
@@ -292,7 +310,7 @@ export class AuthBindingService {
       throw new BadRequestException('Sensitive session payload is required');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const sanitized = await this.prisma.$transaction(async (tx) => {
       if ((dto.status || 'active') === 'active') {
         await tx.authSessionAsset.updateMany({
           where: {
@@ -336,6 +354,13 @@ export class AuthBindingService {
 
       return this.sanitizeBinding(updated);
     });
+
+    void this.resumeRelatedBootstrapJobs({
+      tenantId: binding.tenantId,
+      connectorId: binding.connectorId,
+      bindingId: binding.id,
+    });
+    return sanitized;
   }
 
   async hasUsableBinding(input: {
@@ -691,6 +716,12 @@ export class AuthBindingService {
       status: 'completed',
       bindingId: binding.id,
       completedAt: new Date().toISOString(),
+    });
+
+    void this.resumeRelatedBootstrapJobs({
+      tenantId: session.tenantId,
+      connectorId: connector.id,
+      bindingId: binding.id,
     });
 
     return {
@@ -1689,6 +1720,25 @@ export class AuthBindingService {
 
   private isPrivileged(roles: string[]) {
     return roles.some((role) => PRIVILEGED_ROLES.has(role));
+  }
+
+  private async resumeRelatedBootstrapJobs(input: {
+    tenantId: string;
+    connectorId: string;
+    bindingId: string;
+  }) {
+    try {
+      const result = await this.bootstrapRecoveryService.resumeAuthPendingBootstrapJobs(input);
+      if (result.resumedCount > 0) {
+        this.logger.log(
+          `Resumed ${result.resumedCount}/${result.matchedCount} auth-pending bootstrap job(s) for connector ${input.connectorId}`,
+        );
+      }
+    } catch (error: any) {
+      this.logger.warn(
+        `Failed to resume auth-pending bootstrap jobs for connector ${input.connectorId}: ${error?.message || error}`,
+      );
+    }
   }
 
   private async withBindingSchemaFallback<T>(

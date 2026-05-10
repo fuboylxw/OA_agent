@@ -1,4 +1,5 @@
 import {
+  IsDefined,
   IsBoolean,
   IsIn,
   IsNotEmpty,
@@ -68,6 +69,7 @@ export class UpsertAuthSessionAssetDto {
   status?: string;
 
   @ApiProperty({ type: Object, description: 'Sensitive payload. Stored encrypted on the server.' })
+  @IsDefined()
   payload: any;
 
   @ApiProperty({ required: false })

@@ -17,6 +17,130 @@ type BrowserCookie = {
   sameSite?: 'Strict' | 'Lax' | 'None';
 };
 
+const ANALYZE_PAGE_SCRIPT = String.raw`
+(() => {
+  const visibleText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const forms = Array.from(document.querySelectorAll('form')).map((form, index) => ({
+    id: form.id || 'form-' + (index + 1),
+    action: form.getAttribute('action') || '',
+    method: form.getAttribute('method') || '',
+  }));
+
+  const hiddenInputs = Array.from(document.querySelectorAll('input[type="hidden"], input[type="text"], textarea, select'))
+    .map((node) => {
+      const element = node;
+      const tag = element.tagName.toLowerCase();
+      const type = tag === 'input' ? ((element.type || element.getAttribute('type') || 'text')) : tag;
+      const name = element.getAttribute('name') || '';
+      const id = element.getAttribute('id') || '';
+      const value = 'value' in element ? String(element.value || '') : '';
+      const label = visibleText(
+        (element.closest('label') && element.closest('label').textContent)
+        || (element.parentElement && element.parentElement.querySelector('label') && element.parentElement.querySelector('label').textContent)
+        || '',
+      );
+      return { tag, type, name, id, label, value };
+    })
+    .filter((item) => item.name || item.id)
+    .slice(0, 200);
+
+  const globals = Object.keys(window)
+    .filter((key) => /(csrf|token|workflow|summary|form|content|coll|affair|appName|process)/i.test(key))
+    .slice(0, 100);
+
+  const bodyPreview = visibleText(document.body && document.body.innerText ? document.body.innerText : '').slice(0, 3000);
+  return {
+    title: document.title,
+    url: window.location.href,
+    forms,
+    hiddenInputs,
+    globals,
+    bodyPreview,
+  };
+})()
+`;
+
+const ANALYZE_FRAME_SCRIPT = String.raw`
+(() => {
+  const visibleText = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const forms = Array.from(document.querySelectorAll('form')).map((form, index) => ({
+    id: form.id || 'form-' + (index + 1),
+    action: form.getAttribute('action') || '',
+    method: form.getAttribute('method') || '',
+  }));
+
+  const inputs = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"], [role="textbox"]'))
+    .map((node) => {
+      const element = node;
+      const tag = element.tagName.toLowerCase();
+      const type = tag === 'input' ? ((element.type || element.getAttribute('type') || 'text')) : tag;
+      const name = element.getAttribute('name') || '';
+      const id = element.getAttribute('id') || '';
+      const value = 'value' in element ? String(element.value || '') : visibleText(element.textContent || '');
+      const label = visibleText(
+        (element.closest('label') && element.closest('label').textContent)
+        || (id && document.querySelector('label[for="' + id + '"]') && document.querySelector('label[for="' + id + '"]').textContent)
+        || (element.closest('tr, td, th, section, div') && element.closest('tr, td, th, section, div').textContent)
+        || '',
+      ).slice(0, 200);
+      const row = element.closest('tr');
+      const cell = element.closest('td, th');
+      return {
+        tag,
+        type,
+        name,
+        id,
+        value,
+        label,
+        rowText: visibleText(row && row.textContent ? row.textContent : '').slice(0, 240),
+        cellText: visibleText(cell && cell.textContent ? cell.textContent : '').slice(0, 180),
+        html: visibleText(element.outerHTML || '').slice(0, 800),
+      };
+    })
+    .slice(0, 300);
+
+  const keywordMatches = Array.from(document.querySelectorAll('body *'))
+    .map((node) => {
+      const text = visibleText(node.textContent);
+      if (!text) {
+        return null;
+      }
+      const hit = ['请假事由', '开始日期', '结束日期', '外出地点', '外出通讯方式'].find((keyword) => text.includes(keyword));
+      if (!hit) {
+        return null;
+      }
+      const row = node.closest('tr');
+      const cell = node.closest('td, th');
+      return {
+        keyword: hit,
+        tag: node.tagName.toLowerCase(),
+        id: node.id || '',
+        className: node.className || '',
+        text: text.slice(0, 240),
+        rowText: visibleText(row && row.textContent ? row.textContent : '').slice(0, 240),
+        cellText: visibleText(cell && cell.textContent ? cell.textContent : '').slice(0, 180),
+        html: visibleText(node.outerHTML || '').slice(0, 800),
+      };
+    })
+    .filter(Boolean)
+    .slice(0, 80);
+
+  const globals = Object.keys(window)
+    .filter((key) => /(csrf|token|form|field|record|data|master|detail|table|subtable|save|submit)/i.test(key))
+    .slice(0, 100);
+
+  return {
+    title: document.title,
+    url: window.location.href,
+    forms,
+    inputs,
+    globals,
+    keywordMatches,
+    bodyPreview: visibleText(document.body && document.body.innerText ? document.body.innerText : '').slice(0, 2000),
+  };
+})()
+`;
+
 function loadRootEnv() {
   const scriptDir = typeof __dirname === 'string'
     ? __dirname
@@ -273,46 +397,7 @@ async function main() {
       url: frame.url(),
     }));
 
-    const analysis = await page.evaluate(() => {
-      const visibleText = (value: string) => value.replace(/\s+/g, ' ').trim();
-      const forms = Array.from(document.querySelectorAll('form')).map((form, index) => ({
-        id: form.id || `form-${index + 1}`,
-        action: form.getAttribute('action') || '',
-        method: form.getAttribute('method') || '',
-      }));
-
-      const hiddenInputs = Array.from(document.querySelectorAll('input[type="hidden"], input[type="text"], textarea, select'))
-        .map((node) => {
-          const element = node as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
-          const tag = element.tagName.toLowerCase();
-          const type = tag === 'input' ? ((element as HTMLInputElement).type || 'text') : tag;
-          const name = element.getAttribute('name') || '';
-          const id = element.getAttribute('id') || '';
-          const value = 'value' in element ? String((element as any).value || '') : '';
-          const label = visibleText(
-            element.closest('label')?.textContent
-            || element.parentElement?.querySelector('label')?.textContent
-            || '',
-          );
-          return { tag, type, name, id, label, value };
-        })
-        .filter((item) => item.name || item.id)
-        .slice(0, 200);
-
-      const globals = Object.keys(window as any)
-        .filter((key) => /(csrf|token|workflow|summary|form|content|coll|affair|appName|process)/i.test(key))
-        .slice(0, 100);
-
-      const bodyPreview = visibleText(document.body.innerText || '').slice(0, 3000);
-      return {
-        title: document.title,
-        url: window.location.href,
-        forms,
-        hiddenInputs,
-        globals,
-        bodyPreview,
-      };
-    });
+    const analysis = await page.evaluate(ANALYZE_PAGE_SCRIPT) as Record<string, any>;
 
     const frameAnalyses: Array<Record<string, any>> = [];
     for (const frame of page.frames()) {
@@ -321,48 +406,10 @@ async function main() {
         continue;
       }
 
-      const frameAnalysis = await frame.evaluate(() => {
-        const visibleText = (value: string) => value.replace(/\s+/g, ' ').trim();
-        const forms = Array.from(document.querySelectorAll('form')).map((form, index) => ({
-          id: form.id || `form-${index + 1}`,
-          action: form.getAttribute('action') || '',
-          method: form.getAttribute('method') || '',
-        }));
-
-        const inputs = Array.from(document.querySelectorAll('input, textarea, select'))
-          .map((node) => {
-            const element = node as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
-            const tag = element.tagName.toLowerCase();
-            const type = tag === 'input' ? ((element as HTMLInputElement).type || 'text') : tag;
-            const name = element.getAttribute('name') || '';
-            const id = element.getAttribute('id') || '';
-            const value = 'value' in element ? String((element as any).value || '') : '';
-            const label = visibleText(
-              element.closest('label')?.textContent
-              || element.parentElement?.querySelector('label')?.textContent
-              || '',
-            );
-            return { tag, type, name, id, label, value };
-          })
-          .filter((item) => item.name || item.id)
-          .slice(0, 300);
-
-        const globals = Object.keys(window as any)
-          .filter((key) => /(csrf|token|form|field|record|data|master|detail|table|subtable|save|submit)/i.test(key))
-          .slice(0, 100);
-
-        return {
-          title: document.title,
-          url: window.location.href,
-          forms,
-          inputs,
-          globals,
-          bodyPreview: visibleText(document.body.innerText || '').slice(0, 2000),
-        };
-      }).catch((error: any) => ({
+      const frameAnalysis = await frame.evaluate(ANALYZE_FRAME_SCRIPT).catch((error: any) => ({
         url: frameUrl,
         error: error?.message || String(error),
-      }));
+      })) as Record<string, any>;
 
       frameAnalyses.push({
         name: frame.name(),

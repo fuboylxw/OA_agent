@@ -67,6 +67,7 @@ export class StatusService {
       const submitMetadata = ((submission.submitResult as Record<string, any> | null)?.metadata || {}) as Record<string, any>;
       const selectedPath = this.toDeliveryPath(submitMetadata.deliveryPath);
       const execution = await this.deliveryOrchestrator.queryStatus({
+        templateId: submission.templateId,
         connectorId: template.connectorId,
         processCode: template.processCode,
         processName: template.processName || template.processCode,

@@ -3,11 +3,11 @@ import type {
   ArtifactReference,
   BrowserPageSnapshot,
   BrowserSnapshotElement,
-  RpaActionDefinition,
-  RpaRuntimeDefinition,
-  RpaStepDefinition,
+  PageActionDefinition,
+  PageRuntimeDefinition,
+  PageStepDefinition,
 } from '@uniflow/shared-types';
-import type { RpaExecutedStep, RpaExecutionAction } from '../adapter-runtime/rpa-executor';
+import type { PageFlowExecutedStep, PageFlowExecutionAction } from '../adapter-runtime/page-flow-executor';
 import { BrowserEngineFactory, type BrowserEngineAdapter } from '../browser-runtime/browser-engine-adapter';
 import { BrowserSecurityPolicy } from '../browser-runtime/browser-security-policy';
 import { BrowserSessionManager } from '../browser-runtime/browser-session-manager';
@@ -33,7 +33,7 @@ export interface VisionTaskRunResult {
   requestedProvider: string;
   snapshots: BrowserPageSnapshot[];
   finalSnapshot?: BrowserPageSnapshot;
-  executedSteps: RpaExecutedStep[];
+  executedSteps: PageFlowExecutedStep[];
   warnings: BrowserTaskWarning[];
   extractedValues: Record<string, any>;
   artifactRefs: ArtifactReference[];
@@ -63,7 +63,7 @@ export class VisionTaskRuntime {
       engineSelection.warnings,
     );
     const tab = this.sessionManager.getActiveTab(session);
-    const executedSteps: RpaExecutedStep[] = [];
+    const executedSteps: PageFlowExecutedStep[] = [];
     const snapshots: BrowserPageSnapshot[] = [];
     const artifactRefs: ArtifactReference[] = [];
     const seenArtifactIds = new Set<string>();
@@ -186,7 +186,7 @@ export class VisionTaskRuntime {
     engine: BrowserEngineAdapter,
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     element: BrowserSnapshotElement | undefined,
     value: any,
     stabilityTimeoutMs?: number,
@@ -300,14 +300,14 @@ export class VisionTaskRuntime {
 
   private getActionDefinition(
     request: BrowserTaskRequest,
-    action: RpaExecutionAction,
-  ): RpaActionDefinition | undefined {
+    action: PageFlowExecutionAction,
+  ): PageActionDefinition | undefined {
     return action === 'submit'
       ? request.flow.actions?.submit
       : request.flow.actions?.queryStatus;
   }
 
-  private normalizeRuntime(runtime: RpaRuntimeDefinition | undefined): RpaRuntimeDefinition {
+  private normalizeRuntime(runtime: PageRuntimeDefinition | undefined): PageRuntimeDefinition {
     return {
       ...(runtime || {}),
       executorMode: 'browser',
@@ -315,7 +315,7 @@ export class VisionTaskRuntime {
     };
   }
 
-  private resolveValue(step: RpaStepDefinition, payload: Record<string, any>) {
+  private resolveValue(step: PageStepDefinition, payload: Record<string, any>) {
     if (!step.fieldKey) {
       return step.value;
     }
@@ -357,14 +357,14 @@ export class VisionTaskRuntime {
       ?? step.value;
   }
 
-  private resolveUrl(step: RpaStepDefinition, tab: BrowserTabRecord) {
+  private resolveUrl(step: PageStepDefinition, tab: BrowserTabRecord) {
     const candidate = step.target?.kind === 'url'
       ? step.target.value
       : step.value || step.selector || tab.ticket.jumpUrl || tab.flow.platform?.entryUrl || tab.url;
     return this.securityPolicy.sanitizeUrl(candidate);
   }
 
-  private requiresElement(type: RpaStepDefinition['type']) {
+  private requiresElement(type: PageStepDefinition['type']) {
     return type !== 'goto' && type !== 'wait' && type !== 'screenshot';
   }
 

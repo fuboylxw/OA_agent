@@ -1,23 +1,28 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { InjectQueue } from '@nestjs/bull';
-import { Queue } from 'bull';
 import { PrismaService } from '../common/prisma.service';
 import { CreateBootstrapJobDto } from './dto/create-bootstrap-job.dto';
 import axios from 'axios';
-import { randomUUID } from 'crypto';
 import { WorkerAvailabilityService } from './worker-availability.service';
-import { parseRpaFlowDefinitions } from '@uniflow/shared-types';
+import { BootstrapRecoveryService } from './bootstrap-recovery.service';
+import {
+  hasAnyBootstrapPageFlowSourceType,
+  hasPageFlowNetworkRequest,
+  isDirectLinkPageFlowDefinition,
+  parsePageFlowDefinitions,
+} from '@uniflow/shared-types';
 import { TextGuideLlmParserService } from './text-guide-llm-parser.service';
 import { normalizeIdentityScope } from '../common/identity-scope.util';
 import {
   buildPageAutomationFlowBundle,
   buildPageAutomationFlowBundleFromStructuredGuideDocument,
+  parseStructuredTextGuideDocument,
   type StructuredGuideDocument,
 } from '../process-library/process-library-authoring.util';
 
 type BootstrapAccessMode = 'backend_api' | 'direct_link' | 'text_guide';
-type InternalBootstrapMode = 'api_only' | 'rpa_only' | 'hybrid';
-type PageSourceType = 'manual' | 'recording' | 'bundle' | 'direct_link' | 'text_guide';
+type InternalBootstrapMode = 'api_only' | 'page_flow_only' | 'hybrid';
+type RawPageSourceType = 'page_source_raw';
+type StructuredPageSourceType = 'page_source_structured';
 
 const SSRF_BLOCKED_PATTERNS = [
   /^https?:\/\/169\.254\./,
@@ -55,8 +60,8 @@ const BOOTSTRAP_SENSITIVE_AUTH_KEYS = new Set([
 
 const ACCESS_MODE_TO_BOOTSTRAP_MODE: Record<BootstrapAccessMode, InternalBootstrapMode> = {
   backend_api: 'api_only',
-  direct_link: 'rpa_only',
-  text_guide: 'rpa_only',
+  direct_link: 'page_flow_only',
+  text_guide: 'page_flow_only',
 };
 
 @Injectable()
@@ -67,10 +72,10 @@ export class BootstrapService {
     private readonly prisma: PrismaService,
     private readonly workerAvailabilityService: WorkerAvailabilityService,
     private readonly textGuideLlmParserService: TextGuideLlmParserService,
-    @InjectQueue('bootstrap') private readonly bootstrapQueue: Queue,
+    private readonly bootstrapRecoveryService: BootstrapRecoveryService,
   ) {}
 
-  async createJob(dto: CreateBootstrapJobDto) {
+  async createJob(dto: CreateBootstrapJobDto & { createdByUserId?: string | null }) {
     await this.workerAvailabilityService.assertBootstrapWorkerAvailable();
 
     const tenantId = (dto.tenantId || process.env.DEFAULT_TENANT_ID || '').trim();
@@ -110,9 +115,10 @@ export class BootstrapService {
     const accessMode = this.resolveAccessMode({
       accessMode: dto.accessMode,
       bootstrapMode: dto.bootstrapMode,
+      pageFlowContent: dto.pageFlowContent,
     });
-    const normalizedRpaContent = dto.rpaFlowContent
-      ? await this.preparePageAutomationSource(dto.rpaFlowContent, {
+    const normalizedRpaContent = dto.pageFlowContent
+      ? await this.preparePageAutomationSource(dto.pageFlowContent, {
           accessMode,
           connectorName: effectiveName,
           oaUrl: effectiveOaUrl,
@@ -120,7 +126,7 @@ export class BootstrapService {
         })
       : null;
     const hasDeclaredApiSource = Boolean(dto.apiDocContent || dto.apiDocUrl);
-    const hasDeclaredRpaSource = Boolean(normalizedRpaContent?.content);
+    const hasDeclaredRpaSource = Boolean(normalizedRpaContent?.hasRuntimeUsableSource);
 
     this.validateAccessModeSelection({
       accessMode,
@@ -150,7 +156,7 @@ export class BootstrapService {
       hasRpaSource: hasDeclaredRpaSource,
     });
 
-    if (!apiDocContent && !effectiveOaUrl && !normalizedRpaContent?.content) {
+    if (!apiDocContent && !effectiveOaUrl && !normalizedRpaContent?.hasRuntimeUsableSource) {
       throw new BadRequestException('请提供接口文档、OA 地址或页面流程内容');
     }
 
@@ -175,6 +181,7 @@ export class BootstrapService {
     const job = await this.prisma.bootstrapJob.create({
       data: {
         tenantId,
+        createdByUserId: dto.createdByUserId || null,
         connectorId: selectedConnector?.id,
         name: effectiveName,
         identityScope: effectiveIdentityScope,
@@ -224,28 +231,40 @@ export class BootstrapService {
       });
     }
 
-    if (normalizedRpaContent?.content) {
-      const resolvedPageSourceType = this.resolvePageSourceType({
-        accessMode,
-        explicitSourceType: dto.rpaSourceType,
-      });
+    if (dto.pageFlowContent?.trim()) {
       await this.prisma.bootstrapSource.create({
         data: {
           bootstrapJobId: job.id,
-          sourceType: resolvedPageSourceType === 'bundle' ? 'rpa_bundle' : 'manual_rpa',
-          sourceContent: normalizedRpaContent.content,
+          sourceType: this.resolveRawPageSourceType(),
+          sourceContent: dto.pageFlowContent,
           metadata: {
-            sourceType: resolvedPageSourceType,
             accessMode: accessMode || null,
             bootstrapMode,
             platformConfig: dto.platformConfig || null,
-            guideText: normalizedRpaContent.guideText || null,
           },
         },
       });
     }
 
-    await this.enqueueBootstrapJob(job.id, 'CREATED');
+    if (normalizedRpaContent?.structuredGuide) {
+      await this.prisma.bootstrapSource.create({
+        data: {
+          bootstrapJobId: job.id,
+          sourceType: this.resolveStructuredPageSourceType(),
+          sourceContent: normalizedRpaContent.compiledBundleContent
+            || JSON.stringify(normalizedRpaContent.structuredGuide),
+          metadata: {
+            accessMode: accessMode || null,
+            bootstrapMode,
+            platformConfig: dto.platformConfig || null,
+            sourceMaturity: normalizedRpaContent.sourceMaturity || null,
+            containsExecutableDefinitions: normalizedRpaContent.containsExecutableDefinitions === true,
+          },
+        },
+      });
+    }
+
+    await this.bootstrapRecoveryService.enqueueBootstrapJob(job.id, 'CREATED');
 
     const created = await this.prisma.bootstrapJob.findUnique({
       where: { id: job.id },
@@ -311,14 +330,17 @@ export class BootstrapService {
       apiDocContent?: string;
       apiDocUrl?: string;
       apiDocType?: string;
-      rpaFlowContent?: string;
-      rpaSourceType?: string;
+      pageFlowContent?: string;
+      pageFlowSourceType?: string;
       platformConfig?: Record<string, any>;
       accessMode?: BootstrapAccessMode;
       bootstrapMode?: InternalBootstrapMode;
       oaUrl?: string;
       identityScope?: 'teacher' | 'student' | 'both';
       authConfig?: Record<string, any>;
+    },
+    actor?: {
+      userId?: string | null;
     },
   ) {
     const job = await this.prisma.bootstrapJob.findFirst({
@@ -332,23 +354,33 @@ export class BootstrapService {
       throw new BadRequestException('当前初始化任务绑定的连接器仍然存在，无需重新激活');
     }
 
+    const shouldPreserveConnectorId = Boolean(
+      job.connectorId
+      && job.status !== 'PUBLISHED'
+      && job.status !== 'PARTIALLY_PUBLISHED'
+      && job.status !== 'CONNECTOR_DELETED',
+    );
+
     let docUrlToPersist = job.openApiUrl;
     const existingAuthConfig = ((job.authConfig as Record<string, any> | null) || {});
     const nextIdentityScope = normalizeIdentityScope(newDoc?.identityScope || job.identityScope);
     const currentAccessMode = this.resolveAccessMode({
       accessMode: existingAuthConfig.accessMode,
       bootstrapMode: existingAuthConfig.bootstrapMode,
+      currentPageFlowSources: job.sources || [],
     });
     const requestedAccessMode = this.resolveAccessMode({
       accessMode: newDoc?.accessMode,
       bootstrapMode: newDoc?.bootstrapMode,
       currentAccessMode,
       currentBootstrapMode: existingAuthConfig.bootstrapMode,
+      pageFlowContent: newDoc?.pageFlowContent,
+      currentPageFlowSources: mode === 'reuse' ? (job.sources || []) : undefined,
     });
     const reusableHasApiSource = this.hasHistoricalApiSource(job.sources || []) || Boolean(job.openApiUrl);
-    const reusableHasRpaSource = this.hasHistoricalRpaSource(job.sources || []);
-    const normalizedRpaContent = newDoc?.rpaFlowContent
-      ? await this.preparePageAutomationSource(newDoc.rpaFlowContent, {
+    const reusableHasRpaSource = this.hasReusablePageFlowSource(job.sources || []);
+    const normalizedRpaContent = newDoc?.pageFlowContent
+      ? await this.preparePageAutomationSource(newDoc.pageFlowContent, {
           accessMode: requestedAccessMode,
           connectorName: job.name || newDoc?.oaUrl || 'Page flow',
           oaUrl: newDoc?.oaUrl || job.oaUrl || undefined,
@@ -363,7 +395,7 @@ export class BootstrapService {
         : Boolean(newDoc?.apiDocContent || newDoc?.apiDocUrl),
       hasRpaSource: mode === 'reuse'
         ? reusableHasRpaSource
-        : Boolean(normalizedRpaContent?.content),
+        : Boolean(normalizedRpaContent?.hasRuntimeUsableSource),
       currentBootstrapMode: existingAuthConfig.bootstrapMode,
     });
 
@@ -391,17 +423,17 @@ export class BootstrapService {
       this.validateAccessModeSelection({
         accessMode: requestedAccessMode,
         hasApiSource: Boolean(docContent || newDoc?.apiDocUrl),
-        hasRpaSource: Boolean(normalizedRpaContent?.content),
+        hasRpaSource: Boolean(normalizedRpaContent?.hasRuntimeUsableSource),
       });
       nextBootstrapMode = this.resolveBootstrapMode({
         accessMode: requestedAccessMode,
         bootstrapMode: newDoc?.bootstrapMode,
         hasApiSource: Boolean(docContent || newDoc?.apiDocUrl),
-        hasRpaSource: Boolean(normalizedRpaContent?.content),
+        hasRpaSource: Boolean(normalizedRpaContent?.hasRuntimeUsableSource),
         currentBootstrapMode: existingAuthConfig.bootstrapMode,
       });
 
-      if (!docContent && !normalizedRpaContent?.content) {
+      if (!docContent && !normalizedRpaContent?.hasRuntimeUsableSource) {
         throw new BadRequestException('请提供新的接口文档内容、接口文档链接或页面流程内容');
       }
 
@@ -422,31 +454,45 @@ export class BootstrapService {
             },
           },
         });
-      } else if (nextBootstrapMode === 'rpa_only') {
+      } else if (nextBootstrapMode === 'page_flow_only') {
         docUrlToPersist = null;
       }
 
-      if (normalizedRpaContent?.content) {
-        const resolvedPageSourceType = this.resolvePageSourceType({
-          accessMode: requestedAccessMode,
-          explicitSourceType: newDoc.rpaSourceType,
-        });
+      if (newDoc?.pageFlowContent?.trim()) {
         await this.prisma.bootstrapSource.create({
           data: {
             bootstrapJobId: jobId,
-            sourceType: resolvedPageSourceType === 'bundle' ? 'rpa_bundle' : 'manual_rpa',
-            sourceContent: normalizedRpaContent.content,
+            sourceType: this.resolveRawPageSourceType(),
+            sourceContent: newDoc.pageFlowContent,
             metadata: {
-              sourceType: resolvedPageSourceType,
               accessMode: requestedAccessMode || null,
               bootstrapMode: nextBootstrapMode,
               platformConfig: newDoc.platformConfig || null,
-              guideText: normalizedRpaContent.guideText || null,
               reactivatedAt: new Date().toISOString(),
             },
           },
         });
       }
+
+      if (normalizedRpaContent?.structuredGuide) {
+        await this.prisma.bootstrapSource.create({
+          data: {
+            bootstrapJobId: jobId,
+            sourceType: this.resolveStructuredPageSourceType(),
+            sourceContent: normalizedRpaContent.compiledBundleContent
+              || JSON.stringify(normalizedRpaContent.structuredGuide),
+            metadata: {
+              accessMode: requestedAccessMode || null,
+              bootstrapMode: nextBootstrapMode,
+              platformConfig: newDoc.platformConfig || null,
+              reactivatedAt: new Date().toISOString(),
+              sourceMaturity: normalizedRpaContent.sourceMaturity || null,
+              containsExecutableDefinitions: normalizedRpaContent.containsExecutableDefinitions === true,
+            },
+          },
+        });
+      }
+
     } else {
       const latestSource = job.sources
         .filter((s) => s.sourceContent)
@@ -457,7 +503,7 @@ export class BootstrapService {
       }
     }
 
-    if (nextBootstrapMode === 'rpa_only') {
+    if (nextBootstrapMode === 'page_flow_only') {
       docUrlToPersist = null;
     }
 
@@ -488,7 +534,8 @@ export class BootstrapService {
         recoveryAttemptCount: 0,
         reconcileAttemptCount: 0,
         completedAt: null,
-        connectorId: null,
+        connectorId: shouldPreserveConnectorId ? job.connectorId : null,
+        createdByUserId: actor?.userId || job.createdByUserId || null,
         oaUrl: newDoc?.oaUrl || job.oaUrl,
         identityScope: nextIdentityScope,
         openApiUrl: docUrlToPersist,
@@ -496,7 +543,7 @@ export class BootstrapService {
       },
     });
 
-    await this.enqueueBootstrapJob(jobId, 'CREATED');
+    await this.bootstrapRecoveryService.enqueueBootstrapJob(jobId, 'CREATED');
 
     return { jobId, mode, status: 'CREATED' };
   }
@@ -536,18 +583,24 @@ export class BootstrapService {
   }
 
   private async preparePageAutomationSource(
-    rpaFlowContent: string,
+    pageFlowContent: string,
     input: {
       accessMode?: BootstrapAccessMode;
       connectorName?: string;
       oaUrl?: string;
       platformConfig?: Record<string, any>;
     },
-  ): Promise<{ content: string; guideText?: string }> {
+  ): Promise<{
+    hasRuntimeUsableSource: boolean;
+    structuredGuide?: StructuredGuideDocument;
+    compiledBundleContent?: string;
+    containsExecutableDefinitions?: boolean;
+    sourceMaturity?: 'executable' | 'semantic_draft';
+  }> {
     const compilerAccessMode = input.accessMode === 'direct_link'
       ? 'direct_link'
       : (input.accessMode === 'text_guide' ? 'text_guide' : null);
-    const definitions = parseRpaFlowDefinitions(rpaFlowContent);
+    const definitions = parsePageFlowDefinitions(pageFlowContent);
     if (definitions.length > 0) {
       if (!compilerAccessMode) {
         throw new BadRequestException('页面流程内容无效，无法识别可执行步骤');
@@ -555,24 +608,26 @@ export class BootstrapService {
       if (
         input.accessMode === 'text_guide'
         && definitions.some((definition) =>
-          this.isDirectLinkDefinition(definition)
-          || this.hasNetworkRequest((definition as Record<string, any>)?.runtime?.networkSubmit)
-          || this.hasNetworkRequest((definition as Record<string, any>)?.runtime?.networkStatus),
+          this.isDirectLinkDefinition(definition),
         )
       ) {
         throw new BadRequestException('文字示教接入不能使用链接直达流程定义，请改为链接直达模式');
       }
-      const normalized = buildPageAutomationFlowBundle({
-        content: rpaFlowContent,
+      buildPageAutomationFlowBundle({
+        content: pageFlowContent,
         accessMode: compilerAccessMode,
         connectorBaseUrl: input.oaUrl,
         platformConfig: input.platformConfig,
         processName: input.connectorName,
       });
-      return { content: JSON.stringify(normalized) };
+      return {
+        hasRuntimeUsableSource: true,
+        containsExecutableDefinitions: true,
+        sourceMaturity: 'executable',
+      };
     }
 
-    const trimmedContent = rpaFlowContent.trim();
+    const trimmedContent = pageFlowContent.trim();
     if (input.accessMode === 'direct_link' && /^[{\[]/.test(trimmedContent)) {
       throw new BadRequestException('页面流程内容无效，无法识别可执行步骤');
     }
@@ -581,31 +636,43 @@ export class BootstrapService {
       throw new BadRequestException('页面流程内容无效，无法识别可执行步骤');
     }
 
-    let finalized: ReturnType<typeof buildPageAutomationFlowBundle>;
-    try {
-      finalized = buildPageAutomationFlowBundle({
-        content: rpaFlowContent,
+    const deterministicStructuredGuide = parseStructuredTextGuideDocument(pageFlowContent);
+    if (deterministicStructuredGuide) {
+      const compiledBundle = buildPageAutomationFlowBundleFromStructuredGuideDocument({
+        parsedDocument: deterministicStructuredGuide,
         accessMode: compilerAccessMode,
         connectorBaseUrl: input.oaUrl,
         platformConfig: input.platformConfig,
         processName: input.connectorName,
       });
-    } catch {
-      const parsedDocument = await this.tryBuildTextGuideFlowBundleWithLlm(rpaFlowContent, input);
-      if (!parsedDocument) {
-        throw new BadRequestException('页面流程内容无效，无法识别可执行步骤');
-      }
-      finalized = buildPageAutomationFlowBundleFromStructuredGuideDocument({
-        parsedDocument,
-        accessMode: compilerAccessMode,
-        connectorBaseUrl: input.oaUrl,
-        platformConfig: input.platformConfig,
-        processName: input.connectorName,
-      });
+      return {
+        hasRuntimeUsableSource: true,
+        structuredGuide: deterministicStructuredGuide,
+        compiledBundleContent: JSON.stringify(compiledBundle),
+        containsExecutableDefinitions: false,
+        sourceMaturity: 'semantic_draft',
+      };
     }
+
+    const llmStructuredGuide = await this.tryBuildTextGuideFlowBundleWithLlm(pageFlowContent, input);
+    if (!llmStructuredGuide) {
+      throw new BadRequestException('页面流程内容无效，无法识别可执行步骤');
+    }
+
+    const compiledBundle = buildPageAutomationFlowBundleFromStructuredGuideDocument({
+      parsedDocument: llmStructuredGuide,
+      accessMode: compilerAccessMode,
+      connectorBaseUrl: input.oaUrl,
+      platformConfig: input.platformConfig,
+      processName: input.connectorName,
+    });
+
     return {
-      content: JSON.stringify(finalized),
-      guideText: rpaFlowContent,
+      hasRuntimeUsableSource: true,
+      structuredGuide: llmStructuredGuide,
+      compiledBundleContent: JSON.stringify(compiledBundle),
+      containsExecutableDefinitions: false,
+      sourceMaturity: 'semantic_draft',
     };
   }
 
@@ -624,16 +691,16 @@ export class BootstrapService {
       if (input.bootstrapMode === 'hybrid' && !input.hasRpaSource) {
         throw new BadRequestException('混合模式必须提供页面流程内容');
       }
-      if (input.bootstrapMode === 'rpa_only' && !input.hasRpaSource) {
+      if (input.bootstrapMode === 'page_flow_only' && !input.hasRpaSource) {
         throw new BadRequestException('页面流程模式必须提供页面流程内容');
       }
       return input.bootstrapMode;
     }
 
     if (input.hasApiSource && input.hasRpaSource) return 'hybrid';
-    if (input.hasRpaSource) return 'rpa_only';
+    if (input.hasRpaSource) return 'page_flow_only';
     if (input.hasApiSource) return 'api_only';
-    if (input.currentBootstrapMode === 'api_only' || input.currentBootstrapMode === 'rpa_only' || input.currentBootstrapMode === 'hybrid') {
+    if (input.currentBootstrapMode === 'api_only' || input.currentBootstrapMode === 'page_flow_only' || input.currentBootstrapMode === 'hybrid') {
       return input.currentBootstrapMode;
     }
     return 'api_only';
@@ -644,6 +711,8 @@ export class BootstrapService {
     bootstrapMode?: unknown;
     currentAccessMode?: BootstrapAccessMode;
     currentBootstrapMode?: unknown;
+    pageFlowContent?: string;
+    currentPageFlowSources?: Array<{ sourceType?: string | null; sourceContent?: string | null }>;
   }): BootstrapAccessMode | undefined {
     const normalized = String(input.accessMode || '').trim().toLowerCase();
     if (normalized === 'backend_api' || normalized === 'direct_link' || normalized === 'text_guide') {
@@ -652,7 +721,12 @@ export class BootstrapService {
 
     const bootstrapMode = String(input.bootstrapMode || '').trim().toLowerCase();
     if (bootstrapMode === 'api_only') return 'backend_api';
-    if (bootstrapMode === 'rpa_only') return 'direct_link';
+    if (bootstrapMode === 'page_flow_only') {
+      return this.inferCompatPageFlowAccessMode({
+        pageFlowContent: input.pageFlowContent,
+        currentPageFlowSources: input.currentPageFlowSources,
+      }) || input.currentAccessMode;
+    }
 
     if (input.currentAccessMode) {
       return input.currentAccessMode;
@@ -660,7 +734,53 @@ export class BootstrapService {
 
     const currentBootstrapMode = String(input.currentBootstrapMode || '').trim().toLowerCase();
     if (currentBootstrapMode === 'api_only') return 'backend_api';
-    if (currentBootstrapMode === 'rpa_only') return 'direct_link';
+    if (currentBootstrapMode === 'page_flow_only') {
+      return this.inferCompatPageFlowAccessMode({
+        currentPageFlowSources: input.currentPageFlowSources,
+      });
+    }
+    return undefined;
+  }
+
+  private inferCompatPageFlowAccessMode(input: {
+    pageFlowContent?: string;
+    currentPageFlowSources?: Array<{ sourceType?: string | null; sourceContent?: string | null }>;
+  }): BootstrapAccessMode | undefined {
+    const candidateContents = [
+      input.pageFlowContent,
+      ...(input.currentPageFlowSources || [])
+        .filter((source) => hasAnyBootstrapPageFlowSourceType(source.sourceType))
+        .map((source) => source.sourceContent || undefined),
+    ]
+      .map((content) => String(content || '').trim())
+      .filter(Boolean);
+
+    for (const content of candidateContents) {
+      const detectedMode = this.detectPageFlowAccessModeFromContent(content);
+      if (detectedMode) {
+        return detectedMode;
+      }
+    }
+
+    if (candidateContents.length > 0) {
+      return 'text_guide';
+    }
+
+    return undefined;
+  }
+
+  private detectPageFlowAccessModeFromContent(content: string): BootstrapAccessMode | undefined {
+    const definitions = parsePageFlowDefinitions(content);
+    if (definitions.length > 0) {
+      return definitions.some((definition) => this.isDirectLinkDefinition(definition))
+        ? 'direct_link'
+        : 'text_guide';
+    }
+
+    if (parseStructuredTextGuideDocument(content)) {
+      return 'text_guide';
+    }
+
     return undefined;
   }
 
@@ -700,30 +820,12 @@ export class BootstrapService {
     }
   }
 
-  private resolvePageSourceType(input: {
-    accessMode?: BootstrapAccessMode;
-    explicitSourceType?: string;
-  }): PageSourceType {
-    const explicit = String(input.explicitSourceType || '').trim().toLowerCase();
-    if (
-      explicit === 'manual'
-      || explicit === 'recording'
-      || explicit === 'bundle'
-      || explicit === 'direct_link'
-      || explicit === 'text_guide'
-    ) {
-      return explicit as PageSourceType;
-    }
+  private resolveRawPageSourceType(): RawPageSourceType {
+    return 'page_source_raw';
+  }
 
-    if (input.accessMode === 'text_guide') {
-      return 'text_guide';
-    }
-
-    if (input.accessMode === 'direct_link') {
-      return 'direct_link';
-    }
-
-    return 'manual';
+  private resolveStructuredPageSourceType(): StructuredPageSourceType {
+    return 'page_source_structured';
   }
 
   private hasHistoricalApiSource(sources: Array<{ sourceType?: string | null; sourceContent?: string | null; sourceUrl?: string | null }>) {
@@ -733,8 +835,10 @@ export class BootstrapService {
     );
   }
 
-  private hasHistoricalRpaSource(sources: Array<{ sourceType?: string | null }>) {
-    return sources.some((source) => ['manual_rpa', 'rpa_bundle'].includes(source.sourceType || ''));
+  private hasReusablePageFlowSource(sources: Array<{ sourceType?: string | null }>) {
+    return sources.some((source) =>
+      hasAnyBootstrapPageFlowSourceType(source.sourceType),
+    );
   }
 
   private async tryBuildTextGuideFlowBundleWithLlm(
@@ -808,28 +912,30 @@ export class BootstrapService {
     }
   }
 
-  private isDirectLinkDefinition(definition: Record<string, any> | null | undefined) {
-    if (!definition || typeof definition !== 'object') {
-      return false;
+  private async tryBuildStructuredGuideSource(
+    guideText: string,
+    input: {
+      accessMode?: BootstrapAccessMode;
+      connectorName?: string;
+      oaUrl?: string;
+      platformConfig?: Record<string, any>;
+    },
+  ): Promise<StructuredGuideDocument | null> {
+    if (input.accessMode !== 'text_guide' && input.accessMode !== 'direct_link') {
+      return null;
     }
 
-    const metadata = definition.metadata && typeof definition.metadata === 'object'
-      ? definition.metadata as Record<string, any>
-      : {};
-    const accessMode = String(definition.accessMode || metadata.accessMode || '').trim().toLowerCase();
-    const sourceType = String(definition.sourceType || metadata.sourceType || '').trim().toLowerCase();
-
-    return accessMode === 'direct_link' || sourceType === 'direct_link';
+    return this.tryBuildTextGuideFlowBundleWithLlm(guideText, {
+      connectorName: input.connectorName,
+      oaUrl: input.oaUrl,
+      platformConfig: input.platformConfig,
+    });
   }
 
-  private hasNetworkRequest(value: unknown) {
-    return Boolean(
-      value
-      && typeof value === 'object'
-      && !Array.isArray(value)
-      && typeof (value as Record<string, any>).url === 'string'
-      && (value as Record<string, any>).url.trim(),
-    );
+  private isDirectLinkDefinition(definition: Record<string, any> | null | undefined) {
+    return isDirectLinkPageFlowDefinition(definition)
+      || hasPageFlowNetworkRequest((definition as Record<string, any> | null | undefined)?.runtime?.networkSubmit)
+      || hasPageFlowNetworkRequest((definition as Record<string, any> | null | undefined)?.runtime?.networkStatus);
   }
 
   private sanitizeBootstrapJob<T extends { authConfig?: any } | null>(job: T): T {
@@ -869,48 +975,61 @@ export class BootstrapService {
       throw new BadRequestException('已发布并绑定连接器的初始化任务不可删除');
     }
 
-    await this.prisma.bootstrapJob.delete({ where: { id: jobId } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.bootstrapJob.delete({ where: { id: jobId } });
+
+      if (!job.connectorId) {
+        return;
+      }
+
+      const connector = await tx.connector.findFirst({
+        where: {
+          id: job.connectorId,
+          tenantId,
+        },
+        select: {
+          id: true,
+          _count: {
+            select: {
+              bootstrapJobs: true,
+              processTemplates: true,
+              remoteProcesses: true,
+              mcpTools: true,
+              toolRegistries: true,
+              toolVersions: true,
+              verificationLedgers: true,
+              referenceDatasets: true,
+              apiUploadJobs: true,
+            },
+          },
+        },
+      });
+
+      if (!connector) {
+        return;
+      }
+
+      const counts = connector._count;
+      const onlyBootstrapJob = counts.bootstrapJobs === 0;
+      const hasPublishedArtifacts = (
+        counts.processTemplates
+        + counts.remoteProcesses
+        + counts.mcpTools
+        + counts.toolRegistries
+        + counts.toolVersions
+        + counts.verificationLedgers
+        + counts.referenceDatasets
+        + counts.apiUploadJobs
+      ) > 0;
+
+      if (onlyBootstrapJob && !hasPublishedArtifacts) {
+        await tx.connector.delete({
+          where: { id: connector.id },
+        });
+      }
+    });
 
     return { deleted: true, jobId };
   }
 
-  private async enqueueBootstrapJob(jobId: string, status: string) {
-    const queueJobId = randomUUID();
-    const now = new Date();
-
-    await this.prisma.bootstrapJob.update({
-      where: { id: jobId },
-      data: {
-        status,
-        currentStage: status,
-        queueJobId,
-        stageStartedAt: now,
-        lastHeartbeatAt: now,
-        stalledReason: null,
-      },
-    });
-
-    try {
-      await this.bootstrapQueue.add(
-        'process',
-        { jobId, queueJobId },
-        {
-          jobId: queueJobId,
-          removeOnComplete: 20,
-          removeOnFail: 50,
-        },
-      );
-    } catch (error: any) {
-      const reason = `Bootstrap job enqueue failed: ${error.message}`;
-      await this.prisma.bootstrapJob.update({
-        where: { id: jobId },
-        data: {
-          stalledReason: reason,
-          lastError: reason,
-          lastHeartbeatAt: new Date(),
-        },
-      }).catch(() => {});
-      throw error;
-    }
-  }
 }

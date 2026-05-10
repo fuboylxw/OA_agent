@@ -14,6 +14,7 @@ import { apiClient } from '../lib/api-client';
 import {
   ACCESS_MODE_META,
   type AccessModeKey as AccessMode,
+  RESOLVED_ACCESS_MODE_META,
   resolveAccessModeFromAuthConfig,
 } from '../lib/connector-access-mode';
 import {
@@ -23,7 +24,7 @@ import {
 } from '../lib/identity-scope';
 import { FLOW_TEXT_TEMPLATE_PLACEHOLDERS } from '../lib/flow-text-templates';
 
-const TERMINAL_STATUSES = ['PUBLISHED', 'FAILED', 'VALIDATION_FAILED', 'PARTIALLY_PUBLISHED', 'MANUAL_REVIEW'];
+const TERMINAL_STATUSES = ['PUBLISHED', 'FAILED', 'VALIDATION_FAILED', 'PARTIALLY_PUBLISHED', 'MANUAL_REVIEW', 'AUTH_PENDING'];
 type ReactivateMode = 'reuse' | 'new';
 type ExecutorMode = 'local' | 'browser' | 'http' | 'stub';
 type ApiDocType = 'openapi' | 'swagger' | 'custom';
@@ -48,7 +49,7 @@ type BootstrapFormState = {
   apiDocType: ApiDocType;
   apiDocContent: string;
   apiDocUrl: string;
-  rpaFlowContent: string;
+  pageFlowContent: string;
   platformConfig: PlatformConfig;
   authConfig: Record<string, any>;
 };
@@ -84,7 +85,7 @@ function createEmptyFormState(): BootstrapFormState {
     apiDocType: 'openapi',
     apiDocContent: '',
     apiDocUrl: '',
-    rpaFlowContent: '',
+    pageFlowContent: '',
     platformConfig: {
       entryUrl: '',
       targetSystem: '',
@@ -110,22 +111,27 @@ function normalizePlatformConfig(value: Record<string, any> | null | undefined) 
 }
 
 function toLegacyBootstrapMode(accessMode: AccessMode) {
-  return accessMode === 'backend_api' ? 'api_only' : 'rpa_only';
+  return accessMode === 'backend_api' ? 'api_only' : 'page_flow_only';
 }
 
 function resolveAccessModeFromJob(job: BootstrapJob): AccessMode {
   return resolveAccessModeFromAuthConfig(job?.authConfig) || 'backend_api';
 }
 
+function resolveDisplayAccessModeFromJob(job: BootstrapJob) {
+  const resolved = resolveAccessModeFromAuthConfig(job?.authConfig);
+  return resolved || 'unknown';
+}
+
 function getBootstrapValidationMessage(
-  value: Pick<BootstrapFormState, 'connectorMode' | 'connectorId' | 'oaUrl' | 'identityScope' | 'accessMode' | 'apiDocContent' | 'apiDocUrl' | 'rpaFlowContent'>,
+  value: Pick<BootstrapFormState, 'connectorMode' | 'connectorId' | 'oaUrl' | 'identityScope' | 'accessMode' | 'apiDocContent' | 'apiDocUrl' | 'pageFlowContent'>,
 ) {
   if (value.connectorMode === 'existing' && !value.connectorId) return '请选择要导入的连接器。';
   if (value.connectorMode === 'new' && !value.oaUrl.trim()) return '创建新连接器时必须填写系统网址。';
   if (value.connectorMode === 'new' && !value.identityScope) return '创建新连接器时必须指定适用身份范围。';
 
   const hasApi = Boolean(value.apiDocContent.trim());
-  const hasRpa = Boolean(value.rpaFlowContent.trim());
+  const hasRpa = Boolean(value.pageFlowContent.trim());
 
   if (value.accessMode === 'backend_api' && !hasApi) return '接口接入必须提供接口文档。';
   if (value.accessMode === 'direct_link' && !hasRpa) return '链接直达接入必须提供页面流程 JSON 或流程化文字模板。';
@@ -155,9 +161,9 @@ function buildPayload(formData: BootstrapFormState) {
     return payload;
   }
 
-  if (formData.rpaFlowContent.trim()) {
-    payload.rpaFlowContent = formData.rpaFlowContent.trim();
-    payload.rpaSourceType = formData.accessMode === 'text_guide' ? 'text_guide' : 'direct_link';
+  if (formData.pageFlowContent.trim()) {
+    payload.pageFlowContent = formData.pageFlowContent.trim();
+    payload.pageFlowSourceType = formData.accessMode === 'text_guide' ? 'text_guide' : 'direct_link';
   }
 
   const platformConfig = normalizePlatformConfig(formData.platformConfig);
@@ -175,6 +181,7 @@ function getStatusMeta(job: BootstrapJob) {
   const map: Record<string, { label: string; tone: string }> = {
     PUBLISHED: { label: '已发布', tone: 'bg-green-100 text-green-700' },
     PARTIALLY_PUBLISHED: { label: '部分发布', tone: 'bg-yellow-100 text-yellow-800' },
+    AUTH_PENDING: { label: '待认证', tone: 'bg-amber-100 text-amber-800' },
     FAILED: { label: '失败', tone: 'bg-red-100 text-red-700' },
     VALIDATION_FAILED: { label: '校验失败', tone: 'bg-red-100 text-red-700' },
     MANUAL_REVIEW: { label: '人工审核', tone: 'bg-red-100 text-red-700' },
@@ -533,8 +540,8 @@ function FlowFields({
       <textarea
         rows={12}
         className="w-full rounded-lg border border-gray-300 px-3 py-2.5 font-mono text-sm focus:border-transparent focus:outline-none focus:ring-2 focus:ring-blue-500"
-        value={state.rpaFlowContent}
-        onChange={(e) => onChange((prev) => ({ ...prev, rpaFlowContent: e.target.value }))}
+        value={state.pageFlowContent}
+        onChange={(e) => onChange((prev) => ({ ...prev, pageFlowContent: e.target.value }))}
         placeholder={placeholder}
       />
       <p className="text-xs text-gray-500">
@@ -631,7 +638,7 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
     total: jobs.length,
     running: jobs.filter((job) => !TERMINAL_STATUSES.includes(job.status)).length,
     published: jobs.filter((job) => ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(job.status)).length,
-    failed: jobs.filter((job) => ['FAILED', 'VALIDATION_FAILED', 'MANUAL_REVIEW'].includes(job.status)).length,
+    failed: jobs.filter((job) => ['FAILED', 'VALIDATION_FAILED', 'MANUAL_REVIEW', 'AUTH_PENDING'].includes(job.status)).length,
   }), [jobs]);
 
   const createValidationMessage = getBootstrapValidationMessage(formData);
@@ -657,7 +664,7 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
   const handleFileUpload = (
     event: ChangeEvent<HTMLInputElement>,
     setter: FormSetter,
-    field: 'apiDocContent' | 'rpaFlowContent',
+    field: 'apiDocContent' | 'pageFlowContent',
     setName?: (name: string) => void,
   ) => {
     const file = event.target.files?.[0];
@@ -669,7 +676,7 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
       setter((prev) => (
         field === 'apiDocContent'
           ? { ...prev, apiDocContent: content }
-          : { ...prev, rpaFlowContent: content }
+          : { ...prev, pageFlowContent: content }
       ));
     };
     reader.readAsText(file);
@@ -765,13 +772,14 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
               {jobs.map((job) => {
                 const status = getStatusMeta(job);
                 const accessMode = resolveAccessModeFromJob(job);
-                const canReactivate = ['FAILED', 'VALIDATION_FAILED', 'PARTIALLY_PUBLISHED', 'MANUAL_REVIEW', 'CONNECTOR_DELETED'].includes(status.code);
-                const canDelete = ['FAILED', 'VALIDATION_FAILED', 'MANUAL_REVIEW', 'CONNECTOR_DELETED'].includes(status.code)
+                const displayAccessMode = resolveDisplayAccessModeFromJob(job);
+                const canReactivate = ['FAILED', 'VALIDATION_FAILED', 'PARTIALLY_PUBLISHED', 'MANUAL_REVIEW', 'CONNECTOR_DELETED', 'AUTH_PENDING'].includes(status.code);
+                const canDelete = ['FAILED', 'VALIDATION_FAILED', 'MANUAL_REVIEW', 'CONNECTOR_DELETED', 'AUTH_PENDING'].includes(status.code)
                   || (['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(status.code) && !job.connectorId);
                 return (
                   <tr key={job.id}>
                     <td className="px-4 py-3"><div className="text-sm font-medium text-gray-900">{job.name || `任务 #${job.id.substring(0, 8)}`}</div><div className="text-xs text-gray-500">{job.oaUrl || job.openApiUrl || '-'}{` · ${IDENTITY_SCOPE_META[normalizeIdentityScope(job.identityScope)].badge}`}</div></td>
-                    <td className="hidden px-4 py-3 sm:table-cell"><span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{ACCESS_MODE_META[accessMode].badge}</span></td>
+                    <td className="hidden px-4 py-3 sm:table-cell"><span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{RESOLVED_ACCESS_MODE_META[displayAccessMode].badge}</span></td>
                     <td className="px-4 py-3"><span className={`rounded-full px-2 py-0.5 text-xs font-medium ${status.tone}`}>{status.label}</span></td>
                     <td className="hidden px-4 py-3 text-xs text-gray-500 md:table-cell">{formatDate(job.createdAt)}</td>
                     <td className="px-4 py-3 text-right"><div className="flex items-center justify-end gap-2"><Link href={`/bootstrap/${job.id}`} className="text-xs font-medium text-blue-600 hover:text-blue-800">详情</Link>{canReactivate && <button onClick={() => openReactivateModal(job)} className="text-xs font-medium text-orange-600 hover:text-orange-800">重新激活</button>}{canDelete && <button onClick={() => setDeleteConfirm(job)} className="text-xs font-medium text-red-600 hover:text-red-800">删除</button>}</div></td>
@@ -782,9 +790,9 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
           </table>
         </div>
 
-        {showCreateModal && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl bg-white shadow-xl"><div className="flex items-center justify-between border-b border-gray-200 px-8 py-5"><div><h2 className="text-xl font-bold text-gray-900">新建初始化任务</h2><p className="mt-0.5 text-sm text-gray-500">初始化中心用于批量导入流程，并在需要时创建新的连接器。</p></div><button onClick={closeCreateModal} className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-gray-100"><i className="fas fa-times text-gray-500"></i></button></div><div className="flex-1 space-y-6 overflow-y-auto px-8 py-6">{createError && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">{createError}</div>}<SourceSystemFields connectors={connectors} state={formData} onChange={setFormData} /><ModeCards value={formData.accessMode} onChange={(accessMode) => setFormData((prev) => ({ ...prev, accessMode }))} /><BasicFields state={formData} onChange={setFormData} />{formData.accessMode === 'backend_api' ? <ApiDocFields uploadFileName={uploadFileName} onFileUpload={(event) => handleFileUpload(event, setFormData, 'apiDocContent', setUploadFileName)} /> : <FlowFields state={formData} onChange={setFormData} uploadFileName={flowUploadFileName} onFileUpload={(event) => handleFileUpload(event, setFormData, 'rpaFlowContent', setFlowUploadFileName)} />}<AdvancedFields state={formData} onChange={setFormData} showPlatformFields={formData.accessMode !== 'backend_api'} /></div><div className="flex items-center gap-3 border-t border-gray-200 bg-gray-50 px-8 py-5"><button onClick={closeCreateModal} className="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-100">取消</button><div className="flex-1">{createValidationMessage && <p className="text-xs text-amber-700">{createValidationMessage}</p>}</div><button onClick={createJob} disabled={creating || Boolean(createValidationMessage)} title={createValidationMessage || undefined} className="rounded-lg bg-blue-600 px-6 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">{creating ? '创建中...' : '创建任务'}</button></div></div></div>}
+        {showCreateModal && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl bg-white shadow-xl"><div className="flex items-center justify-between border-b border-gray-200 px-8 py-5"><div><h2 className="text-xl font-bold text-gray-900">新建初始化任务</h2><p className="mt-0.5 text-sm text-gray-500">初始化中心用于批量导入流程，并在需要时创建新的连接器。</p></div><button onClick={closeCreateModal} className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-gray-100"><i className="fas fa-times text-gray-500"></i></button></div><div className="flex-1 space-y-6 overflow-y-auto px-8 py-6">{createError && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">{createError}</div>}<SourceSystemFields connectors={connectors} state={formData} onChange={setFormData} /><ModeCards value={formData.accessMode} onChange={(accessMode) => setFormData((prev) => ({ ...prev, accessMode }))} /><BasicFields state={formData} onChange={setFormData} />{formData.accessMode === 'backend_api' ? <ApiDocFields uploadFileName={uploadFileName} onFileUpload={(event) => handleFileUpload(event, setFormData, 'apiDocContent', setUploadFileName)} /> : <FlowFields state={formData} onChange={setFormData} uploadFileName={flowUploadFileName} onFileUpload={(event) => handleFileUpload(event, setFormData, 'pageFlowContent', setFlowUploadFileName)} />}<AdvancedFields state={formData} onChange={setFormData} showPlatformFields={formData.accessMode !== 'backend_api'} /></div><div className="flex items-center gap-3 border-t border-gray-200 bg-gray-50 px-8 py-5"><button onClick={closeCreateModal} className="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-100">取消</button><div className="flex-1">{createValidationMessage && <p className="text-xs text-amber-700">{createValidationMessage}</p>}</div><button onClick={createJob} disabled={creating || Boolean(createValidationMessage)} title={createValidationMessage || undefined} className="rounded-lg bg-blue-600 px-6 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">{creating ? '创建中...' : '创建任务'}</button></div></div></div>}
 
-        {reactivateJob && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl bg-white shadow-xl"><div className="flex items-center justify-between border-b border-gray-200 px-8 py-5"><div><h2 className="text-xl font-bold text-gray-900">重新激活初始化任务</h2><p className="mt-0.5 text-sm text-gray-500">{reactivateJob.name || `任务 #${reactivateJob.id.substring(0, 8)}`}</p></div><button onClick={closeReactivateModal} className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-gray-100"><i className="fas fa-times text-gray-500"></i></button></div><div className="flex-1 space-y-6 overflow-y-auto px-8 py-6">{reactivateError && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">{reactivateError}</div>}<div className="rounded-lg border border-blue-100 bg-blue-50/80 px-4 py-3 text-xs leading-5 text-blue-800">重新激活会重新创建该任务对应的连接器，并恢复这条初始化任务导入的流程。</div><div className="space-y-3"><label className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${reactivateMode === 'reuse' ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:bg-gray-50'}`} onClick={() => setReactivateMode('reuse')}><input type="radio" checked={reactivateMode === 'reuse'} readOnly className="mt-0.5" /><div><p className="text-sm font-medium text-gray-900">复用历史材料</p><p className="mt-0.5 text-xs text-gray-500">沿用这条初始化任务上次的材料，恢复它原先导入的流程。</p></div></label><label className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${reactivateMode === 'new' ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:bg-gray-50'}`} onClick={() => setReactivateMode('new')}><input type="radio" checked={reactivateMode === 'new'} readOnly className="mt-0.5" /><div><p className="text-sm font-medium text-gray-900">换新材料</p><p className="mt-0.5 text-xs text-gray-500">切换接入方式或重新上传新的初始化内容。</p></div></label></div><ModeCards value={reactivateDoc.accessMode} onChange={(accessMode) => setReactivateDoc((prev) => ({ ...prev, accessMode }))} /><BasicFields state={reactivateDoc} onChange={setReactivateDoc} />{reactivateMode === 'new' && (reactivateDoc.accessMode === 'backend_api' ? <ApiDocFields uploadFileName={reactivateFileName} onFileUpload={(event) => handleFileUpload(event, setReactivateDoc, 'apiDocContent', setReactivateFileName)} /> : <FlowFields state={reactivateDoc} onChange={setReactivateDoc} uploadFileName={reactivateFlowFileName} onFileUpload={(event) => handleFileUpload(event, setReactivateDoc, 'rpaFlowContent', setReactivateFlowFileName)} />)}<AdvancedFields state={reactivateDoc} onChange={setReactivateDoc} showPlatformFields={reactivateDoc.accessMode !== 'backend_api'} /></div><div className="flex items-center gap-3 border-t border-gray-200 bg-gray-50 px-8 py-5"><button onClick={closeReactivateModal} className="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-100">取消</button><div className="flex-1">{reactivateValidationMessage && <p className="text-xs text-amber-700">{reactivateValidationMessage}</p>}</div><button onClick={handleReactivate} disabled={reactivating || (reactivateMode === 'new' && Boolean(reactivateValidationMessage))} title={reactivateValidationMessage || undefined} className="rounded-lg bg-blue-600 px-6 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">{reactivating ? '处理中...' : '重新激活'}</button></div></div></div>}
+        {reactivateJob && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl bg-white shadow-xl"><div className="flex items-center justify-between border-b border-gray-200 px-8 py-5"><div><h2 className="text-xl font-bold text-gray-900">重新激活初始化任务</h2><p className="mt-0.5 text-sm text-gray-500">{reactivateJob.name || `任务 #${reactivateJob.id.substring(0, 8)}`}</p></div><button onClick={closeReactivateModal} className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-gray-100"><i className="fas fa-times text-gray-500"></i></button></div><div className="flex-1 space-y-6 overflow-y-auto px-8 py-6">{reactivateError && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">{reactivateError}</div>}<div className="rounded-lg border border-blue-100 bg-blue-50/80 px-4 py-3 text-xs leading-5 text-blue-800">重新激活会重新创建该任务对应的连接器，并恢复这条初始化任务导入的流程。</div><div className="space-y-3"><label className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${reactivateMode === 'reuse' ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:bg-gray-50'}`} onClick={() => setReactivateMode('reuse')}><input type="radio" checked={reactivateMode === 'reuse'} readOnly className="mt-0.5" /><div><p className="text-sm font-medium text-gray-900">复用历史材料</p><p className="mt-0.5 text-xs text-gray-500">沿用这条初始化任务上次的材料，恢复它原先导入的流程。</p></div></label><label className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${reactivateMode === 'new' ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:bg-gray-50'}`} onClick={() => setReactivateMode('new')}><input type="radio" checked={reactivateMode === 'new'} readOnly className="mt-0.5" /><div><p className="text-sm font-medium text-gray-900">换新材料</p><p className="mt-0.5 text-xs text-gray-500">切换接入方式或重新上传新的初始化内容。</p></div></label></div><ModeCards value={reactivateDoc.accessMode} onChange={(accessMode) => setReactivateDoc((prev) => ({ ...prev, accessMode }))} /><BasicFields state={reactivateDoc} onChange={setReactivateDoc} />{reactivateMode === 'new' && (reactivateDoc.accessMode === 'backend_api' ? <ApiDocFields uploadFileName={reactivateFileName} onFileUpload={(event) => handleFileUpload(event, setReactivateDoc, 'apiDocContent', setReactivateFileName)} /> : <FlowFields state={reactivateDoc} onChange={setReactivateDoc} uploadFileName={reactivateFlowFileName} onFileUpload={(event) => handleFileUpload(event, setReactivateDoc, 'pageFlowContent', setReactivateFlowFileName)} />)}<AdvancedFields state={reactivateDoc} onChange={setReactivateDoc} showPlatformFields={reactivateDoc.accessMode !== 'backend_api'} /></div><div className="flex items-center gap-3 border-t border-gray-200 bg-gray-50 px-8 py-5"><button onClick={closeReactivateModal} className="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-100">取消</button><div className="flex-1">{reactivateValidationMessage && <p className="text-xs text-amber-700">{reactivateValidationMessage}</p>}</div><button onClick={handleReactivate} disabled={reactivating || (reactivateMode === 'new' && Boolean(reactivateValidationMessage))} title={reactivateValidationMessage || undefined} className="rounded-lg bg-blue-600 px-6 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">{reactivating ? '处理中...' : '重新激活'}</button></div></div></div>}
 
         {deleteConfirm && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><div className="w-full max-w-sm rounded-2xl bg-white shadow-xl"><div className="px-6 py-5"><h3 className="text-base font-bold text-gray-900">删除初始化任务</h3><p className="mt-2 text-sm text-gray-600">{deleteConfirm.connectorId && ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(deleteConfirm.status) ? '要彻底删除这个系统，请先在连接器管理中删除连接器。连接器删除后，其关联流程会一并删除；然后才能回来删除这条初始化记录。' : '这会永久删除当前初始化任务及其相关产物。'}</p></div><div className="flex gap-3 border-t border-gray-200 px-6 py-4"><button onClick={() => setDeleteConfirm(null)} className="flex-1 rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50">关闭</button>{!(deleteConfirm.connectorId && ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(deleteConfirm.status)) && <button onClick={async () => { if (!deleteConfirm) return; setDeleting(true); try { await apiClient.delete(`/bootstrap/jobs/${deleteConfirm.id}`); setDeleteConfirm(null); await loadJobs(); } catch { /* deletion failed — keep dialog open so user can retry */ } finally { setDeleting(false); } }} disabled={deleting} className="flex-1 rounded-lg bg-red-600 py-2.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50">{deleting ? '删除中...' : '删除'}</button>}</div></div></div>}
       </div>

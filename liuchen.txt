@@ -1,0 +1,34 @@
+# 系统基本信息
+系统名称: 西安工程大学 OA
+认证入口: https://sz.xpu.edu.cn/
+系统网址: https://oa2023.xpu.edu.cn/
+适用对象: 老师和学生
+登录说明: 统一认证登录
+办理完成标志: 看到 保存待发成功 或 提交成功 就结束
+
+## 流程: 科长请假申请
+描述: 网信处科员请假申请
+流程页面: https://oa2023.xpu.edu.cn/seeyon/collaboration/collaboration.do?method=newColl&from=templateNewColl&templateId=-9201641132331154753&showTab=true
+用户办理时需要补充的信息:
+- 请假事由 | 必填 | 说明: 填写本次请假的具体原因 | 示例: 家中有事，需要请假半天
+- 开始日期 | 必填 | 说明: 请假开始日期 | 示例: 2026-04-20
+- 结束日期 | 必填 | 说明: 请假结束日期 | 示例: 2026-04-20
+- 外出地点 | 必填 | 说明: 请假期间所在地点 | 示例: 西安市雁塔区
+- 外出通讯方式 | 必填 | 说明: 请假期间可联系到本人的手机号或其他联系方式 | 示例: 13800000000
+办理步骤:
+- 访问 https://sz.xpu.edu.cn/
+- 访问 https://oa2023.xpu.edu.cn/
+- 访问 https://oa2023.xpu.edu.cn/seeyon/collaboration/collaboration.do?method=newColl&from=templateNewColl&templateId=-4191060420802230640&showTab=true
+- 输入 请假事由
+- 输入 开始日期
+- 输入 结束日期
+- 输入 外出地点
+- 输入 外出通讯方式
+- 点击 保存待发
+- 看到 提交成功 就结束
+测试样例:
+- 请假事由: 家中有事，需要请假半天
+- 开始日期: 2026-04-20
+- 结束日期: 2026-04-20
+- 外出地点: 西安市雁塔区
+- 外出通讯方式: 13800000000

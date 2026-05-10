@@ -211,7 +211,7 @@ function buildXpuLeaveRuntime(existingRuntime: unknown) {
 function mergeUiHints(existingUiHints: unknown, args: Args) {
   const existing = asRecord(existingUiHints);
   const existingExecutionModes = asRecord(existing.executionModes);
-  const existingRpaDefinition = asRecord(existing.rpaDefinition);
+  const existingRpaDefinition = asRecord(existing.pageFlowDefinition);
   const existingPlatform = asRecord(existingRpaDefinition.platform);
   const existingSubmitModes = Array.isArray(existingExecutionModes.submit)
     ? existingExecutionModes.submit.filter((item: unknown): item is string => typeof item === 'string')
@@ -227,7 +227,7 @@ function mergeUiHints(existingUiHints: unknown, args: Args) {
       submit: Array.from(new Set(['url', ...existingSubmitModes])),
       queryStatus: Array.from(new Set(['url', ...existingQueryModes])),
     },
-    rpaDefinition: {
+    pageFlowDefinition: {
       ...existingRpaDefinition,
       processCode: args.processCode,
       processName: args.processName,

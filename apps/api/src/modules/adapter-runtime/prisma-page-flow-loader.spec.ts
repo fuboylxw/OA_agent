@@ -1,6 +1,6 @@
-import { PrismaRpaFlowLoader } from './prisma-rpa-flow-loader';
+import { PrismaPageFlowLoader } from './prisma-page-flow-loader';
 
-describe('PrismaRpaFlowLoader', () => {
+describe('PrismaPageFlowLoader', () => {
   it('prefers runtimeManifest over legacy uiHints when loading flows', async () => {
     const prisma = {
       processTemplate: {
@@ -31,7 +31,7 @@ describe('PrismaRpaFlowLoader', () => {
                 submit: ['rpa'],
                 queryStatus: ['rpa'],
               },
-              rpaDefinition: {
+              definition: {
                 processCode: 'manifest_first_flow',
                 processName: 'Legacy Flow',
                 actions: {
@@ -46,7 +46,7 @@ describe('PrismaRpaFlowLoader', () => {
       },
     };
 
-    const loader = new PrismaRpaFlowLoader(prisma as any);
+    const loader = new PrismaPageFlowLoader(prisma as any);
     const flows = await loader.loadFlows('connector-1');
 
     expect(prisma.processTemplate.findMany).toHaveBeenCalledWith(expect.objectContaining({
@@ -62,7 +62,7 @@ describe('PrismaRpaFlowLoader', () => {
           submit: ['url'],
           queryStatus: [],
         },
-        rpaDefinition: expect.objectContaining({
+        definition: expect.objectContaining({
           processName: 'Manifest First Flow',
           accessMode: 'direct_link',
         }),

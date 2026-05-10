@@ -78,14 +78,14 @@ describe('VisionDeliveryService', () => {
           ocrReady: true,
           snapshotMode: 'structured-text',
         },
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
           executionModes: {
             submit: ['vision'],
             queryStatus: ['vision'],
           },
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
             actions: {
@@ -187,14 +187,14 @@ describe('VisionDeliveryService', () => {
           ocrReady: true,
           snapshotMode: 'structured-text',
         },
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
           executionModes: {
             submit: ['vision'],
             queryStatus: ['vision'],
           },
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
             actions: {

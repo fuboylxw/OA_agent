@@ -5,6 +5,32 @@ jest.mock('axios');
 
 describe('UrlNetworkSubmitService', () => {
   const mockedAxios = axios as jest.Mocked<typeof axios>;
+  const GENERIC_TEXT_PROCESS_CODE = 'generic_text_apply';
+  const GENERIC_TEXT_PROCESS_NAME = 'Generic Text Apply';
+  const GENERIC_TEXT_FIELD_KEY = 'field_1';
+  const GENERIC_TEXT_FIELD_LABEL = '事项说明';
+  const GENERIC_TEXT_FIELD_REQUEST_NAME = 'field0004';
+  const GENERIC_TEXT_FIELD_TARGET_ID = 'field0004_id';
+  const GENERIC_TEXT_VALUE_A = '通用说明A';
+  const GENERIC_TEXT_VALUE_B = '通用说明B';
+  const GENERIC_CHOICE_PROCESS_CODE = 'generic_choice_apply';
+  const GENERIC_CHOICE_PROCESS_NAME = 'Generic Choice Apply';
+  const GENERIC_CHOICE_FIELD_KEY = 'choice_types';
+  const GENERIC_CHOICE_FIELD_LABEL = '选项组';
+  const GENERIC_CHOICE_OPTION_A = '选项甲';
+  const GENERIC_CHOICE_OPTION_B = '选项乙';
+  const GENERIC_CHOICE_REQUEST_FIELD_A = 'field0091';
+  const GENERIC_CHOICE_REQUEST_FIELD_B = 'field0092';
+  const GENERIC_CHOICE_TARGET_ID_A = 'field0091_id';
+  const GENERIC_CHOICE_TARGET_ID_B = 'field0092_id';
+  const GENERIC_ATTACHMENT_PROCESS_CODE = 'generic_attachment_apply';
+  const GENERIC_ATTACHMENT_PROCESS_NAME = 'Generic Attachment Apply';
+  const GENERIC_ATTACHMENT_FIELD_KEY = 'fileSummary';
+  const GENERIC_ATTACHMENT_FIELD_LABEL = '材料说明';
+  const GENERIC_ATTACHMENT_REQUEST_FIELD = 'field0088';
+  const GENERIC_ATTACHMENT_TARGET_ID = 'field0088_id';
+  const GENERIC_ATTACHMENT_VALUE = '测试材料1份';
+  const GENERIC_ATTACHMENT_VALUE_ALT = '合同文本 2份';
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -102,10 +128,10 @@ describe('UrlNetworkSubmitService', () => {
           timeoutMs: 12000,
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
           },
@@ -194,10 +220,10 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
           },
@@ -285,10 +311,10 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
           },
@@ -344,10 +370,10 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
           },
@@ -388,10 +414,10 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
           },
@@ -436,8 +462,8 @@ describe('UrlNetworkSubmitService', () => {
     const result = await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'leave_request',
-      processName: '请假申请',
+      processCode: GENERIC_TEXT_PROCESS_CODE,
+      processName: GENERIC_TEXT_PROCESS_NAME,
       payload: {
         formData: {},
       },
@@ -469,12 +495,12 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'leave_request',
-          processName: '请假申请',
-          rpaDefinition: {
-            processCode: 'leave_request',
-            processName: '请假申请',
+        pageFlow: {
+          processCode: GENERIC_TEXT_PROCESS_CODE,
+          processName: GENERIC_TEXT_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_TEXT_PROCESS_CODE,
+            processName: GENERIC_TEXT_PROCESS_NAME,
           },
         },
       } as any,
@@ -492,7 +518,7 @@ describe('UrlNetworkSubmitService', () => {
     expect(result.submitResult).toMatchObject({
       success: true,
     });
-    expect(result.summary).toBe('请假申请 draft saved through URL network runtime');
+    expect(result.summary).toBe(`${GENERIC_TEXT_PROCESS_NAME} draft saved through URL network runtime`);
   });
 
   it('patches captured form payloads from field-level request mappings before URL submit', async () => {
@@ -518,13 +544,13 @@ describe('UrlNetworkSubmitService', () => {
               CSRFTOKEN: 'csrf-001',
               _json_params: JSON.stringify({
                 colMainData: {
-                  subject: '西安工程大学用印申请单',
+                  subject: GENERIC_ATTACHMENT_PROCESS_NAME,
                 },
               }),
             },
           },
           filledFields: {
-            '文件类型、名称及份数': false,
+            [GENERIC_ATTACHMENT_FIELD_LABEL]: false,
           },
         },
       }),
@@ -533,11 +559,11 @@ describe('UrlNetworkSubmitService', () => {
     await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'expense_submit',
-      processName: '西安工程大学用印申请单',
+      processCode: GENERIC_ATTACHMENT_PROCESS_CODE,
+      processName: GENERIC_ATTACHMENT_PROCESS_NAME,
       payload: {
         formData: {
-          field_1: '测试用印材料1份',
+          [GENERIC_ATTACHMENT_FIELD_KEY]: GENERIC_ATTACHMENT_VALUE,
         },
       },
       context: {
@@ -547,7 +573,7 @@ describe('UrlNetworkSubmitService', () => {
           cookie: 'SESSION=abc123',
         },
         ticket: {
-          jumpUrl: 'https://oa.example.com/form/seal/new',
+          jumpUrl: 'https://oa.example.com/form/attachment/new',
         },
         runtime: {
           preflight: {
@@ -565,16 +591,16 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'expense_submit',
-          processName: '西安工程大学用印申请单',
-          rpaDefinition: {
-            processCode: 'expense_submit',
-            processName: '西安工程大学用印申请单',
+        pageFlow: {
+          processCode: GENERIC_ATTACHMENT_PROCESS_CODE,
+          processName: GENERIC_ATTACHMENT_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_ATTACHMENT_PROCESS_CODE,
+            processName: GENERIC_ATTACHMENT_PROCESS_NAME,
             fields: [
               {
-                key: 'field_1',
-                label: '文件类型、名称及份数',
+                key: GENERIC_ATTACHMENT_FIELD_KEY,
+                label: GENERIC_ATTACHMENT_FIELD_LABEL,
                 type: 'textarea',
                 required: true,
                 requestPatches: [
@@ -596,7 +622,7 @@ describe('UrlNetworkSubmitService', () => {
     }));
 
     const data = String(request.mock.calls[0][0].data);
-    expect(decodeURIComponent(data)).toContain('"fileSummary":"测试用印材料1份"');
+    expect(decodeURIComponent(data)).toContain(`"fileSummary":"${GENERIC_ATTACHMENT_VALUE}"`);
   });
 
   it('inherits captured ajax request headers for URL runtime replay while dropping hop-by-hop headers', async () => {
@@ -664,10 +690,10 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'seal_apply',
           processName: '用印申请',
-          rpaDefinition: {
+          definition: {
             processCode: 'seal_apply',
             processName: '用印申请',
           },
@@ -689,6 +715,486 @@ describe('UrlNetworkSubmitService', () => {
     }));
     expect(request.mock.calls[0][0].headers.host).toBeUndefined();
     expect(request.mock.calls[0][0].headers['content-length']).toBeUndefined();
+  });
+
+  it('resolves relative captured submit targets against the current jumpUrl before axios executes', async () => {
+    const request = jest.fn().mockResolvedValue({
+      status: 200,
+      data: {
+        ok: true,
+        data: {
+          requestNo: 'REQ-REL-1',
+        },
+      },
+    });
+    mockedAxios.create.mockReturnValue({
+      request,
+    } as any);
+
+    const service = new UrlNetworkSubmitService({
+      run: jest.fn().mockResolvedValue({
+        success: true,
+        extractedValues: {
+          submitCapture: {
+            action: '/seeyon/ajax.do?method=process&token=abc',
+            method: 'post',
+            bodyMode: 'form',
+            origin: 'https://oa2023.xpu.edu.cn',
+            fields: {
+              managerMethod: 'saveDraft',
+            },
+          },
+          submitOrigin: 'https://oa2023.xpu.edu.cn',
+        },
+      }),
+    } as any);
+
+    await service.execute({
+      action: 'submit',
+      connectorId: 'connector-1',
+      processCode: 'generic_relative_submit',
+      processName: 'Generic Relative Submit',
+      payload: {
+        formData: {},
+      },
+      context: {
+        path: 'url',
+        action: 'submit',
+        authConfig: {
+          cookie: 'SESSION=abc123',
+        },
+        ticket: {
+          jumpUrl: 'https://oa2023.xpu.edu.cn/seeyon/collaboration/collaboration.do?method=newColl&templateId=123',
+        },
+        runtime: {
+          preflight: {
+            steps: [
+              { type: 'evaluate', builtin: 'capture_form_submit' },
+            ],
+          },
+          networkSubmit: {
+            url: '{{preflight.submitCapture.action}}',
+            method: '{{preflight.submitCapture.method}}',
+            bodyMode: '{{preflight.submitCapture.bodyMode}}',
+            successMode: 'http2xx',
+            body: { source: 'preflight.submitCapture.fields' },
+          },
+        },
+        navigation: {},
+        pageFlow: {
+          processCode: 'generic_relative_submit',
+          processName: 'Generic Relative Submit',
+          definition: {
+            processCode: 'generic_relative_submit',
+            processName: 'Generic Relative Submit',
+          },
+        },
+      } as any,
+    });
+
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({
+      method: 'POST',
+      url: 'https://oa2023.xpu.edu.cn/seeyon/ajax.do?method=process&token=abc',
+    }));
+  });
+
+  it('continues across captured submit candidates until one produces a business record', async () => {
+    const request = jest.fn()
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          code: '0',
+          data: '',
+          message: '',
+        },
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          data: {
+            requestNo: 'REQ-3003',
+          },
+          message: 'draft saved',
+        },
+      });
+    mockedAxios.create.mockReturnValue({
+      request,
+    } as any);
+
+    const service = new UrlNetworkSubmitService({
+      run: jest.fn().mockResolvedValue({
+        success: true,
+        extractedValues: {
+          submitCaptureCandidates: [
+            {
+              action: 'https://oa.example.com/ajax/check',
+              method: 'post',
+              bodyMode: 'form',
+              fields: {
+                managerMethod: 'checkBeforeSave',
+                [GENERIC_TEXT_FIELD_REQUEST_NAME]: GENERIC_TEXT_VALUE_A,
+                arguments: '["1","false"]',
+              },
+              headers: {
+                'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+              },
+              rawBody: `managerMethod=checkBeforeSave&${GENERIC_TEXT_FIELD_REQUEST_NAME}=${encodeURIComponent(GENERIC_TEXT_VALUE_A)}&arguments=%5B%221%22%2C%22false%22%5D`,
+              score: 2,
+              terminalLike: false,
+            },
+            {
+              action: 'https://oa.example.com/ajax/saveDraft',
+              method: 'post',
+              bodyMode: 'form',
+              fields: {
+                _json_params: JSON.stringify({
+                  content: {
+                    [GENERIC_TEXT_FIELD_REQUEST_NAME]: GENERIC_TEXT_VALUE_A,
+                  },
+                }),
+                CSRFTOKEN: 'csrf-001',
+              },
+              headers: {
+                'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+              },
+              rawBody: `_json_params=${encodeURIComponent(JSON.stringify({ content: { [GENERIC_TEXT_FIELD_REQUEST_NAME]: GENERIC_TEXT_VALUE_A } }))}&CSRFTOKEN=csrf-001`,
+              score: 80,
+              terminalLike: true,
+            },
+          ],
+          submitCapture: {
+            action: 'https://oa.example.com/ajax/check',
+            method: 'post',
+            bodyMode: 'form',
+            fields: {
+              managerMethod: 'checkBeforeSave',
+              arguments: '["1","false"]',
+            },
+          },
+          submitRequestHeaders: {
+            'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+        },
+      }),
+    } as any);
+
+    const result = await service.execute({
+      action: 'submit',
+      connectorId: 'connector-1',
+      processCode: GENERIC_TEXT_PROCESS_CODE,
+      processName: GENERIC_TEXT_PROCESS_NAME,
+      payload: {
+        formData: {
+          [GENERIC_TEXT_FIELD_KEY]: GENERIC_TEXT_VALUE_A,
+        },
+      },
+      context: {
+        path: 'url',
+        action: 'submit',
+        authConfig: {
+          cookie: 'SESSION=abc123',
+        },
+        ticket: {
+          jumpUrl: 'https://oa.example.com/form/generic/new',
+        },
+        runtime: {
+          preflight: {
+            steps: [
+              { type: 'evaluate', builtin: 'capture_form_submit' },
+            ],
+          },
+          networkSubmit: {
+            url: '{{preflight.submitCapture.action}}',
+            method: '{{preflight.submitCapture.method}}',
+            bodyMode: '{{preflight.submitCapture.bodyMode}}',
+            successMode: 'http2xx',
+            completionKind: 'draft',
+            body: { source: 'preflight.submitCapture.fields' },
+          },
+        },
+        navigation: {},
+        pageFlow: {
+          processCode: GENERIC_TEXT_PROCESS_CODE,
+          processName: GENERIC_TEXT_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_TEXT_PROCESS_CODE,
+            processName: GENERIC_TEXT_PROCESS_NAME,
+            fields: [
+              {
+                key: GENERIC_TEXT_FIELD_KEY,
+                label: GENERIC_TEXT_FIELD_LABEL,
+                type: 'text',
+                required: true,
+                requestFieldName: GENERIC_TEXT_FIELD_REQUEST_NAME,
+              },
+            ],
+          },
+        },
+      } as any,
+    });
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls.map((call) => call[0].url)).toEqual(expect.arrayContaining([
+      'https://oa.example.com/ajax/check',
+      'https://oa.example.com/ajax/saveDraft',
+    ]));
+    expect(result.submitResult).toEqual(expect.objectContaining({
+      success: true,
+    }));
+    expect(result.submitResult?.metadata).toEqual(expect.objectContaining({
+      businessRecordIds: ['REQ-3003'],
+      candidateSelection: expect.objectContaining({
+        attemptedCount: 2,
+        attempts: expect.arrayContaining([
+          expect.objectContaining({ hasBusinessSignal: false }),
+          expect.objectContaining({ hasBusinessSignal: true }),
+        ]),
+      }),
+    }));
+  });
+
+  it('extracts business record ids from terminal-like text responses', async () => {
+    const request = jest.fn()
+      .mockResolvedValueOnce({
+        status: 200,
+        data: '<script>parent.onDraftSaved("DRAFT-7001","CONTENT-7002")</script>',
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          code: 0,
+        },
+      });
+    mockedAxios.create.mockReturnValue({
+      request,
+    } as any);
+
+    const service = new UrlNetworkSubmitService({
+      run: jest.fn().mockResolvedValue({
+        success: true,
+        extractedValues: {
+          submitCaptureCandidates: [
+            {
+              action: 'https://oa.example.com/form/generic/saveDraft',
+              method: 'post',
+              bodyMode: 'form',
+              fields: {
+                _json_params: JSON.stringify({
+                  record: {
+                    draftId: 'DRAFT-7001',
+                  },
+                }),
+              },
+              score: 80,
+              terminalLike: true,
+            },
+            {
+              action: 'https://oa.example.com/form/generic/autosave',
+              method: 'post',
+              bodyMode: 'json',
+              fields: {
+                content: {
+                  title: GENERIC_TEXT_PROCESS_NAME,
+                },
+              },
+              score: 10,
+              terminalLike: false,
+            },
+          ],
+        },
+      }),
+    } as any);
+
+    const result = await service.execute({
+      action: 'submit',
+      connectorId: 'connector-1',
+      processCode: GENERIC_TEXT_PROCESS_CODE,
+      processName: GENERIC_TEXT_PROCESS_NAME,
+      payload: {
+        formData: {
+          [GENERIC_TEXT_FIELD_KEY]: GENERIC_TEXT_VALUE_A,
+        },
+      },
+      context: {
+        path: 'url',
+        action: 'submit',
+        authConfig: {
+          cookie: 'SESSION=abc123',
+        },
+        ticket: {
+          jumpUrl: 'https://oa.example.com/form/generic/new',
+        },
+        runtime: {
+          preflight: {
+            steps: [
+              { type: 'evaluate', builtin: 'capture_form_submit' },
+            ],
+          },
+          networkSubmit: {
+            url: '{{preflight.submitCapture.action}}',
+            method: '{{preflight.submitCapture.method}}',
+            bodyMode: '{{preflight.submitCapture.bodyMode}}',
+            successMode: 'http2xx',
+            completionKind: 'draft',
+            body: { source: 'preflight.submitCapture.fields' },
+          },
+        },
+        navigation: {},
+        pageFlow: {
+          processCode: GENERIC_TEXT_PROCESS_CODE,
+          processName: GENERIC_TEXT_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_TEXT_PROCESS_CODE,
+            processName: GENERIC_TEXT_PROCESS_NAME,
+            fields: [
+              {
+                key: GENERIC_TEXT_FIELD_KEY,
+                label: GENERIC_TEXT_FIELD_LABEL,
+                type: 'text',
+                required: false,
+              },
+            ],
+          },
+        },
+      } as any,
+    });
+
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(result.submitResult?.metadata).toEqual(expect.objectContaining({
+      request: expect.objectContaining({
+        url: 'https://oa.example.com/form/generic/saveDraft',
+      }),
+      businessRecordIds: expect.arrayContaining(['DRAFT-7001', 'CONTENT-7002']),
+      candidateSelection: expect.objectContaining({
+        candidateIndex: 0,
+        candidateTerminalLike: true,
+        attemptedCount: 1,
+      }),
+    }));
+  });
+
+  it('keeps the terminal-like successful candidate when later intermediate candidates lack business evidence', async () => {
+    const request = jest.fn()
+      .mockResolvedValueOnce({
+        status: 200,
+        data: '<script>parent.onDraftSaved()</script>',
+      })
+      .mockResolvedValueOnce({
+        status: 200,
+        data: {
+          code: 0,
+          data: {
+            success: 4,
+            message: 'intermediate refresh acknowledged',
+          },
+        },
+      });
+    mockedAxios.create.mockReturnValue({
+      request,
+    } as any);
+
+    const service = new UrlNetworkSubmitService({
+      run: jest.fn().mockResolvedValue({
+        success: true,
+        extractedValues: {
+          submitCaptureCandidates: [
+            {
+              action: 'https://oa.example.com/form/generic/saveDraft',
+              method: 'post',
+              bodyMode: 'form',
+              fields: {
+                _json_params: JSON.stringify({
+                  record: {
+                    title: GENERIC_TEXT_PROCESS_NAME,
+                  },
+                }),
+              },
+              score: 80,
+              terminalLike: true,
+            },
+            {
+              action: 'https://oa.example.com/form/generic/autosave',
+              method: 'post',
+              bodyMode: 'json',
+              fields: {
+                content: {
+                  title: GENERIC_TEXT_PROCESS_NAME,
+                },
+              },
+              score: 10,
+              terminalLike: false,
+            },
+          ],
+        },
+      }),
+    } as any);
+
+    const result = await service.execute({
+      action: 'submit',
+      connectorId: 'connector-1',
+      processCode: GENERIC_TEXT_PROCESS_CODE,
+      processName: GENERIC_TEXT_PROCESS_NAME,
+      payload: {
+        formData: {
+          [GENERIC_TEXT_FIELD_KEY]: GENERIC_TEXT_VALUE_A,
+        },
+      },
+      context: {
+        path: 'url',
+        action: 'submit',
+        authConfig: {
+          cookie: 'SESSION=abc123',
+        },
+        ticket: {
+          jumpUrl: 'https://oa.example.com/form/generic/new',
+        },
+        runtime: {
+          preflight: {
+            steps: [
+              { type: 'evaluate', builtin: 'capture_form_submit' },
+            ],
+          },
+          networkSubmit: {
+            url: '{{preflight.submitCapture.action}}',
+            method: '{{preflight.submitCapture.method}}',
+            bodyMode: '{{preflight.submitCapture.bodyMode}}',
+            successMode: 'http2xx',
+            completionKind: 'draft',
+            body: { source: 'preflight.submitCapture.fields' },
+          },
+        },
+        navigation: {},
+        pageFlow: {
+          processCode: GENERIC_TEXT_PROCESS_CODE,
+          processName: GENERIC_TEXT_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_TEXT_PROCESS_CODE,
+            processName: GENERIC_TEXT_PROCESS_NAME,
+            fields: [
+              {
+                key: GENERIC_TEXT_FIELD_KEY,
+                label: GENERIC_TEXT_FIELD_LABEL,
+                type: 'text',
+                required: false,
+              },
+            ],
+          },
+        },
+      } as any,
+    });
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(result.submitResult?.metadata).toEqual(expect.objectContaining({
+      request: expect.objectContaining({
+        url: 'https://oa.example.com/form/generic/saveDraft',
+      }),
+      businessRecordIds: [],
+      candidateSelection: expect.objectContaining({
+        candidateIndex: 0,
+        candidateTerminalLike: true,
+        attemptedCount: 2,
+      }),
+    }));
   });
 
   it('infers CAP4 colMainData body patch paths from generic field ids without explicit requestPatches', async () => {
@@ -714,14 +1220,14 @@ describe('UrlNetworkSubmitService', () => {
               _json_params: JSON.stringify({
                 workflow_definition: {},
                 colMainData: {
-                  subject: '西安工程大学用印申请单',
-                  field0050: '',
+                  subject: GENERIC_ATTACHMENT_PROCESS_NAME,
+                  [GENERIC_ATTACHMENT_REQUEST_FIELD]: '',
                 },
               }),
             },
           },
           filledFields: {
-            field0050_id: false,
+            [GENERIC_ATTACHMENT_TARGET_ID]: false,
           },
         },
       }),
@@ -730,11 +1236,11 @@ describe('UrlNetworkSubmitService', () => {
     await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'seal_apply',
-      processName: '西安工程大学用印申请单',
+      processCode: GENERIC_ATTACHMENT_PROCESS_CODE,
+      processName: GENERIC_ATTACHMENT_PROCESS_NAME,
       payload: {
         formData: {
-          fileSummary: '合同文本 2份',
+          [GENERIC_ATTACHMENT_FIELD_KEY]: GENERIC_ATTACHMENT_VALUE_ALT,
         },
       },
       context: {
@@ -744,7 +1250,7 @@ describe('UrlNetworkSubmitService', () => {
           cookie: 'SESSION=abc123',
         },
         ticket: {
-          jumpUrl: 'https://oa.example.com/form/seal/new',
+          jumpUrl: 'https://oa.example.com/form/attachment/new',
         },
         runtime: {
           preflight: {
@@ -762,19 +1268,19 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'seal_apply',
-          processName: '西安工程大学用印申请单',
-          rpaDefinition: {
-            processCode: 'seal_apply',
-            processName: '西安工程大学用印申请单',
+        pageFlow: {
+          processCode: GENERIC_ATTACHMENT_PROCESS_CODE,
+          processName: GENERIC_ATTACHMENT_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_ATTACHMENT_PROCESS_CODE,
+            processName: GENERIC_ATTACHMENT_PROCESS_NAME,
             fields: [
               {
-                key: 'fileSummary',
-                label: '文件类型、名称及份数',
+                key: GENERIC_ATTACHMENT_FIELD_KEY,
+                label: GENERIC_ATTACHMENT_FIELD_LABEL,
                 type: 'textarea',
                 required: true,
-                id: 'field0050_id',
+                id: GENERIC_ATTACHMENT_TARGET_ID,
               },
             ],
           },
@@ -783,7 +1289,7 @@ describe('UrlNetworkSubmitService', () => {
     });
 
     const data = String(request.mock.calls[0][0].data);
-    expect(decodeURIComponent(data.replace(/\+/g, '%20'))).toContain('"field0050":"合同文本 2份"');
+    expect(decodeURIComponent(data.replace(/\+/g, '%20'))).toContain(`"${GENERIC_ATTACHMENT_REQUEST_FIELD}":"${GENERIC_ATTACHMENT_VALUE_ALT}"`);
   });
 
   it('infers CAP4 checkbox request patches from capture_form_submit field mappings', async () => {
@@ -809,16 +1315,16 @@ describe('UrlNetworkSubmitService', () => {
               _json_params: JSON.stringify({
                 workflow_definition: {},
                 colMainData: {
-                  subject: '西安工程大学用印申请单',
-                  field0053: '',
-                  field0054: '',
+                  subject: GENERIC_CHOICE_PROCESS_NAME,
+                  [GENERIC_CHOICE_REQUEST_FIELD_A]: '',
+                  [GENERIC_CHOICE_REQUEST_FIELD_B]: '',
                 },
               }),
             },
           },
           filledFields: {
-            field0053_id: true,
-            sealTypes: true,
+            [GENERIC_CHOICE_TARGET_ID_A]: true,
+            [GENERIC_CHOICE_FIELD_KEY]: true,
           },
         },
       }),
@@ -827,11 +1333,11 @@ describe('UrlNetworkSubmitService', () => {
     await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'seal_apply',
-      processName: '西安工程大学用印申请单',
+      processCode: GENERIC_CHOICE_PROCESS_CODE,
+      processName: GENERIC_CHOICE_PROCESS_NAME,
       payload: {
         formData: {
-          sealTypes: ['党委公章'],
+          [GENERIC_CHOICE_FIELD_KEY]: [GENERIC_CHOICE_OPTION_A],
         },
       },
       context: {
@@ -841,7 +1347,7 @@ describe('UrlNetworkSubmitService', () => {
           cookie: 'SESSION=abc123',
         },
         ticket: {
-          jumpUrl: 'https://oa.example.com/form/seal/new',
+          jumpUrl: 'https://oa.example.com/form/choice/new',
         },
         runtime: {
           preflight: {
@@ -852,16 +1358,16 @@ describe('UrlNetworkSubmitService', () => {
                 options: {
                   fieldMappings: [
                     {
-                      fieldKey: 'sealTypes',
+                      fieldKey: GENERIC_CHOICE_FIELD_KEY,
                       fieldType: 'checkbox',
-                      target: { id: 'field0053_id', label: '党委公章' },
-                      options: [{ label: '党委公章', value: '党委公章' }],
+                      target: { id: GENERIC_CHOICE_TARGET_ID_A, label: GENERIC_CHOICE_OPTION_A },
+                      options: [{ label: GENERIC_CHOICE_OPTION_A, value: GENERIC_CHOICE_OPTION_A }],
                     },
                     {
-                      fieldKey: 'sealTypes',
+                      fieldKey: GENERIC_CHOICE_FIELD_KEY,
                       fieldType: 'checkbox',
-                      target: { id: 'field0054_id', label: '学校公章' },
-                      options: [{ label: '学校公章', value: '学校公章' }],
+                      target: { id: GENERIC_CHOICE_TARGET_ID_B, label: GENERIC_CHOICE_OPTION_B },
+                      options: [{ label: GENERIC_CHOICE_OPTION_B, value: GENERIC_CHOICE_OPTION_B }],
                     },
                   ],
                 },
@@ -878,22 +1384,22 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'seal_apply',
-          processName: '西安工程大学用印申请单',
-          rpaDefinition: {
-            processCode: 'seal_apply',
-            processName: '西安工程大学用印申请单',
+        pageFlow: {
+          processCode: GENERIC_CHOICE_PROCESS_CODE,
+          processName: GENERIC_CHOICE_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_CHOICE_PROCESS_CODE,
+            processName: GENERIC_CHOICE_PROCESS_NAME,
             fields: [
               {
-                key: 'sealTypes',
-                label: '用印类型',
+                key: GENERIC_CHOICE_FIELD_KEY,
+                label: GENERIC_CHOICE_FIELD_LABEL,
                 type: 'checkbox',
                 required: true,
                 multiple: true,
                 options: [
-                  { label: '党委公章', value: '党委公章' },
-                  { label: '学校公章', value: '学校公章' },
+                  { label: GENERIC_CHOICE_OPTION_A, value: GENERIC_CHOICE_OPTION_A },
+                  { label: GENERIC_CHOICE_OPTION_B, value: GENERIC_CHOICE_OPTION_B },
                 ],
               },
             ],
@@ -904,8 +1410,8 @@ describe('UrlNetworkSubmitService', () => {
 
     const data = String(request.mock.calls[0][0].data);
     const decoded = decodeURIComponent(data.replace(/\+/g, '%20'));
-    expect(decoded).toContain('"field0053":"1"');
-    expect(decoded).toContain('"field0054":""');
+    expect(decoded).toContain(`"${GENERIC_CHOICE_REQUEST_FIELD_A}":"1"`);
+    expect(decoded).toContain(`"${GENERIC_CHOICE_REQUEST_FIELD_B}":""`);
   });
 
   it('adds missing CAP4 checkbox sibling fields when the captured payload omits unselected options', async () => {
@@ -931,15 +1437,15 @@ describe('UrlNetworkSubmitService', () => {
               _json_params: JSON.stringify({
                 workflow_definition: {},
                 colMainData: {
-                  subject: '西安工程大学用印申请单',
-                  field0053: '',
+                  subject: GENERIC_CHOICE_PROCESS_NAME,
+                  [GENERIC_CHOICE_REQUEST_FIELD_A]: '',
                 },
               }),
             },
           },
           filledFields: {
-            field0053_id: true,
-            sealTypes: true,
+            [GENERIC_CHOICE_TARGET_ID_A]: true,
+            [GENERIC_CHOICE_FIELD_KEY]: true,
           },
         },
       }),
@@ -948,11 +1454,11 @@ describe('UrlNetworkSubmitService', () => {
     await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'seal_apply',
-      processName: '西安工程大学用印申请单',
+      processCode: GENERIC_CHOICE_PROCESS_CODE,
+      processName: GENERIC_CHOICE_PROCESS_NAME,
       payload: {
         formData: {
-          sealTypes: ['党委公章'],
+          [GENERIC_CHOICE_FIELD_KEY]: [GENERIC_CHOICE_OPTION_A],
         },
       },
       context: {
@@ -962,7 +1468,7 @@ describe('UrlNetworkSubmitService', () => {
           cookie: 'SESSION=abc123',
         },
         ticket: {
-          jumpUrl: 'https://oa.example.com/form/seal/new',
+          jumpUrl: 'https://oa.example.com/form/choice/new',
         },
         runtime: {
           preflight: {
@@ -973,16 +1479,16 @@ describe('UrlNetworkSubmitService', () => {
                 options: {
                   fieldMappings: [
                     {
-                      fieldKey: 'sealTypes',
+                      fieldKey: GENERIC_CHOICE_FIELD_KEY,
                       fieldType: 'checkbox',
-                      target: { id: 'field0053_id', label: '党委公章' },
-                      options: [{ label: '党委公章', value: '党委公章' }],
+                      target: { id: GENERIC_CHOICE_TARGET_ID_A, label: GENERIC_CHOICE_OPTION_A },
+                      options: [{ label: GENERIC_CHOICE_OPTION_A, value: GENERIC_CHOICE_OPTION_A }],
                     },
                     {
-                      fieldKey: 'sealTypes',
+                      fieldKey: GENERIC_CHOICE_FIELD_KEY,
                       fieldType: 'checkbox',
-                      target: { id: 'field0054_id', label: '学校公章' },
-                      options: [{ label: '学校公章', value: '学校公章' }],
+                      target: { id: GENERIC_CHOICE_TARGET_ID_B, label: GENERIC_CHOICE_OPTION_B },
+                      options: [{ label: GENERIC_CHOICE_OPTION_B, value: GENERIC_CHOICE_OPTION_B }],
                     },
                   ],
                 },
@@ -999,22 +1505,22 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'seal_apply',
-          processName: '西安工程大学用印申请单',
-          rpaDefinition: {
-            processCode: 'seal_apply',
-            processName: '西安工程大学用印申请单',
+        pageFlow: {
+          processCode: GENERIC_CHOICE_PROCESS_CODE,
+          processName: GENERIC_CHOICE_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_CHOICE_PROCESS_CODE,
+            processName: GENERIC_CHOICE_PROCESS_NAME,
             fields: [
               {
-                key: 'sealTypes',
-                label: '用印类型',
+                key: GENERIC_CHOICE_FIELD_KEY,
+                label: GENERIC_CHOICE_FIELD_LABEL,
                 type: 'checkbox',
                 required: true,
                 multiple: true,
                 options: [
-                  { label: '党委公章', value: '党委公章' },
-                  { label: '学校公章', value: '学校公章' },
+                  { label: GENERIC_CHOICE_OPTION_A, value: GENERIC_CHOICE_OPTION_A },
+                  { label: GENERIC_CHOICE_OPTION_B, value: GENERIC_CHOICE_OPTION_B },
                 ],
               },
             ],
@@ -1025,8 +1531,8 @@ describe('UrlNetworkSubmitService', () => {
 
     const data = String(request.mock.calls[0][0].data);
     const decoded = decodeURIComponent(data.replace(/\+/g, '%20'));
-    expect(decoded).toContain('"field0053":"1"');
-    expect(decoded).toContain('"field0054":""');
+    expect(decoded).toContain(`"${GENERIC_CHOICE_REQUEST_FIELD_A}":"1"`);
+    expect(decoded).toContain(`"${GENERIC_CHOICE_REQUEST_FIELD_B}":""`);
   });
 
   it('merges preflight-resolved field bindings to infer CAP4 body patches for generic imported fields', async () => {
@@ -1075,11 +1581,11 @@ describe('UrlNetworkSubmitService', () => {
     await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'leave_apply',
-      processName: '请假申请',
+      processCode: GENERIC_TEXT_PROCESS_CODE,
+      processName: GENERIC_TEXT_PROCESS_NAME,
       payload: {
         formData: {
-          field_1: '家中有事，需要请假半天',
+          [GENERIC_TEXT_FIELD_KEY]: GENERIC_TEXT_VALUE_A,
         },
       },
       context: {
@@ -1107,16 +1613,16 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'leave_apply',
-          processName: '请假申请',
-          rpaDefinition: {
-            processCode: 'leave_apply',
-            processName: '请假申请',
+        pageFlow: {
+          processCode: GENERIC_TEXT_PROCESS_CODE,
+          processName: GENERIC_TEXT_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_TEXT_PROCESS_CODE,
+            processName: GENERIC_TEXT_PROCESS_NAME,
             fields: [
               {
-                key: 'field_1',
-                label: '请假事由',
+                key: GENERIC_TEXT_FIELD_KEY,
+                label: GENERIC_TEXT_FIELD_LABEL,
                 type: 'textarea',
                 required: true,
               },
@@ -1127,7 +1633,7 @@ describe('UrlNetworkSubmitService', () => {
     });
 
     const data = String(request.mock.calls[0][0].data);
-    expect(decodeURIComponent(data.replace(/\+/g, '%20'))).toContain('"field0004":"家中有事，需要请假半天"');
+    expect(decodeURIComponent(data.replace(/\+/g, '%20'))).toContain(`"${GENERIC_TEXT_FIELD_REQUEST_NAME}":"${GENERIC_TEXT_VALUE_A}"`);
   });
 
   it('infers body patch paths from structured field tokens even when they are outside colMainData', async () => {
@@ -1178,11 +1684,11 @@ describe('UrlNetworkSubmitService', () => {
     await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'leave_apply',
-      processName: '请假申请',
+      processCode: GENERIC_TEXT_PROCESS_CODE,
+      processName: GENERIC_TEXT_PROCESS_NAME,
       payload: {
         formData: {
-          field_1: '需要处理家庭事务',
+          [GENERIC_TEXT_FIELD_KEY]: GENERIC_TEXT_VALUE_B,
         },
       },
       context: {
@@ -1210,16 +1716,16 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'leave_apply',
-          processName: '请假申请',
-          rpaDefinition: {
-            processCode: 'leave_apply',
-            processName: '请假申请',
+        pageFlow: {
+          processCode: GENERIC_TEXT_PROCESS_CODE,
+          processName: GENERIC_TEXT_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_TEXT_PROCESS_CODE,
+            processName: GENERIC_TEXT_PROCESS_NAME,
             fields: [
               {
-                key: 'field_1',
-                label: '请假事由',
+                key: GENERIC_TEXT_FIELD_KEY,
+                label: GENERIC_TEXT_FIELD_LABEL,
                 type: 'textarea',
                 required: true,
               },
@@ -1230,7 +1736,7 @@ describe('UrlNetworkSubmitService', () => {
     });
 
     const data = String(request.mock.calls[0][0].data);
-    expect(decodeURIComponent(data.replace(/\+/g, '%20'))).toContain('"field0004":"需要处理家庭事务"');
+    expect(decodeURIComponent(data.replace(/\+/g, '%20'))).toContain(`"${GENERIC_TEXT_FIELD_REQUEST_NAME}":"${GENERIC_TEXT_VALUE_B}"`);
   });
 
   it('prefers preflight-resolved checkbox mappings when static imported fields lack per-option ids', async () => {
@@ -1256,8 +1762,8 @@ describe('UrlNetworkSubmitService', () => {
               _json_params: JSON.stringify({
                 workflow_definition: {},
                 colMainData: {
-                  field0053: '',
-                  field0054: '',
+                  field0091: '',
+                  field0092: '',
                 },
               }),
             },
@@ -1277,21 +1783,21 @@ describe('UrlNetworkSubmitService', () => {
               fieldKey: 'field_3',
               fieldType: 'checkbox',
               target: {
-                id: 'field0053_id',
-                label: '党委公章',
-                selector: '#field0053_id',
+                id: 'field0091_id',
+                label: '选项甲',
+                selector: '#field0091_id',
               },
-              options: [{ label: '党委公章', value: '党委公章' }],
+              options: [{ label: '选项甲', value: '选项甲' }],
             },
             {
               fieldKey: 'field_3',
               fieldType: 'checkbox',
               target: {
-                id: 'field0054_id',
-                label: '学校公章',
-                selector: '#field0054_id',
+                id: 'field0092_id',
+                label: '选项乙',
+                selector: '#field0092_id',
               },
-              options: [{ label: '学校公章', value: '学校公章' }],
+              options: [{ label: '选项乙', value: '选项乙' }],
             },
           ],
         },
@@ -1301,11 +1807,11 @@ describe('UrlNetworkSubmitService', () => {
     await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'seal_apply',
-      processName: '西安工程大学用印申请单',
+      processCode: 'generic_choice_apply',
+      processName: 'Generic Choice Apply',
       payload: {
         formData: {
-          field_3: ['党委公章'],
+          field_3: ['选项甲'],
         },
       },
       context: {
@@ -1315,7 +1821,7 @@ describe('UrlNetworkSubmitService', () => {
           cookie: 'SESSION=abc123',
         },
         ticket: {
-          jumpUrl: 'https://oa.example.com/form/seal/new',
+          jumpUrl: 'https://oa.example.com/form/choice/new',
         },
         runtime: {
           preflight: {
@@ -1328,10 +1834,10 @@ describe('UrlNetworkSubmitService', () => {
                     {
                       fieldKey: 'field_3',
                       fieldType: 'select',
-                      target: { label: '用印类型' },
+                      target: { label: '选项组' },
                       options: [
-                        { label: '党委公章', value: '党委公章' },
-                        { label: '学校公章', value: '学校公章' },
+                        { label: '选项甲', value: '选项甲' },
+                        { label: '选项乙', value: '选项乙' },
                       ],
                     },
                   ],
@@ -1349,22 +1855,22 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'seal_apply',
-          processName: '西安工程大学用印申请单',
-          rpaDefinition: {
-            processCode: 'seal_apply',
-            processName: '西安工程大学用印申请单',
+        pageFlow: {
+          processCode: 'generic_choice_apply',
+          processName: 'Generic Choice Apply',
+          definition: {
+            processCode: 'generic_choice_apply',
+            processName: 'Generic Choice Apply',
             fields: [
               {
                 key: 'field_3',
-                label: '用印类型',
+                label: '选项组',
                 type: 'select',
                 required: true,
                 multiple: true,
                 options: [
-                  { label: '党委公章', value: '党委公章' },
-                  { label: '学校公章', value: '学校公章' },
+                  { label: '选项甲', value: '选项甲' },
+                  { label: '选项乙', value: '选项乙' },
                 ],
               },
             ],
@@ -1375,8 +1881,8 @@ describe('UrlNetworkSubmitService', () => {
 
     const data = String(request.mock.calls[0][0].data);
     const decoded = decodeURIComponent(data.replace(/\+/g, '%20'));
-    expect(decoded).toContain('"field0053":"1"');
-    expect(decoded).toContain('"field0054":""');
+    expect(decoded).toContain('"field0091":"1"');
+    expect(decoded).toContain('"field0092":""');
   });
 
   it('keeps the original field label when resolved checkbox bindings carry per-option labels', async () => {
@@ -1402,8 +1908,8 @@ describe('UrlNetworkSubmitService', () => {
               _json_params: JSON.stringify({
                 workflow_definition: {},
                 colMainData: {
-                  field0053: '',
-                  field0054: '',
+                  field0091: '',
+                  field0092: '',
                 },
               }),
             },
@@ -1414,7 +1920,7 @@ describe('UrlNetworkSubmitService', () => {
           resolvedFieldBindings: [
             {
               key: 'field_3',
-              label: '法人身份证复印件',
+              label: '材料类型',
               type: 'checkbox',
               multiple: true,
             },
@@ -1424,21 +1930,21 @@ describe('UrlNetworkSubmitService', () => {
               fieldKey: 'field_3',
               fieldType: 'checkbox',
               target: {
-                id: 'field0053_id',
-                label: '党委公章',
-                selector: '#field0053_id',
+                id: 'field0091_id',
+                label: '选项甲',
+                selector: '#field0091_id',
               },
-              options: [{ label: '党委公章', value: '党委公章' }],
+              options: [{ label: '选项甲', value: '选项甲' }],
             },
             {
               fieldKey: 'field_3',
               fieldType: 'checkbox',
               target: {
-                id: 'field0054_id',
-                label: '学校公章',
-                selector: '#field0054_id',
+                id: 'field0092_id',
+                label: '选项乙',
+                selector: '#field0092_id',
               },
-              options: [{ label: '学校公章', value: '学校公章' }],
+              options: [{ label: '选项乙', value: '选项乙' }],
             },
           ],
         },
@@ -1448,11 +1954,11 @@ describe('UrlNetworkSubmitService', () => {
     await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'seal_apply',
-      processName: '西安工程大学用印申请单',
+      processCode: 'generic_choice_apply',
+      processName: 'Generic Choice Apply',
       payload: {
         formData: {
-          field_3: ['党委公章'],
+          field_3: ['选项甲'],
         },
       },
       context: {
@@ -1462,7 +1968,7 @@ describe('UrlNetworkSubmitService', () => {
           cookie: 'SESSION=abc123',
         },
         ticket: {
-          jumpUrl: 'https://oa.example.com/form/seal/new',
+          jumpUrl: 'https://oa.example.com/form/choice/new',
         },
         runtime: {
           preflight: {
@@ -1475,10 +1981,10 @@ describe('UrlNetworkSubmitService', () => {
                     {
                       fieldKey: 'field_3',
                       fieldType: 'checkbox',
-                      target: { label: '用印类型' },
+                      target: { label: '选项组' },
                       options: [
-                        { label: '党委公章', value: '党委公章' },
-                        { label: '学校公章', value: '学校公章' },
+                        { label: '选项甲', value: '选项甲' },
+                        { label: '选项乙', value: '选项乙' },
                       ],
                     },
                   ],
@@ -1496,22 +2002,22 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'seal_apply',
-          processName: '西安工程大学用印申请单',
-          rpaDefinition: {
-            processCode: 'seal_apply',
-            processName: '西安工程大学用印申请单',
+        pageFlow: {
+          processCode: 'generic_choice_apply',
+          processName: 'Generic Choice Apply',
+          definition: {
+            processCode: 'generic_choice_apply',
+            processName: 'Generic Choice Apply',
             fields: [
               {
                 key: 'field_3',
-                label: '用印类型',
+                label: '选项组',
                 type: 'checkbox',
                 required: true,
                 multiple: true,
                 options: [
-                  { label: '党委公章', value: '党委公章' },
-                  { label: '学校公章', value: '学校公章' },
+                  { label: '选项甲', value: '选项甲' },
+                  { label: '选项乙', value: '选项乙' },
                 ],
               },
             ],
@@ -1539,7 +2045,7 @@ describe('UrlNetworkSubmitService', () => {
         success: true,
         extractedValues: {
           submitCapture: {
-            action: 'https://oa.example.com/form/seal/saveDraft',
+            action: 'https://oa.example.com/form/generic/saveDraft',
             method: 'post',
             bodyMode: 'form',
             fields: {
@@ -1547,7 +2053,7 @@ describe('UrlNetworkSubmitService', () => {
             },
           },
           filledFields: {
-            '文件类型、名称及份数': false,
+            '材料说明': false,
           },
         },
       }),
@@ -1556,11 +2062,11 @@ describe('UrlNetworkSubmitService', () => {
     await expect(service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'expense_submit',
-      processName: '西安工程大学用印申请单',
+      processCode: 'generic_text_apply',
+      processName: 'Generic Text Apply',
       payload: {
         formData: {
-          field_1: '测试用印材料1份',
+          field_1: '测试材料 1 份',
         },
       },
       context: {
@@ -1570,7 +2076,7 @@ describe('UrlNetworkSubmitService', () => {
           cookie: 'SESSION=abc123',
         },
         ticket: {
-          jumpUrl: 'https://oa.example.com/form/seal/new',
+          jumpUrl: 'https://oa.example.com/form/generic/new',
         },
         runtime: {
           preflight: {
@@ -1588,16 +2094,16 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'expense_submit',
-          processName: '西安工程大学用印申请单',
-          rpaDefinition: {
-            processCode: 'expense_submit',
-            processName: '西安工程大学用印申请单',
+        pageFlow: {
+          processCode: 'generic_text_apply',
+          processName: 'Generic Text Apply',
+          definition: {
+            processCode: 'generic_text_apply',
+            processName: 'Generic Text Apply',
             fields: [
               {
                 key: 'field_1',
-                label: '文件类型、名称及份数',
+                label: '材料说明',
                 type: 'textarea',
                 required: true,
               },
@@ -1605,7 +2111,7 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
       } as any,
-    })).rejects.toThrow('URL runtime failed to bind required fields: 文件类型、名称及份数');
+    })).rejects.toThrow('URL runtime failed to bind required fields: 材料说明');
 
     expect(request).not.toHaveBeenCalled();
   });
@@ -1626,21 +2132,21 @@ describe('UrlNetworkSubmitService', () => {
         success: true,
         extractedValues: {
           submitCapture: {
-            action: 'https://oa.example.com/form/seal/saveDraft',
+            action: 'https://oa.example.com/form/generic/saveDraft',
             method: 'post',
             bodyMode: 'form',
             fields: {
               _json_params: JSON.stringify({
                 workflow_definition: {},
                 colMainData: {
-                  subject: '西安工程大学用印申请单',
+                  subject: 'Generic Choice Apply',
                 },
               }),
             },
           },
           filledFields: {
-            field0053_id: true,
-            sealTypes: true,
+            field0091_id: true,
+            choiceTypes: true,
           },
         },
       }),
@@ -1649,11 +2155,11 @@ describe('UrlNetworkSubmitService', () => {
     const result = await service.execute({
       action: 'submit',
       connectorId: 'connector-1',
-      processCode: 'seal_apply',
-      processName: '西安工程大学用印申请单',
+      processCode: 'generic_choice_apply',
+      processName: 'Generic Choice Apply',
       payload: {
         formData: {
-          sealTypes: ['党委公章'],
+          choiceTypes: ['选项甲'],
         },
       },
       context: {
@@ -1663,7 +2169,7 @@ describe('UrlNetworkSubmitService', () => {
           cookie: 'SESSION=abc123',
         },
         ticket: {
-          jumpUrl: 'https://oa.example.com/form/seal/new',
+          jumpUrl: 'https://oa.example.com/form/choice/new',
         },
         runtime: {
           preflight: {
@@ -1674,10 +2180,10 @@ describe('UrlNetworkSubmitService', () => {
                 options: {
                   fieldMappings: [
                     {
-                      fieldKey: 'sealTypes',
+                      fieldKey: 'choiceTypes',
                       fieldType: 'checkbox',
-                      target: { label: '党委公章' },
-                      options: [{ label: '党委公章', value: '党委公章' }],
+                      target: { label: '选项甲' },
+                      options: [{ label: '选项甲', value: '选项甲' }],
                     },
                   ],
                 },
@@ -1694,21 +2200,21 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
-          processCode: 'seal_apply',
-          processName: '西安工程大学用印申请单',
-          rpaDefinition: {
-            processCode: 'seal_apply',
-            processName: '西安工程大学用印申请单',
+        pageFlow: {
+          processCode: 'generic_choice_apply',
+          processName: 'Generic Choice Apply',
+          definition: {
+            processCode: 'generic_choice_apply',
+            processName: 'Generic Choice Apply',
             fields: [
               {
-                key: 'sealTypes',
-                label: '用印类型',
+                key: 'choiceTypes',
+                label: '选项组',
                 type: 'checkbox',
                 required: true,
                 multiple: true,
                 options: [
-                  { label: '党委公章', value: '党委公章' },
+                  { label: '选项甲', value: '选项甲' },
                 ],
               },
             ],
@@ -1795,10 +2301,10 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'seal_apply',
           processName: '西安工程大学用印申请单',
-          rpaDefinition: {
+          definition: {
             processCode: 'seal_apply',
             processName: '西安工程大学用印申请单',
             fields: [
@@ -1890,10 +2396,10 @@ describe('UrlNetworkSubmitService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'expense_submit',
           processName: '西安工程大学用印申请单',
-          rpaDefinition: {
+          definition: {
             processCode: 'expense_submit',
             processName: '西安工程大学用印申请单',
             fields: [
@@ -1930,5 +2436,118 @@ describe('UrlNetworkSubmitService', () => {
         ],
       ]),
     );
+  });
+
+  it('preserves preflight diagnostics when request construction fails after browser preflight', async () => {
+    mockedAxios.create.mockReturnValue({
+      request: jest.fn(),
+    } as any);
+
+    const service = new UrlNetworkSubmitService({
+      run: jest.fn().mockResolvedValue({
+        success: true,
+        sessionId: 'browser-1',
+        provider: 'playwright',
+        requestedProvider: 'playwright',
+        snapshots: [{
+          snapshotId: 'snapshot-1',
+          title: 'Generic Form',
+          url: 'https://oa.example.com/form/generic',
+        }],
+        extractedValues: {
+          submitCapture: {
+            action: '',
+            method: 'post',
+          },
+          submitCaptureCandidates: [],
+          filledFields: {
+            field_1: true,
+          },
+          resolvedFieldMappings: [
+            {
+              fieldKey: 'field_1',
+              target: {
+                selector: '#field_1',
+                label: '字段一',
+              },
+            },
+          ],
+        },
+      }),
+    } as any);
+
+    try {
+      await service.execute({
+        action: 'submit',
+        connectorId: 'connector-1',
+        processCode: 'generic_apply',
+        processName: 'Generic Apply',
+        payload: {
+          formData: {
+            field_1: '通用值',
+          },
+        },
+        context: {
+          path: 'url',
+          action: 'submit',
+          authConfig: {
+            cookie: 'SESSION=abc123',
+          },
+          ticket: {
+            jumpUrl: 'https://oa.example.com/form/generic',
+          },
+          runtime: {
+            preflight: {
+              steps: [
+                { type: 'evaluate', builtin: 'capture_form_submit' },
+              ],
+            },
+            networkSubmit: {
+              url: '{{preflight.submitCapture.action}}',
+              method: '{{preflight.submitCapture.method}}',
+              successMode: 'http2xx',
+              body: { source: 'preflight.submitCapture.fields' },
+            },
+          },
+          navigation: {},
+          pageFlow: {
+            processCode: 'generic_apply',
+            processName: 'Generic Apply',
+            definition: {
+              processCode: 'generic_apply',
+              processName: 'Generic Apply',
+            },
+          },
+        } as any,
+      });
+      throw new Error('Expected URL network execution to fail');
+    } catch (error: any) {
+      expect(error.name).toBe('UrlNetworkExecutionError');
+      expect(error.message).toBe('URL network request target is empty');
+      expect(error.diagnostics).toEqual(expect.objectContaining({
+        mode: 'url-network',
+        action: 'submit',
+        flowCode: 'generic_apply',
+        preflight: expect.objectContaining({
+          extractedValues: expect.objectContaining({
+            filledFields: {
+              field_1: true,
+            },
+            resolvedFieldMappings: expect.arrayContaining([
+              expect.objectContaining({
+                fieldKey: 'field_1',
+              }),
+            ]),
+          }),
+        }),
+      }));
+      expect(error.artifactRefs).toEqual([
+        {
+          id: 'snapshot-1',
+          kind: 'page_snapshot',
+          summary: 'Generic Form @ https://oa.example.com/form/generic',
+        },
+      ]);
+    }
   });
 });

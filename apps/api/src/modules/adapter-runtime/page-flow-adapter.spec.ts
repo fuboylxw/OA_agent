@@ -1,13 +1,13 @@
 import type { OAAdapter } from '@uniflow/oa-adapters';
-import type { RpaFlowDefinition } from '@uniflow/shared-types';
-import { BrowserRpaExecutor } from './browser-rpa-executor';
+import type { PageFlowDefinition } from '@uniflow/shared-types';
+import { BrowserPageFlowExecutor } from './browser-page-flow-executor';
 import { CapabilityRoutedAdapter } from './capability-routed-adapter';
-import { LocalRpaExecutor } from './local-rpa-executor';
-import type { LoadedRpaFlow } from './prisma-rpa-flow-loader';
-import { RpaAdapter, type RpaAdapterConfig } from './rpa-adapter';
+import { LocalPageFlowExecutor } from './local-page-flow-executor';
+import type { LoadedPageFlow } from './prisma-page-flow-loader';
+import { PageFlowAdapter, type PageFlowAdapterConfig } from './page-flow-adapter';
 
-describe('RpaAdapter', () => {
-  const config: RpaAdapterConfig = {
+describe('PageFlowAdapter', () => {
+  const config: PageFlowAdapterConfig = {
     connectorId: 'connector-1',
     baseUrl: 'https://oa.example.com',
     authType: 'oauth2',
@@ -42,12 +42,12 @@ describe('RpaAdapter', () => {
       },
     });
 
-    const adapter = new RpaAdapter(
+    const adapter = new PageFlowAdapter(
       config,
       [buildLoadedFlow()],
       ticketBroker as any,
-      new LocalRpaExecutor(),
-      new BrowserRpaExecutor(),
+      new LocalPageFlowExecutor(),
+      new BrowserPageFlowExecutor(),
       oaBackendLoginService as any,
     );
     await adapter.init();
@@ -87,29 +87,29 @@ describe('RpaAdapter', () => {
       metadata: { source: 'template' },
     });
 
-    const adapter = new RpaAdapter(
+    const adapter = new PageFlowAdapter(
       config,
       [buildLoadedFlow()],
       ticketBroker as any,
-      new LocalRpaExecutor(),
-      new BrowserRpaExecutor(),
+      new LocalPageFlowExecutor(),
+      new BrowserPageFlowExecutor(),
       oaBackendLoginService as any,
     );
     await adapter.init();
 
     const result = await adapter.queryStatus('approve-001');
 
-    expect(result.status).toBe('approved');
+    expect(result.status).toBe('submitted');
     expect(result.statusDetail).toMatchObject({
       mode: 'local',
       action: 'queryStatus',
-      status: 'approved',
+      status: 'submitted',
       ticketIssued: false,
       jumpUrl: 'https://portal.example.com/jump/expense',
     });
     expect(result.timeline).toEqual([
       expect.objectContaining({
-        status: 'approved',
+        status: 'submitted',
         operator: 'local_rpa_executor',
       }),
     ]);
@@ -121,12 +121,12 @@ describe('RpaAdapter', () => {
       jumpUrl: 'https://portal.example.com/jump/stub',
     });
 
-    const adapter = new RpaAdapter(
+    const adapter = new PageFlowAdapter(
       config,
       [buildLoadedFlow({ runtime: { executorMode: 'stub' } })],
       ticketBroker as any,
-      new LocalRpaExecutor(),
-      new BrowserRpaExecutor(),
+      new LocalPageFlowExecutor(),
+      new BrowserPageFlowExecutor(),
       oaBackendLoginService as any,
     );
     await adapter.init();
@@ -155,8 +155,52 @@ describe('RpaAdapter', () => {
         token: 'browser-token',
       },
     });
+    const browserExecutor = {
+      execute: jest.fn().mockResolvedValue({
+        success: true,
+        submissionId: 'RPA-BROWSER-EXPENSE_SUBMIT-browser001',
+        status: 'submitted',
+        message: 'ok',
+        executedSteps: [
+          {
+            type: 'goto',
+            status: 'executed',
+            targetKind: 'selector',
+          },
+          {
+            type: 'input',
+            status: 'executed',
+            elementRef: 'e1',
+          },
+        ],
+        ticketMetadata: {
+          source: 'broker',
+          token: '[redacted]',
+        },
+        snapshots: [
+          {
+            snapshotId: 'snapshot-1',
+            title: 'Expense Submit - Submit',
+            url: 'https://portal.example.com/jump/browser',
+          },
+        ],
+        recoveryAttempts: [],
+        finalSnapshot: {
+          snapshotId: 'snapshot-1',
+          title: 'Expense Submit - Submit',
+          url: 'https://portal.example.com/jump/browser',
+        },
+        session: {
+          executor: 'browser',
+          provider: 'stub',
+          requestedProvider: 'stub',
+          jumpUrl: 'https://portal.example.com/jump/browser',
+          headless: true,
+        },
+      }),
+    };
 
-    const adapter = new RpaAdapter(
+    const adapter = new PageFlowAdapter(
       config,
       [buildLoadedFlow({
         runtime: {
@@ -166,8 +210,8 @@ describe('RpaAdapter', () => {
         },
       })],
       ticketBroker as any,
-      new LocalRpaExecutor(),
-      new BrowserRpaExecutor(),
+      new LocalPageFlowExecutor(),
+      browserExecutor as any,
       oaBackendLoginService as any,
     );
     await adapter.init();
@@ -254,7 +298,7 @@ describe('RpaAdapter', () => {
       }),
     };
 
-    const adapter = new RpaAdapter(
+    const adapter = new PageFlowAdapter(
       {
         ...config,
         authScope: {
@@ -277,7 +321,7 @@ describe('RpaAdapter', () => {
         },
       })],
       ticketBroker as any,
-      new LocalRpaExecutor(),
+      new LocalPageFlowExecutor(),
       browserExecutor as any,
       oaBackendLoginService as any,
     );
@@ -339,7 +383,7 @@ describe('RpaAdapter', () => {
       }),
     };
 
-    const adapter = new RpaAdapter(
+    const adapter = new PageFlowAdapter(
       {
         ...config,
         authScope: {
@@ -371,7 +415,7 @@ describe('RpaAdapter', () => {
         },
       })],
       ticketBroker as any,
-      new LocalRpaExecutor(),
+      new LocalPageFlowExecutor(),
       browserExecutor as any,
       oaBackendLoginService as any,
     );
@@ -426,7 +470,7 @@ describe('CapabilityRoutedAdapter', () => {
     expect(rpaAdapter.submit).not.toHaveBeenCalled();
   });
 
-  it('uses the RPA adapter for submit when the flow has no API capability', async () => {
+  it('uses the page-flow adapter for submit when the flow has no API capability', async () => {
     const apiAdapter = buildAdapterMock();
     const rpaAdapter = buildAdapterMock();
     const adapter = new CapabilityRoutedAdapter(
@@ -447,9 +491,9 @@ describe('CapabilityRoutedAdapter', () => {
 });
 
 function buildLoadedFlow(options?: {
-  runtime?: RpaFlowDefinition['runtime'];
-  executionModes?: LoadedRpaFlow['executionModes'];
-}): LoadedRpaFlow {
+  runtime?: PageFlowDefinition['runtime'];
+  executionModes?: LoadedPageFlow['executionModes'];
+}): LoadedPageFlow {
   return {
     processCode: 'expense_submit',
     processName: 'Expense Submit',
@@ -457,7 +501,7 @@ function buildLoadedFlow(options?: {
       submit: ['vision'],
       queryStatus: ['vision'],
     },
-    rpaDefinition: {
+    definition: {
       processCode: 'expense_submit',
       processName: 'Expense Submit',
       platform: {

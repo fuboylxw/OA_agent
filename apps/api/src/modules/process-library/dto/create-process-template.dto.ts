@@ -91,5 +91,5 @@ export class CreateProcessTemplateDto {
   })
   @IsString()
   @IsNotEmpty()
-  rpaFlowContent: string;
+  pageFlowContent: string;
 }

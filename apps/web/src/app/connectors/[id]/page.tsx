@@ -177,7 +177,7 @@ function ConnectorDetail() {
                   uiHints,
                   authConfig: connector.authConfig,
                 });
-                const hasPageFlowDefinition = Boolean(uiHints?.rpaDefinition);
+                const hasPageFlowDefinition = Boolean(uiHints?.pageFlowDefinition);
                 return (
                   <div key={template.id} className="rounded-lg border border-gray-200 p-4">
                     <div className="flex items-center justify-between gap-4">

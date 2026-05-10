@@ -64,7 +64,7 @@ async function main() {
     rpaFlow: {
       processCode: config.processCode,
       processName: config.processName,
-      rpaDefinition: {
+      pageFlowDefinition: {
         fields: toFieldBindings(config.schema?.fields || []),
         runtime: config.runtime,
         platform: config.platform,

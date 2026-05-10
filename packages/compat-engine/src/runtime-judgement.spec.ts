@@ -6,7 +6,7 @@ import {
 } from './runtime-judgement';
 
 describe('RuntimeJudgementEngine', () => {
-  it('does not use text-pattern heuristics to label draft-only submit outcomes', () => {
+  it('treats explicit draft/save-only submit evidence as draft when no real external id exists', () => {
     const result = inferSubmitOutcomeHeuristically({
       actionDefinition: {
         successAssert: {
@@ -32,9 +32,9 @@ describe('RuntimeJudgementEngine', () => {
       },
     });
 
-    expect(result.outcome).toBe('submitted');
-    expect(result.confirmed).toBe(true);
-    expect(result.matchedDraftSignal).toBe(false);
+    expect(result.outcome).toBe('draft');
+    expect(result.confirmed).toBe(false);
+    expect(result.matchedDraftSignal).toBe(true);
   });
 
   it('allows llm to resolve ambiguous external status evidence', async () => {

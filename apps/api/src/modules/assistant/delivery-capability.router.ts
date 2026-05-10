@@ -4,11 +4,13 @@ import {
   type DeliveryCapabilitySummary,
   type DeliveryHealth,
   type DeliveryPath,
+  type PageFlowDefinition,
   getProcessRuntimeDefinition,
   getProcessRuntimeEndpoints,
   getProcessRuntimePaths,
+  hasPageFlowNetworkRequest,
+  isDirectLinkPageFlowDefinition,
   resolveProcessRuntimeManifest,
-  type RpaFlowDefinition,
 } from '@uniflow/shared-types';
 import { PrismaService } from '../common/prisma.service';
 
@@ -41,30 +43,30 @@ export class DeliveryCapabilityRouter {
     const manifestResolution = resolveProcessRuntimeManifest(uiHints);
     const submitPaths = getProcessRuntimePaths(uiHints, 'submit');
     const queryStatusPaths = getProcessRuntimePaths(uiHints, 'queryStatus');
-    const rpaDefinition = getProcessRuntimeDefinition(uiHints) as RpaFlowDefinition | undefined;
+    const pageFlowDefinition = getProcessRuntimeDefinition(uiHints) as PageFlowDefinition | undefined;
     const endpoints = getProcessRuntimeEndpoints(uiHints);
-    const runtime = rpaDefinition?.runtime;
-    const isDirectLink = this.isDirectLinkDefinition(rpaDefinition);
+    const runtime = pageFlowDefinition?.runtime;
+    const isDirectLink = this.isDirectLinkDefinition(pageFlowDefinition);
     const hasApiSubmit = submitPaths.includes('api')
       || endpoints.some((endpoint) => endpoint?.category === 'submit' && String(endpoint?.method || '').toUpperCase() !== 'RPA');
     const hasApiQuery = queryStatusPaths.includes('api')
       || endpoints.some((endpoint) => ['query', 'status_query'].includes(endpoint?.category) && String(endpoint?.method || '').toUpperCase() !== 'RPA');
-    const hasRpaSubmit = submitPaths.includes('vision')
-      || (!isDirectLink && !!rpaDefinition?.actions?.submit);
-    const hasRpaQuery = queryStatusPaths.includes('vision')
-      || (!isDirectLink && !!rpaDefinition?.actions?.queryStatus);
+    const hasVisionSubmit = submitPaths.includes('vision')
+      || (!isDirectLink && !!pageFlowDefinition?.actions?.submit);
+    const hasVisionQuery = queryStatusPaths.includes('vision')
+      || (!isDirectLink && !!pageFlowDefinition?.actions?.queryStatus);
     const hasUrlSubmit = submitPaths.includes('url')
       || (isDirectLink && this.hasNetworkRequest(runtime?.networkSubmit));
     const hasUrlQuery = queryStatusPaths.includes('url')
       || (isDirectLink && this.hasNetworkRequest(runtime?.networkStatus));
-    const hasVisionTargets = this.hasImageTargets(rpaDefinition);
-    const hasUrlEntry = !!(rpaDefinition?.platform?.entryUrl || rpaDefinition?.platform?.jumpUrlTemplate || rpaDefinition?.platform?.ticketBrokerUrl);
+    const hasVisionTargets = this.hasImageTargets(pageFlowDefinition);
+    const hasUrlEntry = !!(pageFlowDefinition?.platform?.entryUrl || pageFlowDefinition?.platform?.jumpUrlTemplate || pageFlowDefinition?.platform?.ticketBrokerUrl);
     const hasUrlCapability = (hasUrlSubmit || hasUrlQuery)
       && (hasUrlEntry || this.hasNetworkRequest(runtime?.networkSubmit) || this.hasNetworkRequest(runtime?.networkStatus));
-    const hasVisionCapability = hasRpaSubmit || hasRpaQuery;
+    const hasVisionCapability = hasVisionSubmit || hasVisionQuery;
 
     const apiHealth = this.resolveApiHealth(template.connector, hasApiSubmit || hasApiQuery);
-    const urlHealth = this.resolveRpaHealth(hasUrlCapability, hasUrlEntry);
+    const urlHealth = this.resolveUrlHealth(hasUrlCapability, hasUrlEntry);
     const visionHealth = this.resolveVisionHealth(hasVisionCapability, hasVisionTargets, uiHints);
 
     return {
@@ -80,21 +82,21 @@ export class DeliveryCapabilityRouter {
         submitEnabled: hasUrlSubmit,
         queryEnabled: hasUrlQuery,
         health: urlHealth,
-        entryUrl: rpaDefinition?.platform?.entryUrl,
-        jumpUrlTemplate: rpaDefinition?.platform?.jumpUrlTemplate,
-        ticketBrokerUrl: rpaDefinition?.platform?.ticketBrokerUrl,
+        entryUrl: pageFlowDefinition?.platform?.entryUrl,
+        jumpUrlTemplate: pageFlowDefinition?.platform?.jumpUrlTemplate,
+        ticketBrokerUrl: pageFlowDefinition?.platform?.ticketBrokerUrl,
         executorMode: this.resolveUrlExecutorMode(runtime),
       },
       vision: {
         available: hasVisionCapability,
-        submitEnabled: hasRpaSubmit,
-        queryEnabled: hasRpaQuery,
+        submitEnabled: hasVisionSubmit,
+        queryEnabled: hasVisionQuery,
         health: visionHealth,
-        startContext: this.resolveVisionStartContext(rpaDefinition, uiHints),
+        startContext: this.resolveVisionStartContext(pageFlowDefinition, uiHints),
         templateBundleRef: typeof uiHints.visionTemplateBundleRef === 'string'
           ? uiHints.visionTemplateBundleRef
           : undefined,
-        templateCount: this.countVisionTemplates(rpaDefinition),
+        templateCount: this.countVisionTemplates(pageFlowDefinition),
         ocrReady: Boolean(uiHints.visionOcrReady || hasVisionTargets),
       },
       fallbackOrder: this.resolveFallbackOrder({
@@ -176,7 +178,7 @@ export class DeliveryCapabilityRouter {
     };
   }
 
-  private hasImageTargets(definition?: RpaFlowDefinition) {
+  private hasImageTargets(definition?: PageFlowDefinition) {
     if (!definition) return false;
     const steps = [
       ...(definition.actions?.submit?.steps || []),
@@ -185,7 +187,7 @@ export class DeliveryCapabilityRouter {
     return steps.some((step) => step.target?.kind === 'image');
   }
 
-  private countVisionTemplates(definition?: RpaFlowDefinition) {
+  private countVisionTemplates(definition?: PageFlowDefinition) {
     if (!definition) return 0;
     const steps = [
       ...(definition.actions?.submit?.steps || []),
@@ -200,7 +202,7 @@ export class DeliveryCapabilityRouter {
     return 'healthy';
   }
 
-  private resolveRpaHealth(available: boolean, hasEntry: boolean): DeliveryHealth {
+  private resolveUrlHealth(available: boolean, hasEntry: boolean): DeliveryHealth {
     if (!available) return 'unavailable';
     return hasEntry ? 'healthy' : 'degraded';
   }
@@ -211,7 +213,7 @@ export class DeliveryCapabilityRouter {
     return 'degraded';
   }
 
-  private resolveVisionStartContext(definition: RpaFlowDefinition | undefined, uiHints: Record<string, any>) {
+  private resolveVisionStartContext(definition: PageFlowDefinition | undefined, uiHints: Record<string, any>) {
     const configured = uiHints.visionStartContext;
     if (this.isVisionStartContext(configured)) return configured;
     if (definition?.platform?.entryUrl) return 'portal_home';
@@ -231,31 +233,14 @@ export class DeliveryCapabilityRouter {
   }
 
   private hasNetworkRequest(value: unknown) {
-    return Boolean(
-      value
-      && typeof value === 'object'
-      && !Array.isArray(value)
-      && typeof (value as Record<string, any>).url === 'string'
-      && (value as Record<string, any>).url.trim(),
-    );
+    return hasPageFlowNetworkRequest(value);
   }
 
-  private isDirectLinkDefinition(definition?: RpaFlowDefinition) {
-    if (!definition || typeof definition !== 'object') {
-      return false;
-    }
-
-    const raw = definition as Record<string, any>;
-    const metadata = raw.metadata && typeof raw.metadata === 'object'
-      ? raw.metadata as Record<string, any>
-      : {};
-    const accessMode = String(raw.accessMode || metadata.accessMode || '').trim().toLowerCase();
-    const sourceType = String(raw.sourceType || metadata.sourceType || '').trim().toLowerCase();
-
-    return accessMode === 'direct_link' || sourceType === 'direct_link';
+  private isDirectLinkDefinition(definition?: PageFlowDefinition) {
+    return isDirectLinkPageFlowDefinition(definition);
   }
 
-  private resolveUrlExecutorMode(runtime: RpaFlowDefinition['runtime']) {
+  private resolveUrlExecutorMode(runtime: PageFlowDefinition['runtime']) {
     const explicit = this.normalizeExecutorMode(runtime?.executorMode);
     if (explicit) {
       return explicit;

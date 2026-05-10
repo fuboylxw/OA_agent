@@ -1,11 +1,14 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { createHash, randomUUID } from 'crypto';
+import { createHash } from 'crypto';
 import {
   buildProcessRuntimeManifest,
+  hasPageFlowNetworkRequest,
+  isDirectLinkPageFlowDefinition,
   normalizeProcessName,
-  parseRpaFlowDefinitions,
-  toLegacyExecutionModesFromRuntimeManifest,
+  parsePageFlowDefinitions,
+  shouldExposePageFieldToApplicant,
+  toExecutionModesFromRuntimeManifest,
 } from '@uniflow/shared-types';
 import { PrismaService } from '../common/prisma.service';
 import { CreateProcessTemplateDto } from './dto/create-process-template.dto';
@@ -21,9 +24,9 @@ import {
   type StructuredGuideDocument,
 } from './process-library-authoring.util';
 import { TextGuideLlmParserService } from '../bootstrap/text-guide-llm-parser.service';
-import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
-import { DeliveryOrchestratorService } from '../delivery-runtime/delivery-orchestrator.service';
-import { inferSubmissionCompletionKind } from '../common/submission-status.util';
+import { BootstrapRuntimeProbeValidationService } from '../bootstrap/bootstrap-runtime-probe-validation.service';
+import { BootstrapRuntimeLearningService } from '../bootstrap/bootstrap-runtime-learning.service';
+import { ProcessToolRegistryService } from './process-tool-registry.service';
 
 type ProcessLibraryItem = {
   id: string;
@@ -89,12 +92,14 @@ type ProcessValidationStatus = 'running' | 'passed' | 'failed' | 'blocked' | 'pe
 @Injectable()
 export class ProcessLibraryService {
   private readonly logger = new Logger(ProcessLibraryService.name);
+  private missingBootstrapArtifactsTableLogged = false;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly textGuideLlmParserService: TextGuideLlmParserService,
-    private readonly adapterRuntimeService: AdapterRuntimeService,
-    private readonly deliveryOrchestrator: DeliveryOrchestratorService,
+    private readonly bootstrapRuntimeLearningService: BootstrapRuntimeLearningService,
+    private readonly processToolRegistryService: ProcessToolRegistryService,
+    @Optional() private readonly bootstrapRuntimeProbeValidationService?: BootstrapRuntimeProbeValidationService,
   ) {}
 
   async list(
@@ -224,7 +229,7 @@ export class ProcessLibraryService {
       description: dto.description,
       accessMode: dto.accessMode,
       authoringMode: dto.authoringMode,
-      rpaFlowContent: dto.rpaFlowContent,
+      pageFlowContent: dto.pageFlowContent,
     }, connector);
 
     return {
@@ -445,8 +450,7 @@ export class ProcessLibraryService {
   >(templates: T[]): Promise<T[]> {
     const targets = templates.filter((template) =>
       template.connectorId
-      && template.processCode
-      && !this.hasValidationResult(template.uiHints),
+      && template.processCode,
     );
     if (targets.length === 0) {
       return templates;
@@ -466,44 +470,11 @@ export class ProcessLibraryService {
       return templates;
     }
 
-    const bootstrapJobs = await this.prisma.bootstrapJob.findMany({
-      where: {
-        connectorId: {
-          in: connectorIds,
-        },
-        status: {
-          in: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
-        },
-        flowIRs: {
-          some: {
-            flowCode: {
-              in: processCodes,
-            },
-          },
-        },
-      },
-      select: {
-        connectorId: true,
-        completedAt: true,
-        updatedAt: true,
-        flowIRs: {
-          where: {
-            flowCode: {
-              in: processCodes,
-            },
-          },
-          select: {
-            flowCode: true,
-            metadata: true,
-          },
-        },
-      },
-      orderBy: {
-        updatedAt: 'desc',
-      },
-    });
+    const bootstrapJobs = await this.findBootstrapValidationJobs(connectorIds, processCodes);
 
     const fallbackByTemplateKey = new Map<string, Record<string, any>>();
+    const runtimeSummaryByTemplateKey = new Map<string, Record<string, any>>();
+    const runtimeValidationByTemplateKey = new Map<string, Record<string, any>>();
     for (const job of bootstrapJobs) {
       const connectorId = String(job.connectorId || '').trim();
       if (!connectorId) {
@@ -526,14 +497,48 @@ export class ProcessLibraryService {
           fallbackByTemplateKey.set(key, validationResult);
         }
       }
+      for (const artifact of job.artifacts || []) {
+        const artifactKey = String(artifact.artifactKey || '').trim();
+        const flowCode = artifactKey.startsWith('flow_model_ir:')
+          ? artifactKey.slice('flow_model_ir:'.length).trim()
+          : '';
+        if (!flowCode) {
+          continue;
+        }
+        const key = `${connectorId}::${flowCode}`;
+        if (runtimeSummaryByTemplateKey.has(key)) {
+          continue;
+        }
+        const runtimeSummary = this.buildBootstrapRuntimeSummaryFromFlowModel(
+          artifact.content,
+          artifact.createdAt || job.completedAt || job.updatedAt || null,
+        );
+        if (runtimeSummary) {
+          runtimeSummaryByTemplateKey.set(key, runtimeSummary);
+        }
+      }
+      const runtimeValidation = this.extractRuntimeValidation(job);
+      if (runtimeValidation?.processCode) {
+        const key = `${connectorId}::${String(runtimeValidation.processCode || '').trim()}`;
+        if (key && !runtimeValidationByTemplateKey.has(key)) {
+          runtimeValidationByTemplateKey.set(key, runtimeValidation);
+        }
+      }
     }
 
     return templates.map((template) => {
       const connectorId = String(template.connectorId || '').trim();
       const processCode = String(template.processCode || '').trim();
       const key = `${connectorId}::${processCode}`;
+      const existingValidation = this.extractValidationResult(template.uiHints);
       const fallbackValidation = fallbackByTemplateKey.get(key);
-      if (!fallbackValidation) {
+      const runtimeSummary = runtimeSummaryByTemplateKey.get(key);
+      const runtimeValidation = runtimeValidationByTemplateKey.get(key);
+      const mergedValidation = this.mergeBootstrapValidationResult(
+        existingValidation || fallbackValidation || null,
+        runtimeSummary || null,
+      );
+      if (!mergedValidation) {
         return template;
       }
       const uiHints = template.uiHints && typeof template.uiHints === 'object' && !Array.isArray(template.uiHints)
@@ -543,10 +548,154 @@ export class ProcessLibraryService {
         ...template,
         uiHints: {
           ...uiHints,
-          validationResult: fallbackValidation,
+          validationResult: mergedValidation,
+          ...(runtimeValidation ? { runtimeValidation } : {}),
         },
       };
     });
+  }
+
+  private async findBootstrapValidationJobs(connectorIds: string[], processCodes: string[]) {
+    const flowModelArtifactKeys = processCodes.map((processCode) => `flow_model_ir:${processCode}`);
+    const baseWhere = {
+      connectorId: {
+        in: connectorIds,
+      },
+      status: {
+        in: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
+      },
+    } satisfies Prisma.BootstrapJobWhereInput;
+    const flowIrSelection = {
+      where: {
+        flowCode: {
+          in: processCodes,
+        },
+      },
+      select: {
+        flowCode: true,
+        metadata: true,
+      },
+    } satisfies Prisma.FlowIRFindManyArgs;
+    const runtimeArtifactSelection = {
+      where: {
+        OR: [
+          {
+            artifactType: 'flow_model_ir',
+            artifactKey: {
+              in: flowModelArtifactKeys,
+            },
+          },
+          {
+            artifactType: {
+              in: ['runtime_evidence', 'runtime_contract', 'validation_decision', 'critic_report'],
+            },
+          },
+        ],
+      },
+      select: {
+        artifactType: true,
+        artifactKey: true,
+        content: true,
+        createdAt: true,
+      },
+      orderBy: [
+        { createdAt: 'desc' },
+      ],
+    } satisfies Prisma.BootstrapArtifactFindManyArgs;
+
+    try {
+      return await this.prisma.bootstrapJob.findMany({
+        where: {
+          ...baseWhere,
+          OR: [
+            {
+              flowIRs: {
+                some: {
+                  flowCode: {
+                    in: processCodes,
+                  },
+                },
+              },
+            },
+            {
+              artifacts: {
+                some: {
+                  OR: [
+                    {
+                      artifactType: 'flow_model_ir',
+                      artifactKey: {
+                        in: flowModelArtifactKeys,
+                      },
+                    },
+                    {
+                      artifactType: {
+                        in: ['runtime_evidence', 'runtime_contract', 'validation_decision', 'critic_report'],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+        select: {
+          connectorId: true,
+          completedAt: true,
+          updatedAt: true,
+          flowIRs: flowIrSelection,
+          artifacts: runtimeArtifactSelection,
+        },
+        orderBy: {
+          updatedAt: 'desc',
+        },
+      });
+    } catch (error) {
+      if (!this.isMissingBootstrapArtifactsTableError(error)) {
+        throw error;
+      }
+
+      this.logMissingBootstrapArtifactsTableOnce();
+      const jobs = await this.prisma.bootstrapJob.findMany({
+        where: {
+          ...baseWhere,
+          flowIRs: {
+            some: {
+              flowCode: {
+                in: processCodes,
+              },
+            },
+          },
+        },
+        select: {
+          connectorId: true,
+          completedAt: true,
+          updatedAt: true,
+          flowIRs: flowIrSelection,
+        },
+        orderBy: {
+          updatedAt: 'desc',
+        },
+      });
+
+      return jobs.map((job) => ({
+        ...job,
+        artifacts: [],
+      }));
+    }
+  }
+
+  private isMissingBootstrapArtifactsTableError(error: unknown) {
+    const candidate = error as { code?: string; meta?: { table?: string } } | null;
+    return candidate?.code === 'P2021'
+      && String(candidate?.meta?.table || '').includes('bootstrap_artifacts');
+  }
+
+  private logMissingBootstrapArtifactsTableOnce() {
+    if (this.missingBootstrapArtifactsTableLogged) {
+      return;
+    }
+    this.missingBootstrapArtifactsTableLogged = true;
+    this.logger.warn('bootstrap_artifacts table is missing; process-library runtime hydration will fall back to flow IR validation only');
   }
 
   private hasValidationResult(uiHints: unknown) {
@@ -558,6 +707,71 @@ export class ProcessLibraryService {
       && typeof (uiHints as Record<string, any>).validationResult === 'object'
       && !Array.isArray((uiHints as Record<string, any>).validationResult),
     );
+  }
+
+  private extractValidationResult(uiHints: unknown) {
+    if (!this.hasValidationResult(uiHints)) {
+      return null;
+    }
+    return (uiHints as Record<string, any>).validationResult as Record<string, any>;
+  }
+
+  private extractRuntimeValidation(job: any) {
+    if (!job || typeof job !== 'object') {
+      return null;
+    }
+    let runtimeEvidence: Record<string, any> | null = null;
+    let runtimeContract: Record<string, any> | null = null;
+    let validationDecision: Record<string, any> | null = null;
+    const criticReports: Record<string, any>[] = [];
+    let processCode = '';
+
+    for (const artifact of job.artifacts || []) {
+      const artifactType = String(artifact?.artifactType || '').trim();
+      const content = artifact?.content;
+      if (!content || typeof content !== 'object' || Array.isArray(content)) {
+        continue;
+      }
+
+      const record = content as Record<string, any>;
+      if (artifactType === 'runtime_evidence') {
+        runtimeEvidence = record;
+        processCode ||= String((Array.isArray(record.processFindings) ? record.processFindings[0]?.processCode : '') || '').trim();
+        continue;
+      }
+      if (artifactType === 'runtime_contract') {
+        runtimeContract = record;
+        processCode ||= String((Array.isArray(record.flowContracts) ? record.flowContracts[0]?.processCode : '') || '').trim();
+        continue;
+      }
+      if (artifactType === 'validation_decision') {
+        validationDecision = record.decision || record.validationDecision || record;
+        const reports = Array.isArray(record.criticReports) ? record.criticReports : [];
+        for (const report of reports) {
+          if (report && typeof report === 'object' && !Array.isArray(report)) {
+            criticReports.push(report as Record<string, any>);
+          }
+        }
+        processCode ||= String((Array.isArray(record.criticReports) ? record.criticReports[0]?.processCode : record.processCode) || '').trim();
+        continue;
+      }
+      if (artifactType === 'critic_report') {
+        criticReports.push(record);
+        processCode ||= String(record.processCode || '').trim();
+      }
+    }
+
+    if (!processCode || (!runtimeEvidence && !runtimeContract && !validationDecision && criticReports.length === 0)) {
+      return null;
+    }
+
+    return {
+      processCode,
+      runtimeEvidence,
+      runtimeContract,
+      validationDecision,
+      criticReports: criticReports.length > 0 ? criticReports : null,
+    };
   }
 
   private buildBootstrapValidationResultFromFlowIr(
@@ -596,6 +810,81 @@ export class ProcessLibraryService {
     };
   }
 
+  private buildBootstrapRuntimeSummaryFromFlowModel(
+    content: unknown,
+    learnedAt: Date | null,
+  ) {
+    if (!content || typeof content !== 'object' || Array.isArray(content)) {
+      return null;
+    }
+    const flowModel = content as Record<string, any>;
+    const verificationState = flowModel.verificationState && typeof flowModel.verificationState === 'object' && !Array.isArray(flowModel.verificationState)
+      ? flowModel.verificationState as Record<string, any>
+      : null;
+    if (!verificationState) {
+      return null;
+    }
+
+    const semanticOnlyFieldCount = Number(verificationState.semanticOnlyFieldCount ?? 0);
+    const runtimeVerifiedFieldCount = Number(verificationState.runtimeVerifiedFieldCount ?? 0);
+    const completenessScore = Number(verificationState.completenessScore ?? 0);
+    const publishRisk = String(verificationState.publishRisk || '').trim();
+    const sourceMaturity = String(flowModel.sourceMaturity || '').trim();
+
+    return {
+      runtimeVerifiedFieldCount,
+      semanticOnlyFieldCount,
+      completenessScore: Number.isFinite(completenessScore) ? completenessScore : undefined,
+      publishRisk: publishRisk || undefined,
+      sourceMaturity: sourceMaturity || undefined,
+      controlCoverageScore: Number.isFinite(Number(verificationState.controlCoverageScore))
+        ? Number(verificationState.controlCoverageScore)
+        : undefined,
+      tableCoverageScore: Number.isFinite(Number(verificationState.tableCoverageScore))
+        ? Number(verificationState.tableCoverageScore)
+        : undefined,
+      branchCoverageScore: Number.isFinite(Number(verificationState.branchCoverageScore))
+        ? Number(verificationState.branchCoverageScore)
+        : undefined,
+      businessTruthScore: Number.isFinite(Number(verificationState.businessTruthScore))
+        ? Number(verificationState.businessTruthScore)
+        : undefined,
+      runtimeLearnedAt: learnedAt ? learnedAt.toISOString() : undefined,
+    };
+  }
+
+  private mergeBootstrapValidationResult(
+    base: Record<string, any> | null,
+    runtimeSummary: Record<string, any> | null,
+  ) {
+    if (!base && !runtimeSummary) {
+      return null;
+    }
+
+    if (!base) {
+      return runtimeSummary;
+    }
+
+    if (!runtimeSummary) {
+      return base;
+    }
+
+    return {
+      ...base,
+      ...runtimeSummary,
+      status: base.status,
+      reason: base.reason,
+      checkedMode: base.checkedMode,
+      checkedAt: base.checkedAt,
+      latencyMs: base.latencyMs,
+      endpointCheckedCount: base.endpointCheckedCount,
+      endpointPassedCount: base.endpointPassedCount,
+      endpointFailedCount: base.endpointFailedCount,
+      failedEndpoints: base.failedEndpoints,
+      error: base.error,
+    };
+  }
+
   private buildConnectorScopeFilter(access?: ProcessLibraryAccessContext) {
     if (access?.roles?.some((role) => role === 'admin' || role === 'flow_manager')) {
       return undefined;
@@ -631,156 +920,6 @@ export class ProcessLibraryService {
     }, 0);
   }
 
-  private inferSafeAutoValidationCompletionKind(definition: Record<string, any>) {
-    const metadata = definition?.metadata && typeof definition.metadata === 'object'
-      ? definition.metadata as Record<string, any>
-      : {};
-    const runtime = definition?.runtime && typeof definition.runtime === 'object'
-      ? definition.runtime as Record<string, any>
-      : {};
-    const networkSubmit = runtime.networkSubmit && typeof runtime.networkSubmit === 'object'
-      ? runtime.networkSubmit as Record<string, any>
-      : {};
-    const explicitKind = String(networkSubmit.completionKind || '').trim().toLowerCase();
-    if (explicitKind === 'draft' || explicitKind === 'submitted') {
-      return explicitKind as 'draft' | 'submitted';
-    }
-
-    const clickLabels = Array.isArray(definition?.actions?.submit?.steps)
-      ? (definition.actions.submit.steps as Array<Record<string, any>>)
-        .filter((step) => String(step?.type || '').trim().toLowerCase() === 'click')
-        .map((step) => String(step?.target?.label || step?.target?.value || step?.value || '').trim())
-        .filter(Boolean)
-      : [];
-    const lastClickLabel = clickLabels[clickLabels.length - 1] || '';
-    if (/保存|草稿|待发/u.test(lastClickLabel)) {
-      return 'draft';
-    }
-
-    const manualApiTools = Array.isArray(metadata.manualApi?.tools)
-      ? metadata.manualApi.tools as Array<Record<string, any>>
-      : [];
-    const submitApiTool = manualApiTools.find((tool) => String(tool?.category || '').trim().toLowerCase() === 'submit');
-    const submitUrl = String(networkSubmit.url || submitApiTool?.apiEndpoint || '').trim();
-    const inferredFromRequest = inferSubmissionCompletionKind({
-      metadata: {
-        request: {
-          url: submitUrl,
-        },
-      },
-    });
-    return inferredFromRequest === 'draft' ? 'draft' : 'submitted';
-  }
-
-  private resolveAutoValidationFormData(definition: Record<string, any>) {
-    const fields = Array.isArray(definition?.fields)
-      ? definition.fields as Array<Record<string, any>>
-      : [];
-    const metadata = definition?.metadata && typeof definition.metadata === 'object'
-      ? definition.metadata as Record<string, any>
-      : {};
-    const textTemplate = metadata.textTemplate && typeof metadata.textTemplate === 'object'
-      ? metadata.textTemplate as Record<string, any>
-      : {};
-    const sampleData = textTemplate.sampleData && typeof textTemplate.sampleData === 'object'
-      ? textTemplate.sampleData as Record<string, any>
-      : {};
-
-    const formData: Record<string, any> = {};
-    const attachments: Array<{
-      filename: string;
-      content: Buffer;
-      mimeType?: string;
-      fieldKey?: string | null;
-    }> = [];
-    const missingRequiredFields: string[] = [];
-
-    for (const field of fields) {
-      const fieldKey = String(field?.key || '').trim();
-      const label = String(field?.label || fieldKey || '').trim();
-      const type = String(field?.type || 'text').trim().toLowerCase();
-      const required = field?.required !== false;
-      const candidate = sampleData[fieldKey]
-        ?? sampleData[label]
-        ?? field?.example
-        ?? field?.defaultValue
-        ?? null;
-
-      if (type === 'file') {
-        if (!fieldKey) {
-          continue;
-        }
-
-        const filename = String(candidate || `${fieldKey}.txt`).trim() || `${fieldKey}.txt`;
-        attachments.push({
-          filename,
-          fieldKey,
-          mimeType: this.inferAutoValidationMimeType(filename),
-          content: Buffer.from(`Auto validation attachment for ${label || fieldKey}`, 'utf-8'),
-        });
-        continue;
-      }
-
-      let resolvedValue = candidate;
-      if ((resolvedValue === null || resolvedValue === undefined || resolvedValue === '') && Array.isArray(field?.options) && field.options.length > 0) {
-        const firstOption = field.options[0];
-        resolvedValue = String(firstOption?.value || firstOption?.label || '').trim();
-      }
-
-      if (resolvedValue === null || resolvedValue === undefined || resolvedValue === '') {
-        if (required) {
-          missingRequiredFields.push(label || fieldKey || '未命名字段');
-        }
-        continue;
-      }
-
-      if (field?.multiple === true && typeof resolvedValue === 'string') {
-        const parts = resolvedValue
-          .split(/[、,，\n]/)
-          .map((item) => item.trim())
-          .filter(Boolean);
-        formData[fieldKey] = parts.length > 1 ? parts : resolvedValue;
-        continue;
-      }
-
-      if (fieldKey) {
-        formData[fieldKey] = resolvedValue;
-      }
-    }
-
-    return {
-      formData,
-      attachments,
-      missingRequiredFields,
-    };
-  }
-
-  private inferAutoValidationMimeType(filename: string) {
-    const normalized = filename.trim().toLowerCase();
-    if (normalized.endsWith('.pdf')) {
-      return 'application/pdf';
-    }
-    if (normalized.endsWith('.png')) {
-      return 'image/png';
-    }
-    if (normalized.endsWith('.jpg') || normalized.endsWith('.jpeg')) {
-      return 'image/jpeg';
-    }
-    if (normalized.endsWith('.doc')) {
-      return 'application/msword';
-    }
-    if (normalized.endsWith('.docx')) {
-      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-    }
-    if (normalized.endsWith('.xls')) {
-      return 'application/vnd.ms-excel';
-    }
-    if (normalized.endsWith('.xlsx')) {
-      return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-    }
-    return 'text/plain';
-  }
-
   private async autoValidatePublishedTemplate(input: {
     tenantId: string;
     templateId: string;
@@ -800,220 +939,88 @@ export class ProcessLibraryService {
     const uiHints = currentTemplate?.uiHints && typeof currentTemplate.uiHints === 'object' && !Array.isArray(currentTemplate.uiHints)
       ? currentTemplate.uiHints as Record<string, any>
       : {};
-    const definition = uiHints.rpaDefinition && typeof uiHints.rpaDefinition === 'object' && !Array.isArray(uiHints.rpaDefinition)
-      ? uiHints.rpaDefinition as Record<string, any>
-      : {};
-    const requestedFlow = [{
-      flowCode: input.processCode,
-      flowName: input.processName,
-    }];
-
-    const connectorAuthSeed = await this.prisma.connector.findFirst({
-      where: {
-        id: input.connectorId,
-        tenantId: input.tenantId,
-      },
-      select: {
-        id: true,
-        authType: true,
-        authConfig: true,
-        secretRef: {
-          select: {
-            secretProvider: true,
-            secretPath: true,
-            secretVersion: true,
-          },
-        },
-      },
-    });
-    const resolvedAuthConfig = await this.adapterRuntimeService.resolveAuthConfigForExecution({
-      id: input.connectorId,
-      authType: String(connectorAuthSeed?.authType || 'cookie'),
-      authConfig: connectorAuthSeed?.authConfig,
-      secretRef: connectorAuthSeed?.secretRef,
-    }, {
+    if (!this.bootstrapRuntimeProbeValidationService) {
+      throw new Error('BootstrapRuntimeProbeValidationService is unavailable');
+    }
+    const probe = await this.bootstrapRuntimeProbeValidationService.validateRuntime({
       tenantId: input.tenantId,
+      templateId: input.templateId,
+      connectorId: input.connectorId,
+      processCode: input.processCode,
+      processName: input.processName,
+      uiHints,
       userId: input.userId,
-    }).catch(() => null);
-    const authReadiness = this.evaluateAutoValidationAuthReadiness(resolvedAuthConfig, definition);
-    if (!authReadiness.ready) {
-      await this.updateTemplateValidationResult(input.templateId, {
-        status: 'blocked',
-        reason: authReadiness.reason,
-        checkedAt: new Date().toISOString(),
-        checkedMode: 'system_preflight',
-      });
-      return;
-    }
-
-    if (input.accessMode === 'api') {
-      const adapter = await this.adapterRuntimeService.createApiAdapterForConnector(
-        input.connectorId,
-        requestedFlow,
-        {
-          tenantId: input.tenantId,
-          userId: input.userId,
-        },
-      );
-
-      if (!adapter) {
-        await this.updateTemplateValidationResult(input.templateId, {
-          status: 'failed',
-          reason: '系统自动校验失败：未找到可用的 API 适配器',
-          checkedAt: new Date().toISOString(),
-          checkedMode: 'system_preflight',
-        });
-        return;
-      }
-
-      try {
-        const health = await adapter.healthCheck();
-        if (!health.healthy) {
-          await this.updateTemplateValidationResult(input.templateId, {
-            status: 'failed',
-            reason: `系统自动校验失败：${health.message || '接口健康检查未通过'}`,
-            checkedAt: new Date().toISOString(),
-            checkedMode: 'system_preflight',
-            latencyMs: typeof health.latencyMs === 'number' ? health.latencyMs : undefined,
-          });
-          return;
-        }
-
-        const safeCompletionKind = this.inferSafeAutoValidationCompletionKind(definition);
-        if (safeCompletionKind !== 'draft') {
-          await this.updateTemplateValidationResult(input.templateId, {
-            status: 'blocked',
-            reason: '系统已完成接入校验，但当前接口流程未明确标记为草稿/保存待发安全终态，未自动发起真实提交验证。',
-            checkedAt: new Date().toISOString(),
-            checkedMode: 'system_preflight',
-            latencyMs: typeof health.latencyMs === 'number' ? health.latencyMs : undefined,
-          });
-          return;
-        }
-
-        const preparedPayload = this.resolveAutoValidationFormData(definition);
-        if (preparedPayload.missingRequiredFields.length > 0) {
-          await this.updateTemplateValidationResult(input.templateId, {
-            status: 'blocked',
-            reason: `系统已完成接入校验，但缺少可用于自动试跑的测试样例：${preparedPayload.missingRequiredFields.join('、')}`,
-            checkedAt: new Date().toISOString(),
-            checkedMode: 'system_preflight',
-            latencyMs: typeof health.latencyMs === 'number' ? health.latencyMs : undefined,
-          });
-          return;
-        }
-
-        const execution = await this.deliveryOrchestrator.submit({
-          connectorId: input.connectorId,
-          processCode: input.processCode,
-          processName: input.processName,
-          tenantId: input.tenantId,
-          userId: input.userId,
-          formData: preparedPayload.formData,
-          attachments: preparedPayload.attachments,
-          idempotencyKey: `process-library-validation:${input.templateId}:${randomUUID()}`,
-        });
-        const completionKind = inferSubmissionCompletionKind(execution.submitResult) || safeCompletionKind;
-        await this.updateTemplateValidationResult(input.templateId, {
-          status: execution.submitResult.success ? 'passed' : 'failed',
-          reason: execution.submitResult.success
-            ? (completionKind === 'draft'
-              ? `系统已自动实测通过，并成功到达保存待发/草稿态${execution.submitResult.submissionId ? `（业务编号：${execution.submitResult.submissionId}）` : ''}。`
-              : `系统已自动实测通过，并成功完成提交流程${execution.submitResult.submissionId ? `（业务编号：${execution.submitResult.submissionId}）` : ''}。`)
-            : `系统自动试跑失败：${execution.submitResult.errorMessage || '提交未成功'}`,
-          checkedAt: new Date().toISOString(),
-          checkedMode: 'system_submit_probe',
-          latencyMs: typeof health.latencyMs === 'number' ? health.latencyMs : undefined,
-        });
-      } finally {
-        await this.adapterRuntimeService.destroyAdapter(adapter).catch(() => undefined);
-      }
-
-      return;
-    }
-
-    const adapter = await this.adapterRuntimeService.createRpaAdapterForConnector(
-      input.connectorId,
-      requestedFlow,
-      {
+      accessMode: input.accessMode,
+    });
+    const endpointChecks = Array.isArray(probe.endpointChecks) ? probe.endpointChecks : [];
+    if (probe.execution) {
+      await this.bootstrapRuntimeLearningService.learnFromDeliveryProbe({
         tenantId: input.tenantId,
-        userId: input.userId,
-      },
-    );
-
-    if (!adapter) {
-      await this.updateTemplateValidationResult(input.templateId, {
-        status: 'failed',
-        reason: '系统自动校验失败：未加载到可执行的页面流程定义',
-        checkedAt: new Date().toISOString(),
-        checkedMode: 'system_preflight',
-      });
-      return;
-    }
-
-    try {
-      const health = await adapter.healthCheck();
-      if (!health.healthy) {
-        await this.updateTemplateValidationResult(input.templateId, {
-          status: 'failed',
-          reason: `系统自动校验失败：${health.message || '执行路径装载未通过'}`,
-          checkedAt: new Date().toISOString(),
-          checkedMode: 'system_preflight',
-          latencyMs: typeof health.latencyMs === 'number' ? health.latencyMs : undefined,
-        });
-        return;
-      }
-
-      const safeCompletionKind = this.inferSafeAutoValidationCompletionKind(definition);
-      if (safeCompletionKind !== 'draft') {
-        await this.updateTemplateValidationResult(input.templateId, {
-          status: 'blocked',
-          reason: '系统已完成接入校验，但当前流程未明确标记为草稿/保存待发安全终态，未自动发起真实提交验证。',
-          checkedAt: new Date().toISOString(),
-          checkedMode: 'system_preflight',
-          latencyMs: typeof health.latencyMs === 'number' ? health.latencyMs : undefined,
-        });
-        return;
-      }
-
-      const preparedPayload = this.resolveAutoValidationFormData(definition);
-      if (preparedPayload.missingRequiredFields.length > 0) {
-        await this.updateTemplateValidationResult(input.templateId, {
-          status: 'blocked',
-          reason: `系统已完成接入校验，但缺少可用于自动试跑的测试样例：${preparedPayload.missingRequiredFields.join('、')}`,
-          checkedAt: new Date().toISOString(),
-          checkedMode: 'system_preflight',
-          latencyMs: typeof health.latencyMs === 'number' ? health.latencyMs : undefined,
-        });
-        return;
-      }
-
-      const execution = await this.deliveryOrchestrator.submit({
         connectorId: input.connectorId,
         processCode: input.processCode,
-        processName: input.processName,
-        tenantId: input.tenantId,
-        userId: input.userId,
-        formData: preparedPayload.formData,
-        attachments: preparedPayload.attachments,
-        idempotencyKey: `process-library-validation:${input.templateId}:${randomUUID()}`,
+        execution: probe.queryResult
+          ? {
+              submitResult: probe.execution.submitResult,
+              packet: probe.execution.packet,
+              queryResult: probe.queryResult.statusResult,
+            }
+          : probe.execution,
+      }).catch((error) => {
+        this.logger.warn(`Bootstrap runtime learning bridge skipped for ${input.processCode}: ${error.message}`);
       });
-
-      const completionKind = inferSubmissionCompletionKind(execution.submitResult) || safeCompletionKind;
-      await this.updateTemplateValidationResult(input.templateId, {
-        status: execution.submitResult.success ? 'passed' : 'failed',
-        reason: execution.submitResult.success
-          ? (completionKind === 'draft'
-            ? `系统已自动实测通过，并成功到达保存待发/草稿态${execution.submitResult.submissionId ? `（业务编号：${execution.submitResult.submissionId}）` : ''}。`
-            : `系统已自动实测通过，并成功完成提交流程${execution.submitResult.submissionId ? `（业务编号：${execution.submitResult.submissionId}）` : ''}。`)
-          : `系统自动试跑失败：${execution.submitResult.errorMessage || '提交未成功'}`,
-        checkedAt: new Date().toISOString(),
-        checkedMode: 'system_submit_probe',
-        latencyMs: typeof health.latencyMs === 'number' ? health.latencyMs : undefined,
-      });
-    } finally {
-      await this.adapterRuntimeService.destroyAdapter(adapter).catch(() => undefined);
     }
+    if (probe.execution?.submitResult.success) {
+      await this.processToolRegistryService.learnCallableProjectionFromExecution({
+        templateId: input.templateId,
+        execution: probe.execution,
+      }).catch((error) => {
+        this.logger.warn(`Process tool projection learning skipped for ${input.processCode}: ${error.message}`);
+      });
+    }
+    await this.updateTemplateValidationResult(input.templateId, {
+      status: probe.status,
+      reason: probe.reason,
+      checkedAt: probe.checkedAt,
+      checkedMode: probe.checkedMode,
+      runtimeValidation: {
+        runtimeEvidence: probe.execution
+          ? {
+              processFindings: [{
+                processCode: input.processCode,
+                overall: probe.overall,
+                reason: probe.reason,
+                submitEvidence: Boolean(probe.execution?.submitResult?.success),
+                queryEvidence: Boolean(probe.queryResult),
+                checkedEndpointCount: endpointChecks.length,
+                usableEndpointCount: endpointChecks.filter((item) => item.usable).length,
+              }],
+            }
+          : null,
+        runtimeContract: {
+          publishableFlowCodes: probe.status === 'passed' ? [input.processCode] : [],
+          blockedFlowCodes: probe.status === 'passed' ? [] : [input.processCode],
+          flowContracts: [{
+            processCode: input.processCode,
+            publishable: probe.status === 'passed',
+            overall: probe.overall,
+            reason: probe.reason,
+            failureType: probe.failureType || null,
+          }],
+        },
+        validationDecision: {
+          decision: probe.status === 'passed' ? 'pass' : (probe.status === 'blocked' ? 'retry' : 'block'),
+          publishable: probe.status === 'passed',
+          reason: probe.reason,
+        },
+        criticReports: [{
+          processCode: input.processCode,
+          processName: input.processName,
+          publishable: probe.status === 'passed',
+          publishRisk: probe.status === 'passed' ? 'low' : 'high',
+          blockedReasons: probe.status === 'passed' ? [] : [probe.reason],
+        }],
+      },
+    });
   }
 
   private async updateTemplateValidationResult(
@@ -1024,6 +1031,7 @@ export class ProcessLibraryService {
       checkedAt?: string;
       checkedMode?: string;
       latencyMs?: number;
+      runtimeValidation?: Record<string, any> | null;
     },
   ) {
     const existing = await this.prisma.processTemplate.findUnique({
@@ -1045,7 +1053,7 @@ export class ProcessLibraryService {
       ? uiHints.validationResult as Record<string, any>
       : {};
 
-    await this.prisma.processTemplate.update({
+    const updated = await this.prisma.processTemplate.update({
       where: { id: templateId },
       data: {
         uiHints: {
@@ -1058,104 +1066,28 @@ export class ProcessLibraryService {
             ...(patch.checkedMode ? { checkedMode: patch.checkedMode } : {}),
             ...(typeof patch.latencyMs === 'number' ? { latencyMs: patch.latencyMs } : {}),
           },
+          ...(patch.runtimeValidation ? { runtimeValidation: patch.runtimeValidation } : {}),
         } as Prisma.InputJsonValue,
       },
+    });
+
+    await this.processToolRegistryService.syncTemplateValidation({
+      id: updated.id,
+      tenantId: (updated as any).tenantId,
+      connectorId: (updated as any).connectorId,
+      processCode: (updated as any).processCode,
+      uiHints: updated.uiHints,
+    }, (updated.uiHints as any)?.validationResult || null).catch((error) => {
+      this.logger.warn(`Failed to sync process tool validation for template ${templateId}: ${error.message}`);
     });
   }
 
   private isDirectLinkDefinition(definition: Record<string, any> | null | undefined) {
-    if (!definition || typeof definition !== 'object') {
-      return false;
-    }
-
-    const metadata = definition.metadata && typeof definition.metadata === 'object'
-      ? definition.metadata as Record<string, any>
-      : {};
-    const accessMode = String(definition.accessMode || metadata.accessMode || '').trim().toLowerCase();
-    const sourceType = String(definition.sourceType || metadata.sourceType || '').trim().toLowerCase();
-
-    return accessMode === 'direct_link' || sourceType === 'direct_link';
-  }
-
-  private evaluateAutoValidationAuthReadiness(
-    authConfig: Record<string, any> | null | undefined,
-    definition: Record<string, any> | null | undefined,
-  ) {
-    const config = authConfig && typeof authConfig === 'object' && !Array.isArray(authConfig)
-      ? authConfig
-      : {};
-    const platformConfig = config.platformConfig && typeof config.platformConfig === 'object' && !Array.isArray(config.platformConfig)
-      ? config.platformConfig as Record<string, any>
-      : {};
-    const storageState = platformConfig.storageState && typeof platformConfig.storageState === 'object' && !Array.isArray(platformConfig.storageState)
-      ? platformConfig.storageState as Record<string, any>
-      : {};
-
-    const hasReusableSession = Boolean(
-      (typeof config.cookie === 'string' && config.cookie.trim())
-      || (typeof config.sessionCookie === 'string' && config.sessionCookie.trim())
-      || (Array.isArray(storageState.cookies) && storageState.cookies.length > 0)
-      || (Array.isArray(platformConfig.cookies) && platformConfig.cookies.length > 0)
-    );
-    if (hasReusableSession) {
-      return {
-        ready: true,
-      };
-    }
-
-    const backendLogin = this.pickFirstRecord([
-      platformConfig.oaBackendLogin,
-      platformConfig.backendLogin,
-      platformConfig.whiteListLogin,
-      platformConfig.whitelistLogin,
-      config.oaBackendLogin,
-      config.backendLogin,
-      config.whiteListLogin,
-      config.whitelistLogin,
-    ]);
-    if (backendLogin && backendLogin.enabled !== false) {
-      return {
-        ready: true,
-      };
-    }
-
-    const runtime = definition?.runtime && typeof definition.runtime === 'object' && !Array.isArray(definition.runtime)
-      ? definition.runtime as Record<string, any>
-      : {};
-    const usesSessionBoundExecution = Boolean(
-      runtime.preflight
-      || runtime.networkSubmit
-      || runtime.networkStatus,
-    );
-    if (!usesSessionBoundExecution) {
-      return {
-        ready: true,
-      };
-    }
-
-    return {
-      ready: false,
-      reason: '系统已完成流程解析，但当前连接器缺少可复用登录态或后端登录配置，无法自动实测。请先完成该业务系统的认证绑定或配置可复用登录能力后再试。',
-    };
-  }
-
-  private pickFirstRecord(values: unknown[]) {
-    for (const value of values) {
-      if (value && typeof value === 'object' && !Array.isArray(value)) {
-        return value as Record<string, any>;
-      }
-    }
-    return null;
+    return isDirectLinkPageFlowDefinition(definition);
   }
 
   private hasNetworkRequest(value: unknown) {
-    return Boolean(
-      value
-      && typeof value === 'object'
-      && !Array.isArray(value)
-      && typeof (value as Record<string, any>).url === 'string'
-      && (value as Record<string, any>).url.trim(),
-    );
+    return hasPageFlowNetworkRequest(value);
   }
 
   private async getManageableConnector(tenantId: string, connectorId: string) {
@@ -1196,14 +1128,14 @@ export class ProcessLibraryService {
     const processCodeHint = this.normalizeProcessCode(String(dto.processCode || ''));
     const processNameHint = String(dto.processName || '').trim() || undefined;
 
-    const hintedDefinitions = parseRpaFlowDefinitions(dto.rpaFlowContent);
+    const hintedDefinitions = parsePageFlowDefinitions(dto.pageFlowContent);
     const resolvedAccessMode = dto.accessMode === 'rpa' || dto.accessMode === 'url' || dto.accessMode === 'api'
       ? dto.accessMode
       : (hintedDefinitions.some((definition) => this.isDirectLinkDefinition(definition as Record<string, any>)) ? 'url' : 'rpa');
     const resolvedAuthoringMode = dto.authoringMode === 'json' ? 'json' : 'text';
     const resolvedInputMethod: ProcessLibraryInputMethod = dto.inputMethod === 'file' ? 'file' : 'manual';
     const parsed = await this.parseManualProcessLibraryFlowDefinitions({
-      content: dto.rpaFlowContent,
+      content: dto.pageFlowContent,
       accessMode: resolvedAccessMode,
       authoringMode: resolvedAuthoringMode,
       connectorBaseUrl: connector.baseUrl,
@@ -1269,7 +1201,9 @@ export class ProcessLibraryService {
       && definition.actions.queryStatus.steps.length > 0;
     const hasUrlQuery = directLinkDefinition && this.hasNetworkRequest(definition.runtime?.networkStatus);
 
-    const schemaFields = (definition.fields || []).map((field: any, index: number) => ({
+    const schemaFields = (definition.fields || [])
+      .filter((field: any) => shouldExposePageFieldToApplicant(field))
+      .map((field: any, index: number) => ({
       key: String(field?.key || '').trim() || `field_${index + 1}`,
       label: String(field?.label || field?.key || `字段${index + 1}`).trim(),
       type: String(field?.type || 'text').trim() || 'text',
@@ -1300,6 +1234,10 @@ export class ProcessLibraryService {
       multiple: field?.multiple === true,
       uiHints: field?.uiHints && typeof field.uiHints === 'object' && !Array.isArray(field.uiHints)
         ? field.uiHints
+        : undefined,
+      role: typeof field?.role === 'string' ? field.role.trim() : undefined,
+      verification: field?.verification && typeof field.verification === 'object' && !Array.isArray(field.verification)
+        ? field.verification
         : undefined,
     }));
 
@@ -1355,7 +1293,7 @@ export class ProcessLibraryService {
     apiTools?: ProcessLibraryApiToolDefinition[];
   }> {
     const content = String(input.content || '').trim();
-    const parsedDefinitions = parseRpaFlowDefinitions(content);
+    const parsedDefinitions = parsePageFlowDefinitions(content);
     const canTryLlm = parsedDefinitions.length === 0
       && input.authoringMode !== 'json'
       && input.accessMode !== 'api';
@@ -1589,13 +1527,20 @@ export class ProcessLibraryService {
         },
       });
 
-      await this.syncManualApiTools(tx, {
-        tenantId,
-        connectorId: connector.id,
-        processCode: payload.processCode,
-        schemaFields: payload.schemaFields,
-        apiTools: payload.accessMode === 'api' ? payload.apiTools : [],
-      });
+      if (tx.mCPTool?.updateMany && payload.accessMode === 'api') {
+        await tx.mCPTool.updateMany({
+          where: {
+            connectorId: connector.id,
+            flowCode: payload.processCode,
+            toolName: {
+              startsWith: `manual_${payload.processCode}_`,
+            },
+          },
+          data: {
+            enabled: false,
+          },
+        });
+      }
 
       const nextVersion = (latestTemplate?.version || 0) + 1;
       const submitModes = payload.hasApiSubmit
@@ -1615,11 +1560,11 @@ export class ProcessLibraryService {
           category: tool.category,
         })),
       });
-      const legacyExecutionModes = toLegacyExecutionModesFromRuntimeManifest(runtimeManifest);
+      const executionModes = toExecutionModesFromRuntimeManifest(runtimeManifest);
       const uiHints = {
         runtimeManifest,
-        executionModes: legacyExecutionModes,
-        rpaDefinition: payload.definition,
+        executionModes,
+        pageFlowDefinition: payload.definition,
         source: 'process_library_manual',
         ...(primaryApiTool
           ? {
@@ -1698,6 +1643,23 @@ export class ProcessLibraryService {
         },
       });
 
+      await this.processToolRegistryService.registerPublishedTemplate({
+        id: template.id,
+        tenantId,
+        connectorId: connector.id,
+        processCode: template.processCode,
+        processName: template.processName,
+        description: template.description,
+        version: template.version,
+        falLevel: template.falLevel,
+        schema: template.schema,
+        uiHints: template.uiHints,
+      }, {
+        sourceType: 'manual',
+        accessMode: payload.accessMode,
+        transaction: tx,
+      });
+
       return template;
     });
 
@@ -1712,120 +1674,6 @@ export class ProcessLibraryService {
     });
 
     return template;
-  }
-
-  private async syncManualApiTools(
-    tx: any,
-    input: {
-      tenantId: string;
-      connectorId: string;
-      processCode: string;
-      schemaFields: ManualProcessTemplatePayload['schemaFields'];
-      apiTools: ProcessLibraryApiToolDefinition[];
-    },
-  ) {
-    if (!tx?.mCPTool) {
-      return;
-    }
-
-    const expectedToolNames = input.apiTools.map((tool) => tool.toolName);
-    for (const tool of input.apiTools) {
-      await tx.mCPTool.upsert({
-        where: {
-          connectorId_toolName: {
-            connectorId: input.connectorId,
-            toolName: tool.toolName,
-          },
-        },
-        create: {
-          tenantId: input.tenantId,
-          connectorId: input.connectorId,
-          toolName: tool.toolName,
-          toolDescription: tool.toolDescription,
-          toolSchema: this.buildManualApiToolSchema(input.schemaFields, tool.category),
-          apiEndpoint: tool.apiEndpoint,
-          httpMethod: tool.httpMethod,
-          headers: tool.headers || {},
-          bodyTemplate: tool.bodyTemplate || null,
-          paramMapping: tool.paramMapping,
-          responseMapping: tool.responseMapping,
-          flowCode: input.processCode,
-          category: tool.category,
-          enabled: true,
-          testInput: tool.testInput || null,
-          testOutput: null,
-        },
-        update: {
-          toolDescription: tool.toolDescription,
-          toolSchema: this.buildManualApiToolSchema(input.schemaFields, tool.category),
-          apiEndpoint: tool.apiEndpoint,
-          httpMethod: tool.httpMethod,
-          headers: tool.headers || {},
-          bodyTemplate: tool.bodyTemplate || null,
-          paramMapping: tool.paramMapping,
-          responseMapping: tool.responseMapping,
-          flowCode: input.processCode,
-          category: tool.category,
-          enabled: true,
-          testInput: tool.testInput || null,
-          updatedAt: new Date(),
-        },
-      });
-    }
-
-    if (tx.mCPTool.updateMany) {
-      await tx.mCPTool.updateMany({
-        where: {
-          connectorId: input.connectorId,
-          flowCode: input.processCode,
-          toolName: {
-            startsWith: `manual_${input.processCode}_`,
-          },
-          ...(expectedToolNames.length > 0
-            ? {
-                NOT: {
-                  toolName: {
-                    in: expectedToolNames,
-                  },
-                },
-              }
-            : {}),
-        },
-        data: {
-          enabled: false,
-        },
-      });
-    }
-  }
-
-  private buildManualApiToolSchema(
-    schemaFields: ManualProcessTemplatePayload['schemaFields'],
-    category: ProcessLibraryApiToolDefinition['category'],
-  ) {
-    if (category === 'query') {
-      return {
-        type: 'object',
-        properties: {
-          submissionId: {
-            type: 'string',
-            description: '业务系统中的申请单号或提交流水号',
-          },
-        },
-        required: ['submissionId'],
-      };
-    }
-
-    return {
-      type: 'object',
-      properties: Object.fromEntries(schemaFields.map((field) => [
-        field.key,
-        {
-          type: field.type === 'number' ? 'number' : 'string',
-          description: field.label,
-        },
-      ])),
-      required: schemaFields.filter((field) => field.required).map((field) => field.key),
-    };
   }
 
   private buildApiUiHintsEndpoints(apiTools: ProcessLibraryApiToolDefinition[]) {

@@ -5,13 +5,13 @@ import {
 } from '@uniflow/compat-engine';
 import type {
   BrowserPageSnapshot,
-  RpaActionDefinition,
+  PageActionDefinition,
 } from '@uniflow/shared-types';
 
 const runtimeJudgementEngine = new RuntimeJudgementEngine();
 
 export interface SubmitConfirmationInput {
-  actionDefinition?: RpaActionDefinition;
+  actionDefinition?: PageActionDefinition;
   extractedValues?: Record<string, any>;
   finalSnapshot?: BrowserPageSnapshot;
   fallbackMessage?: string;
@@ -37,11 +37,11 @@ export interface SubmitConfirmationResult {
   };
 }
 
-export function confirmRpaSubmit(input: SubmitConfirmationInput): SubmitConfirmationResult {
+export function confirmPageFlowSubmit(input: SubmitConfirmationInput): SubmitConfirmationResult {
   return inferSubmitOutcomeHeuristically(input);
 }
 
-export async function confirmRpaSubmitIntelligently(
+export async function confirmPageFlowSubmitIntelligently(
   input: SubmitConfirmationInput,
   engine = runtimeJudgementEngine,
 ): Promise<SubmitConfirmationResult> {

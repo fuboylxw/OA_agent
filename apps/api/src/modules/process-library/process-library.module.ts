@@ -1,14 +1,13 @@
 import { Module } from '@nestjs/common';
 import { BootstrapModule } from '../bootstrap/bootstrap.module';
-import { AdapterRuntimeModule } from '../adapter-runtime/adapter-runtime.module';
-import { DeliveryRuntimeModule } from '../delivery-runtime/delivery-runtime.module';
 import { ProcessLibraryController } from './process-library.controller';
 import { ProcessLibraryService } from './process-library.service';
+import { ProcessToolRegistryService } from './process-tool-registry.service';
 
 @Module({
-  imports: [BootstrapModule, AdapterRuntimeModule, DeliveryRuntimeModule],
+  imports: [BootstrapModule],
   controllers: [ProcessLibraryController],
-  providers: [ProcessLibraryService],
-  exports: [ProcessLibraryService],
+  providers: [ProcessLibraryService, ProcessToolRegistryService],
+  exports: [ProcessLibraryService, ProcessToolRegistryService],
 })
 export class ProcessLibraryModule {}

@@ -35,6 +35,9 @@ describe('SubmissionService', () => {
       check: jest.fn(),
     };
     const processLibraryService = {};
+    const processToolRegistryService = {
+      learnCallableProjectionFromExecution: jest.fn(),
+    };
     const adapterRuntimeService = {
       createAdapterForConnector: jest.fn(),
     };
@@ -62,6 +65,7 @@ describe('SubmissionService', () => {
         ruleService as any,
         permissionService as any,
         processLibraryService as any,
+        processToolRegistryService as any,
         adapterRuntimeService as any,
         deliveryOrchestrator as any,
         chatSessionProcessService as any,
@@ -84,7 +88,7 @@ describe('SubmissionService', () => {
     const queryStatus = jest.fn().mockResolvedValue({
       status: 'error',
       statusDetail: {
-        error: 'No RPA status query flow configured',
+        error: 'No page-flow status query definition configured',
       },
     });
 

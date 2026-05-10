@@ -22,5 +22,28 @@ describe('BrowserEvaluateBuiltinRegistry', () => {
     expect(script).toContain('findBindingContainer');
     expect(script).toContain('pickBestResolvedElementCandidate');
     expect(script).toContain('pickBestCapturedRequest');
+    expect(script).toContain('submitCaptureCandidates');
+    expect(script).toContain('submitCaptureEvents');
+    expect(script).toContain('createSyntheticSubmitCandidates');
+    expect(script).toContain('postActionSignals');
+    expect(script).toContain('postSubmitSignals');
+    expect(script).toContain('snapshotPostSubmitSignalCandidates');
+    expect(script).toContain('nonTerminalGraceMs');
+    expect(script).toContain("addEventListener?.('submit'");
+    expect(script).toContain('form.submit_event');
+    expect(script).toContain('preventDefault?.()');
+  });
+
+  it('guards against unsafe pseudo submit targets when ranking captured requests', () => {
+    const registry = new BrowserEvaluateBuiltinRegistry();
+    const script = registry.resolve({
+      type: 'evaluate',
+      builtin: 'capture_form_submit',
+    } as any);
+
+    expect(script).toContain('isUnsafeCapturedAction');
+    expect(script).toContain("normalized.startsWith('javascript:')");
+    expect(script).toContain("normalized === '#'");
+    expect(script).toContain('rankCapturedRequests');
   });
 });

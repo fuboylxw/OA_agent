@@ -46,6 +46,8 @@ export interface LLMChatOptions {
   tools?: LLMToolDef[];
   /** 'auto' | 'none' | { type: 'function', function: { name: string } } */
   toolChoice?: any;
+  maxTokens?: number;
+  temperature?: number;
   trace?: RuntimeDiagnosticTraceContext;
 }
 
@@ -216,8 +218,8 @@ export class OpenAIClient extends BaseLLMClient {
         if (msg.name) m.name = msg.name;
         return m;
       }),
-      temperature: this.config.temperature ?? 0.7,
-      max_tokens: this.config.maxTokens ?? 2000,
+      temperature: options?.temperature ?? this.config.temperature ?? 0.7,
+      max_tokens: options?.maxTokens ?? this.config.maxTokens ?? 2000,
     };
 
     if (options?.tools?.length) {
@@ -267,8 +269,8 @@ export class AnthropicClient extends BaseLLMClient {
       model: this.config.model,
       messages: conversationMessages.map(msg => this.formatAnthropicMessage(msg)),
       system: systemMessage?.content || undefined,
-      max_tokens: this.config.maxTokens ?? 2000,
-      temperature: this.config.temperature ?? 0.7,
+      max_tokens: options?.maxTokens ?? this.config.maxTokens ?? 2000,
+      temperature: options?.temperature ?? this.config.temperature ?? 0.7,
     };
 
     if (options?.tools?.length) {
@@ -406,8 +408,8 @@ export class OllamaClient extends BaseLLMClient {
       }),
       stream: false,
       options: {
-        temperature: this.config.temperature ?? 0.7,
-        num_predict: this.config.maxTokens ?? 2000,
+        temperature: options?.temperature ?? this.config.temperature ?? 0.7,
+        num_predict: options?.maxTokens ?? this.config.maxTokens ?? 2000,
       },
     };
 

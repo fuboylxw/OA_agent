@@ -1,6 +1,6 @@
 import { Process, Processor } from '@nestjs/bull';
 import { Job } from 'bull';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../services/prisma.service';
 import axios from 'axios';
 import { createHash } from 'crypto';
@@ -9,18 +9,46 @@ import { ApiAnalyzerAgent, BusinessProcess, Endpoint } from '../agents/api-analy
 import { BootstrapRepairAgent } from '../agents/bootstrap-repair.agent';
 import { recordRuntimeDiagnostic } from '@uniflow/agent-kernel';
 import { SystemInferenceEngine } from '@uniflow/compat-engine';
+import { BootstrapOrchestratorService } from '../bootstrap-runtime/bootstrap-orchestrator.service';
 import {
+  annotatePageFieldWithRuntimeContract,
   BOOTSTRAP_JOB_HEARTBEAT_INTERVAL_MS,
+  BOOTSTRAP_PUBLISH_TRANSACTION_MAX_WAIT_MS,
+  BOOTSTRAP_PUBLISH_TRANSACTION_TIMEOUT_MS,
   BOOTSTRAP_TERMINAL_STATUSES,
+  buildProcessToolRuntimeBundle,
+  buildProcessToolSchema,
   buildProcessRuntimeManifest,
   buildFullUrl,
   getNestedValue,
+  hasPageFlowNetworkRequest,
+  isDirectLinkPageFlowDefinition,
+  isRuntimeVerifiedPageField,
+  normalizeDirectLinkPageFlowDefinition,
+  normalizePageFieldRole,
   normalizeProcessName,
-  parseRpaFlowDefinitions,
+  parsePageFlowDefinitions,
   resolveAssistantFieldPresentation,
-  toLegacyExecutionModesFromRuntimeManifest,
-  type RpaFlowDefinition,
+  shouldExposePageFieldToApplicant,
+  toExecutionModesFromRuntimeManifest,
+  type PageFieldBinding,
+  type PageFlowDefinition,
 } from '@uniflow/shared-types';
+import type {
+  BootstrapRuntimeContract,
+  BootstrapRuntimeEvidence,
+  BootstrapValidationDecision,
+} from '../bootstrap-runtime/contracts/bootstrap-runtime.types';
+import { StructuredGuideToolsService } from '../bootstrap-runtime/tools/structured-guide-tools.service';
+import { SharedToolsService } from '../bootstrap-runtime/tools/shared-tools.service';
+import { ModelingToolsService } from '../bootstrap-runtime/tools/modeling-tools.service';
+import { BootstrapArtifactService } from '../bootstrap-runtime/bootstrap-artifact.service';
+import type { BootstrapArtifactRecord, BootstrapFlowModelArtifact } from '../bootstrap-runtime/contracts/bootstrap-runtime.types';
+import {
+  hasBootstrapPageFlowMaterialSourceType,
+  normalizeDefinitionsForBootstrapSourceContext,
+  scoreBootstrapPageFlowSourceCandidate,
+} from '../utils/bootstrap-page-flow-source.util';
 
 type ValidationOverall = 'passed' | 'partial' | 'failed';
 type ValidationFailureType =
@@ -33,6 +61,9 @@ type ValidationFailureType =
   | 'server_error'
   | 'missing_submit'
   | 'no_base_url'
+  | 'truth_missing'
+  | 'probe_timeout'
+  | 'locator_missing'
   | 'unknown';
 
 type RepairAttemptStatus = 'fixed' | 'failed' | 'skipped' | 'rejected';
@@ -64,6 +95,9 @@ interface ProcessValidationResult {
   submit?: any;
   query?: any;
   cancel?: any;
+  runtimeFieldContracts?: any[];
+  declaredFieldCoverage?: any[];
+  businessRecordEvidence?: any;
   endpointChecks?: EndpointProbeResult[];
   reason?: string;
 }
@@ -105,6 +139,8 @@ const REPAIRABLE_FAILURE_TYPES = new Set<ValidationFailureType>([
   'mapping_error',
   'missing_submit',
   'purpose_mismatch',
+  'locator_missing',
+  'probe_timeout',
 ]);
 
 @Processor('bootstrap')
@@ -115,9 +151,17 @@ export class BootstrapProcessor {
   private readonly bootstrapRepairAgent = new BootstrapRepairAgent();
   private readonly systemInferenceEngine = new SystemInferenceEngine();
   private readonly prisma: PrismaService;
+  private readonly structuredGuideTools = new StructuredGuideToolsService();
+  private readonly sharedTools = new SharedToolsService();
+  private readonly modelingTools = new ModelingToolsService(this.sharedTools, this.structuredGuideTools);
   private cookieSessionCache: Map<string, { cookie: string; expiresAt: number }> = new Map();
+  private missingBootstrapArtifactsTableLogged = false;
 
-  constructor(@Inject('PrismaService') prisma: PrismaService) {
+  constructor(
+    @Inject('PrismaService') prisma: PrismaService,
+    @Optional() private readonly bootstrapOrchestrator?: BootstrapOrchestratorService,
+    @Optional() private readonly bootstrapArtifactService?: BootstrapArtifactService,
+  ) {
     this.prisma = prisma;
   }
 
@@ -129,10 +173,7 @@ export class BootstrapProcessor {
     try {
       this.logger.log(`Processing job ${jobId}${queueJobId ? ` (queue ${queueJobId})` : ''}`);
 
-      let bootstrapJob = await this.prisma.bootstrapJob.findUnique({
-        where: { id: jobId },
-        include: { sources: true },
-      });
+      let bootstrapJob = await this.loadBootstrapJob(jobId);
 
       if (!bootstrapJob) {
         throw new Error(`Job ${jobId} not found`);
@@ -146,6 +187,18 @@ export class BootstrapProcessor {
 
       stopHeartbeat = this.startJobHeartbeat(jobId);
       await this.touchJobHeartbeat(jobId);
+
+      if (this.bootstrapOrchestrator) {
+        try {
+          await this.bootstrapOrchestrator.initializeContext({
+            bootstrapJob,
+            queueJobId,
+            recoveryTrigger: job.data.recoveryTrigger,
+          });
+        } catch (error: any) {
+          throw new Error(`Bootstrap runtime initialization failed for ${jobId}: ${error?.message || error || 'unknown error'}`);
+        }
+      }
 
       // 1. DISCOVERING
       await this.transitionState(jobId, 'DISCOVERING');
@@ -165,8 +218,8 @@ export class BootstrapProcessor {
           confidence: 0.5,
           risk: 'medium',
           evidence: [{
-            type: this.isRpaOnlyBootstrap(bootstrapJob) ? 'rpa_analysis' : 'llm_analysis',
-            description: this.isRpaOnlyBootstrap(bootstrapJob)
+            type: this.isPageFlowOnlyBootstrap(bootstrapJob) ? 'page_flow_analysis' : 'llm_analysis',
+            description: this.isPageFlowOnlyBootstrap(bootstrapJob)
               ? `${pageFlowSummary.label} identified ${parsedProcesses.length} business processes with ${totalEp} synthetic actions`
               : `LLM Agent identified ${parsedProcesses.length} business processes with ${totalEp} endpoints`,
             confidence: 0.5,
@@ -193,19 +246,23 @@ export class BootstrapProcessor {
           completedAt: new Date(),
           lastError: 'No business processes were identified from the provided API document',
         });
+        if (this.bootstrapOrchestrator) {
+          await this.bootstrapOrchestrator.recordRuntimeOutcome({
+            bootstrapJobId: jobId,
+            finalStatus: 'FAILED',
+            reason: 'No business processes were identified from the provided API document',
+          }).catch(() => undefined);
+        }
         return { success: false, reason: 'no_business_processes' };
       }
 
       // 3. AUTH_PROBING — 自动探测认证方式
-      const rpaOnlyBootstrap = this.isRpaOnlyBootstrap(bootstrapJob);
+      const pageFlowOnlyBootstrap = this.isPageFlowOnlyBootstrap(bootstrapJob);
 
-      if (!rpaOnlyBootstrap) {
+      if (!pageFlowOnlyBootstrap) {
         await this.transitionState(jobId, 'AUTH_PROBING');
         await this.runAuthProbing(bootstrapJob, parsedProcesses, apiDoc);
-        bootstrapJob = await this.prisma.bootstrapJob.findUnique({
-          where: { id: jobId },
-          include: { sources: true },
-        });
+        bootstrapJob = await this.loadBootstrapJob(jobId);
 
         if (!bootstrapJob) {
           throw new Error(`Job ${jobId} not found after auth probing`);
@@ -214,15 +271,15 @@ export class BootstrapProcessor {
 
       await this.transitionState(jobId, 'VALIDATING');
       let workingProcesses = parsedProcesses;
-      let validationSummary = rpaOnlyBootstrap
-        ? await this.buildRpaValidationSummary(bootstrapJob, workingProcesses, reportId)
+      let validationSummary = pageFlowOnlyBootstrap
+        ? await this.buildPageFlowValidationSummary(bootstrapJob, workingProcesses, reportId)
         : await this.runValidation(bootstrapJob, workingProcesses, {
             reportId,
             evidenceType: 'deep_validation',
             evidenceLabel: 'Initial validation',
           });
 
-      if (!rpaOnlyBootstrap && validationSummary.failedCount + validationSummary.partialCount > 0) {
+      if (!pageFlowOnlyBootstrap && validationSummary.failedCount + validationSummary.partialCount > 0) {
         const selfHealingResult = await this.runSelfHealing(
           bootstrapJob,
           apiDoc,
@@ -238,42 +295,163 @@ export class BootstrapProcessor {
       await this.transitionState(jobId, 'NORMALIZING');
       await this.runNormalization(jobId, workingProcesses, validationSummary.validationResults, reportId);
 
-      const failedProcessCodes = validationSummary.validationResults
-        .filter((result) => result.overall !== 'passed')
-        .map((result) => result.processCode);
+      let prePublishRound: {
+        runtimeEvidence: BootstrapRuntimeEvidence;
+        decision: BootstrapValidationDecision;
+        runtimeContract: BootstrapRuntimeContract;
+        publishableFlowCodes: string[];
+        blockedFlowCodes: string[];
+      } | null = null;
+      if (this.bootstrapOrchestrator) {
+        try {
+          prePublishRound = await this.bootstrapOrchestrator.runRuntimeValidationRound({
+            bootstrapJobId: jobId,
+            validationResults: validationSummary.validationResults,
+            flowModels: this.buildBootstrapFlowModels(bootstrapJob),
+          });
+        } catch (error: any) {
+          throw new Error(`Bootstrap runtime gate failed for ${jobId}: ${error?.message || error || 'unknown error'}`);
+        }
+      }
+      const publishableFlowCodes = prePublishRound
+        ? [...new Set(prePublishRound.publishableFlowCodes)]
+        : validationSummary.passedProcesses.map((process) => process.processCode);
+      if (prePublishRound) {
+        validationSummary = this.applyRuntimeDecisionToValidationSummary(
+          workingProcesses,
+          validationSummary,
+          prePublishRound.publishableFlowCodes,
+          prePublishRound.blockedFlowCodes,
+          prePublishRound.runtimeEvidence,
+        );
+      }
+      const blockedFlowCodes = prePublishRound
+        ? [...new Set([
+            ...prePublishRound.blockedFlowCodes,
+            ...validationSummary.validationResults
+              .filter((result) => result.overall !== 'passed')
+              .map((result) => result.processCode),
+          ])]
+        : validationSummary.validationResults
+          .filter((result) => result.overall !== 'passed')
+          .map((result) => result.processCode);
+      const failureReason = prePublishRound?.decision.reason || '接口验证未通过，未注册到 MCP';
+      const finalStatus: 'PUBLISHED' | 'PARTIALLY_PUBLISHED' | 'VALIDATION_FAILED' = publishableFlowCodes.length === 0
+        ? 'VALIDATION_FAILED'
+        : publishableFlowCodes.length === workingProcesses.length
+          ? 'PUBLISHED'
+          : 'PARTIALLY_PUBLISHED';
 
-      if (validationSummary.passedProcesses.length === 0) {
-        await this.disableArtifactsForFailedProcesses(bootstrapJob, failedProcessCodes);
+      if (prePublishRound) {
+        await this.appendRuntimeGateReportEvidence(
+          reportId,
+          workingProcesses,
+          validationSummary,
+          finalStatus,
+          prePublishRound,
+        );
+      }
+
+      const gatedPublishableFlowCodes = publishableFlowCodes.length > 0
+        ? new Set(publishableFlowCodes)
+        : null;
+      const gatedPassedProcesses = gatedPublishableFlowCodes
+        ? workingProcesses.filter((process) => gatedPublishableFlowCodes.has(process.processCode))
+        : validationSummary.passedProcesses;
+      const combinedFailedProcessCodes = blockedFlowCodes;
+
+      if (finalStatus === 'VALIDATION_FAILED') {
+        const authPendingConnectorId = await this.provisionAuthPendingConnectorIfNeeded({
+          bootstrapJob,
+          processes: workingProcesses,
+          validationSummary,
+        });
+
+        if (authPendingConnectorId) {
+          await this.transitionState(jobId, 'AUTH_PENDING', {
+            completedAt: new Date(),
+            lastError: failureReason,
+            stalledReason: '等待认证绑定或后端登录配置后继续实测',
+            connector: {
+              connect: {
+                id: authPendingConnectorId,
+              },
+            },
+          });
+          await this.prisma.adapterBuild.create({
+            data: {
+              bootstrapJobId: jobId,
+              adapterType: pageFlowOnlyBootstrap ? 'rpa' : 'mcp',
+              generatedCode: '// Bootstrap blocked by auth readiness; connector provisioned for delegated auth continuation',
+              buildStatus: 'failed',
+              buildLog: JSON.stringify(validationSummary.validationResults),
+            },
+          });
+          if (this.bootstrapOrchestrator) {
+            await this.bootstrapOrchestrator.recordRuntimeOutcome({
+              bootstrapJobId: jobId,
+              finalStatus: 'AUTH_PENDING',
+              reason: failureReason,
+              failedProcessCodes: combinedFailedProcessCodes,
+              publishedCount: 0,
+            }).catch(() => undefined);
+          }
+          return { success: false, reason: 'auth_pending' };
+        }
+
+        await this.disableArtifactsForFailedProcesses(bootstrapJob, combinedFailedProcessCodes);
         await this.transitionState(jobId, 'VALIDATION_FAILED', {
           completedAt: new Date(),
-          lastError: '接口验证未通过，未注册到 MCP',
+          lastError: failureReason,
         });
         await this.prisma.adapterBuild.create({
           data: {
             bootstrapJobId: jobId,
-            adapterType: rpaOnlyBootstrap ? 'rpa' : 'mcp',
-            generatedCode: rpaOnlyBootstrap
-              ? '// Validation failed: no RPA flows were eligible for publishing'
+            adapterType: pageFlowOnlyBootstrap ? 'rpa' : 'mcp',
+            generatedCode: pageFlowOnlyBootstrap
+              ? '// Validation failed: no page flows were eligible for publishing'
               : '// Validation failed: no flows were eligible for MCP registration',
             buildStatus: 'failed',
             buildLog: JSON.stringify(validationSummary.validationResults),
           },
         });
+        if (this.bootstrapOrchestrator) {
+          await this.bootstrapOrchestrator.recordRuntimeOutcome({
+            bootstrapJobId: jobId,
+            finalStatus: 'VALIDATION_FAILED',
+            reason: failureReason,
+            failedProcessCodes: combinedFailedProcessCodes,
+            publishedCount: 0,
+          }).catch(() => undefined);
+        }
         return { success: false, reason: 'validation_failed' };
       }
 
       // 6. COMPILING (包含 MCP Generation + Publishing)
       await this.transitionState(jobId, 'COMPILING');
-      const finalStatus = validationSummary.passedProcesses.length === workingProcesses.length
+      const compileStatus: 'PUBLISHED' | 'PARTIALLY_PUBLISHED' = finalStatus === 'PUBLISHED'
         ? 'PUBLISHED'
         : 'PARTIALLY_PUBLISHED';
       await this.runCompiling(
         bootstrapJob,
-        validationSummary.passedProcesses,
+        gatedPassedProcesses,
         validationSummary.validationResults,
-        finalStatus,
-        failedProcessCodes,
+        compileStatus,
+        combinedFailedProcessCodes,
+        prePublishRound,
       );
+
+      if (this.bootstrapOrchestrator) {
+        await this.bootstrapOrchestrator.recordRuntimeOutcome({
+          bootstrapJobId: jobId,
+          finalStatus: compileStatus,
+          reason: compileStatus === 'PUBLISHED'
+            ? 'Bootstrap runtime pipeline completed and all validated flows were published.'
+            : 'Bootstrap runtime pipeline partially published validated flows and left failed flows blocked.',
+          failedProcessCodes: combinedFailedProcessCodes,
+          publishedCount: gatedPassedProcesses.length,
+        }).catch(() => undefined);
+      }
 
       this.logger.log(`Job ${jobId} completed successfully`);
       return { success: true };
@@ -296,6 +474,13 @@ export class BootstrapProcessor {
         completedAt: new Date(),
         lastError: error.message || 'Bootstrap pipeline failed',
       }).catch(() => {});
+      if (this.bootstrapOrchestrator) {
+        await this.bootstrapOrchestrator.recordRuntimeOutcome({
+          bootstrapJobId: jobId,
+          finalStatus: 'FAILED',
+          reason: error.message || 'Bootstrap pipeline failed',
+        }).catch(() => undefined);
+      }
       throw error;
     } finally {
       stopHeartbeat?.();
@@ -309,7 +494,7 @@ export class BootstrapProcessor {
   private async runDiscovery(bootstrapJob: any): Promise<string | null> {
     this.logger.log(`Running discovery for ${bootstrapJob.oaUrl || 'uploaded doc'}`);
 
-    if (this.getBootstrapMode(bootstrapJob) === 'rpa_only') {
+    if (this.getBootstrapMode(bootstrapJob) === 'page_flow_only') {
       this.logger.log('Skipping API discovery because the job is configured for page automation only');
       return null;
     }
@@ -436,10 +621,10 @@ ${JSON.stringify(forms, null, 2)}
 
   private async runParsing(bootstrapJob: any, apiDoc: string | null): Promise<BusinessProcess[]> {
     if (!apiDoc) {
-      const rpaDefinitions = this.getRpaDefinitions(bootstrapJob);
-      if (rpaDefinitions.length > 0) {
-        this.logger.log(`No API doc found, building ${rpaDefinitions.length} page-flow processes`);
-        return this.buildProcessesFromRpaDefinitions(rpaDefinitions);
+      const pageFlowDefinitions = this.getPageFlowDefinitions(bootstrapJob);
+      if (pageFlowDefinitions.length > 0) {
+        this.logger.log(`No API doc found, building ${pageFlowDefinitions.length} page-flow processes`);
+        return this.buildProcessesFromPageFlowDefinitions(pageFlowDefinitions);
       }
 
       this.logger.log('No API doc found, skipping parsing');
@@ -465,42 +650,164 @@ ${JSON.stringify(forms, null, 2)}
     return result.data.processes;
   }
 
-  private async buildRpaValidationSummary(
+  private buildBootstrapFlowModels(bootstrapJob: any): BootstrapFlowModelArtifact[] {
+    const artifactFlowModels = this.getBootstrapFlowModelsFromArtifacts(bootstrapJob);
+    if (artifactFlowModels.length > 0) {
+      return artifactFlowModels;
+    }
+
+    try {
+      const sourceBundle = this.sharedTools.buildSourceBundle({ bootstrapJob });
+      return this.modelingTools.buildDraftFlowModelArtifacts(sourceBundle);
+    } catch {
+      return [];
+    }
+  }
+
+  private async buildPageFlowValidationSummary(
     bootstrapJob: any,
     processes: BusinessProcess[],
     reportId: string,
   ): Promise<ValidationSummary> {
-    const validationResults = processes.map<ProcessValidationResult>((process) => {
-      const pageFlowKind = this.inferPageFlowKind(process);
-      const pageFlowLabel = this.describePageFlowLabel(pageFlowKind);
-      const hasSubmit = process.endpoints.some((endpoint) => endpoint.category === 'submit');
-      const hasStatusQuery = process.endpoints.some(
-        (endpoint) => endpoint.category === 'query' || endpoint.category === 'status_query',
-      );
-
-      return {
-        processCode: process.processCode,
-        overall: hasSubmit ? 'passed' : 'failed',
-        failureType: hasSubmit ? undefined : 'missing_submit',
-        repairable: false,
-        reason: hasSubmit
-          ? `${pageFlowLabel} validated with ${hasStatusQuery ? 'submit and status query' : 'submit-only'} capability`
-          : this.describeMissingSubmitReason(pageFlowKind),
-        endpointChecks: process.endpoints.map((endpoint) => ({
-          endpointName: endpoint.name,
-          category: endpoint.category,
-          method: endpoint.method,
-          path: endpoint.path,
-          status: hasSubmit ? 'passed' : 'failed',
-          checkedWith: 'core_validation',
-          reachable: hasSubmit,
-          usable: hasSubmit,
-          reason: hasSubmit
-            ? `Validated from uploaded ${pageFlowKind === 'direct_link' ? 'direct-link' : 'RPA'} definition`
-            : this.describeMissingSubmitEndpointReason(pageFlowKind),
-        })),
-      };
+    const flowModels = this.buildBootstrapFlowModels(bootstrapJob);
+    const pageFlowDefinitions = this.getPageFlowDefinitions(bootstrapJob);
+    const definitionByCode = new Map(pageFlowDefinitions.map((definition) => [String(definition.processCode || '').trim(), definition]));
+    const validationResults: ProcessValidationResult[] = [];
+    await this.persistFlowProbeTaskQueue({
+      bootstrapJobId: bootstrapJob.id,
+      reportId,
+      processes,
+      definitions: pageFlowDefinitions,
+      flowModels,
     });
+    for (let index = 0; index < processes.length; index += 1) {
+      const process = processes[index];
+      await this.persistPageFlowValidationProgress({
+        bootstrapJobId: bootstrapJob.id,
+        reportId,
+        process,
+        processIndex: index,
+        processCount: processes.length,
+        validationResults,
+        stage: 'running',
+      });
+      const pageFlowKind = this.inferPageFlowKind(process);
+      const definition = definitionByCode.get(process.processCode);
+
+      if (!definition) {
+        validationResults.push({
+          processCode: process.processCode,
+          overall: 'failed',
+          failureType: 'missing_submit',
+          repairable: false,
+          reason: `${this.describePageFlowLabel(pageFlowKind)} missing executable page-flow definition`,
+          endpointChecks: process.endpoints.map((endpoint) => ({
+            endpointName: endpoint.name,
+            category: endpoint.category,
+            method: endpoint.method,
+            path: endpoint.path,
+            status: 'failed',
+            checkedWith: 'core_validation',
+            reachable: false,
+            usable: false,
+            reason: '未找到可执行的流程定义',
+          })),
+        });
+        await this.persistPageFlowValidationProgress({
+          bootstrapJobId: bootstrapJob.id,
+          reportId,
+          process,
+          processIndex: index,
+          processCount: processes.length,
+          validationResults,
+          stage: 'completed',
+        });
+        continue;
+      }
+
+      try {
+        const probe = await this.runInlineRuntimeProbeValidation(bootstrapJob, process, definition);
+        validationResults.push({
+          processCode: process.processCode,
+          overall: probe.overall,
+          failureType: this.normalizeValidationFailureType(probe.failureType),
+          repairable: false,
+          submit: probe.execution?.submitResult,
+          query: probe.queryResult?.statusResult,
+          runtimeFieldContracts: Array.isArray(probe.runtimeFieldContracts)
+            ? probe.runtimeFieldContracts
+            : undefined,
+          declaredFieldCoverage: Array.isArray(probe.declaredFieldCoverage)
+            ? probe.declaredFieldCoverage
+            : undefined,
+          businessRecordEvidence: probe.businessRecordEvidence && typeof probe.businessRecordEvidence === 'object'
+            ? probe.businessRecordEvidence
+            : undefined,
+          reason: probe.reason,
+          endpointChecks: Array.isArray(probe.endpointChecks)
+            ? probe.endpointChecks.map((endpoint: any) => ({
+              endpointName: String(endpoint.endpointName || '').trim() || `${process.processName} ${endpoint.category || 'action'}`,
+              category: String(endpoint.category || '').trim() || 'submit',
+              method: String(endpoint.method || (this.isDirectLinkDefinition(definition) ? 'URL' : 'RPA')).trim() || (this.isDirectLinkDefinition(definition) ? 'URL' : 'RPA'),
+              path: String(endpoint.path || '').trim() || `inline://${process.processCode}/${endpoint.category || 'submit'}`,
+              status: endpoint.status === 'passed' || endpoint.status === 'failed' ? endpoint.status : 'skipped',
+              checkedWith: endpoint.checkedWith === 'system_submit_probe' ? 'endpoint_probe' : 'core_validation',
+              reachable: endpoint.reachable === true,
+              usable: endpoint.usable === true && probe.overall === 'passed',
+              failureType: endpoint.status === 'passed'
+                ? undefined
+                : this.normalizeValidationFailureType(endpoint.failureType),
+              reason: typeof endpoint.reason === 'string' ? endpoint.reason : null,
+            }))
+            : [],
+        });
+        await this.persistRuntimeFieldProbeResults({
+          bootstrapJobId: bootstrapJob.id,
+          reportId,
+          process,
+          runtimeFieldContracts: Array.isArray(probe.runtimeFieldContracts)
+            ? probe.runtimeFieldContracts
+            : [],
+          declaredFieldCoverage: Array.isArray(probe.declaredFieldCoverage)
+            ? probe.declaredFieldCoverage
+            : [],
+          probe,
+        });
+      } catch (error: any) {
+        const failureType = this.mapRuntimeProbeFailureType({
+          status: 'failed',
+          reason: error?.message || 'unknown error',
+        }) || 'unknown';
+        validationResults.push({
+          processCode: process.processCode,
+          overall: 'failed',
+          failureType,
+          repairable: REPAIRABLE_FAILURE_TYPES.has(failureType),
+          reason: `Internal page-flow probe failed: ${error.message || 'unknown error'}`,
+          endpointChecks: process.endpoints.map((endpoint) => ({
+            endpointName: endpoint.name,
+            category: endpoint.category,
+            method: endpoint.method,
+            path: endpoint.path,
+            status: 'failed',
+            checkedWith: 'endpoint_probe',
+            reachable: false,
+            usable: false,
+            failureType,
+            reason: error.message || 'internal page-flow probe failed',
+          })),
+        });
+      }
+      await this.persistPageFlowValidationProgress({
+        bootstrapJobId: bootstrapJob.id,
+        reportId,
+        process,
+        processIndex: index,
+        processCount: processes.length,
+        validationResults,
+        stage: 'completed',
+      });
+    }
 
     const passedProcesses = processes.filter((process) =>
       validationResults.some((result) => result.processCode === process.processCode && result.overall === 'passed'),
@@ -516,22 +823,207 @@ ${JSON.stringify(forms, null, 2)}
     const pageFlowSummary = this.summarizePageFlowValidation(processes);
 
     await this.appendReportEvidence(reportId, [{
-      type: 'rpa_validation',
-      description: `${pageFlowSummary.label}: ${summary.passedCount} passed, ${summary.failedCount} failed`,
-      confidence: summary.failedCount === 0 ? 0.75 : 0.4,
+      type: 'page_flow_validation',
+      description: `${pageFlowSummary.label}: ${summary.passedCount} passed, ${summary.partialCount} partial, ${summary.failedCount} failed`,
+      confidence: summary.failedCount === 0 && summary.partialCount === 0 ? 0.82 : summary.passedCount > 0 ? 0.58 : 0.34,
       passed: summary.passedCount,
+      partial: summary.partialCount,
       failed: summary.failedCount,
     }], {
       oclLevel: summary.passedCount > 0 ? this.computeOclLevel(passedProcesses) : 'OCL0',
       coverage: processes.length > 0 ? summary.passedCount / processes.length : 0,
-      confidence: summary.failedCount === 0 ? 0.75 : 0.4,
-      risk: summary.failedCount === 0 ? 'medium' : 'high',
-      recommendation: summary.failedCount === 0
+      confidence: summary.failedCount === 0 && summary.partialCount === 0 ? 0.82 : summary.passedCount > 0 ? 0.58 : 0.34,
+      risk: summary.failedCount === 0 && summary.partialCount === 0 ? 'medium' : summary.passedCount > 0 ? 'medium' : 'high',
+      recommendation: summary.failedCount === 0 && summary.partialCount === 0
         ? pageFlowSummary.successRecommendation
-        : pageFlowSummary.failureRecommendation,
+        : '部分流程虽然具备提交能力，但仍停留在语义草稿或字段契约未验证状态；需继续 runtime probe 完成真实字段结构学习后再发布。',
     });
 
     return summary;
+  }
+
+  private async persistFlowProbeTaskQueue(input: {
+    bootstrapJobId: string;
+    reportId: string;
+    processes: BusinessProcess[];
+    definitions: PageFlowDefinition[];
+    flowModels: BootstrapFlowModelArtifact[];
+  }) {
+    const definitionByCode = new Map(
+      input.definitions.map((definition) => [String(definition.processCode || '').trim(), definition] as const),
+    );
+    const flowModelByCode = new Map(
+      input.flowModels.map((flowModel) => [String(flowModel.processCode || '').trim(), flowModel] as const),
+    );
+
+    for (const [index, process] of input.processes.entries()) {
+      const definition = definitionByCode.get(process.processCode);
+      const flowModel = flowModelByCode.get(process.processCode);
+      const fieldQueue = (flowModel?.fieldSemantics || [])
+        .filter((field) => field.stage === 'launch')
+        .map((field, fieldIndex) => ({
+          order: fieldIndex + 1,
+          fieldKey: field.fieldKey,
+          label: field.label,
+          role: field.role,
+          controlType: field.controlType,
+          required: field.required,
+          multiple: field.multiple,
+          stage: field.stage,
+          contractStatus: field.contractStatus,
+          sourceEvidenceRefs: field.sourceEvidenceRefs,
+        }));
+
+      await this.bootstrapArtifactService?.createArtifact({
+        bootstrapJobId: input.bootstrapJobId,
+        roundNo: 0,
+        artifactType: 'flow_probe_task',
+        artifactKey: `flow_probe_task:${process.processCode}`,
+        producerAgent: 'plan_agent',
+        status: 'active',
+        confidence: flowModel?.verificationState.completenessScore || 0,
+        content: {
+          reportId: input.reportId,
+          processIndex: index,
+          processCode: process.processCode,
+          processName: process.processName,
+          endpointCount: process.endpoints.length,
+          pageFlowKind: this.inferPageFlowKind(process),
+          definition: definition || null,
+          flowModel: flowModel || null,
+          fieldQueue,
+        },
+      }).catch(() => undefined);
+
+      for (const field of fieldQueue) {
+        await this.bootstrapArtifactService?.createArtifact({
+          bootstrapJobId: input.bootstrapJobId,
+          roundNo: 0,
+          artifactType: 'field_probe',
+          artifactKey: `field_probe:${process.processCode}:${field.fieldKey}`,
+          producerAgent: 'runtime_agent',
+          status: 'active',
+          confidence: typeof flowModel?.verificationState.completenessScore === 'number'
+            ? flowModel.verificationState.completenessScore
+            : 0,
+          content: {
+            reportId: input.reportId,
+            processCode: process.processCode,
+            processName: process.processName,
+            fieldOrder: field.order,
+            field,
+          },
+        }).catch(() => undefined);
+      }
+    }
+  }
+
+  private async persistRuntimeFieldProbeResults(input: {
+    bootstrapJobId: string;
+    reportId: string;
+    process: BusinessProcess;
+    runtimeFieldContracts: any[];
+    declaredFieldCoverage: any[];
+    probe: Record<string, any>;
+  }) {
+    if (!this.bootstrapArtifactService) {
+      return;
+    }
+
+    const coverageByFieldKey = new Map(
+      input.declaredFieldCoverage
+        .map((item) => [String(item?.fieldKey || '').trim(), item] as const)
+        .filter(([fieldKey]) => Boolean(fieldKey)),
+    );
+    const contractByFieldKey = new Map(
+      input.runtimeFieldContracts
+        .map((contract) => [String(contract?.fieldKey || '').trim(), contract] as const)
+        .filter(([fieldKey]) => Boolean(fieldKey)),
+    );
+    const fieldKeys = new Set([
+      ...coverageByFieldKey.keys(),
+      ...contractByFieldKey.keys(),
+    ]);
+
+    for (const fieldKey of fieldKeys) {
+      const coverage = coverageByFieldKey.get(fieldKey);
+      const contract = contractByFieldKey.get(fieldKey);
+      await this.bootstrapArtifactService.createArtifact({
+        bootstrapJobId: input.bootstrapJobId,
+        roundNo: 0,
+        artifactType: 'field_probe',
+        artifactKey: `field_probe:${input.process.processCode}:${fieldKey}:runtime_result`,
+        producerAgent: 'runtime_agent',
+        status: coverage?.filled === true || contract ? 'verified' : 'observed',
+        confidence: coverage?.filled === true || contract ? 0.92 : 0.42,
+        content: {
+          reportId: input.reportId,
+          processCode: input.process.processCode,
+          processName: input.process.processName,
+          fieldKey,
+          coverage: coverage || null,
+          contract: contract || null,
+          runtimeOverall: input.probe?.overall || null,
+          runtimeFailureType: input.probe?.failureType || null,
+          runtimeReason: input.probe?.reason || null,
+        },
+      }).catch(() => undefined);
+    }
+  }
+
+  private async persistPageFlowValidationProgress(input: {
+    bootstrapJobId: string;
+    reportId: string;
+    process: BusinessProcess;
+    processIndex: number;
+    processCount: number;
+    validationResults: ProcessValidationResult[];
+    stage: 'running' | 'completed';
+  }) {
+    const completedCount = input.validationResults.length;
+    const currentOrdinal = input.processIndex + 1;
+    const stageLabel = input.stage === 'running'
+      ? `正在校验流程 ${currentOrdinal}/${input.processCount}: ${input.process.processName}`
+      : `已完成流程 ${currentOrdinal}/${input.processCount}: ${input.process.processName}`;
+
+    await this.prisma.bootstrapJob.update({
+      where: { id: input.bootstrapJobId },
+      data: {
+        currentStage: 'VALIDATING',
+        lastHeartbeatAt: new Date(),
+        stalledReason: `${stageLabel}，当前已产出 ${completedCount}/${input.processCount} 条校验结果`,
+      },
+    }).catch(() => undefined);
+
+    await this.appendReportEvidence(input.reportId, [{
+      type: 'page_flow_validation_progress',
+      description: stageLabel,
+      confidence: 0.35,
+      processCode: input.process.processCode,
+      processName: input.process.processName,
+      completedCount,
+      totalCount: input.processCount,
+      latestResult: input.validationResults[input.validationResults.length - 1] || null,
+    }]).catch(() => undefined);
+
+    if (this.bootstrapArtifactService) {
+      await this.bootstrapArtifactService.createArtifact({
+        bootstrapJobId: input.bootstrapJobId,
+        roundNo: 0,
+        artifactType: 'verification_report',
+        artifactKey: `verification_report:page_flow_progress:${input.process.processCode}`,
+        producerAgent: 'runtime_agent',
+        content: {
+          stage: input.stage,
+          processIndex: input.processIndex,
+          processCount: input.processCount,
+          processCode: input.process.processCode,
+          processName: input.process.processName,
+          completedCount,
+          validationResults: input.validationResults,
+        },
+      }).catch(() => undefined);
+    }
   }
 
   // ============================================================
@@ -1108,7 +1600,8 @@ ${JSON.stringify(forms, null, 2)}
     }
 
     for (const process of processes) {
-      const result = await this.validateProcess(
+      const result = await this.validateApiProcessRuntimeFirst(
+        bootstrapJob,
         baseUrl,
         process,
         authConfig,
@@ -1205,7 +1698,7 @@ ${JSON.stringify(forms, null, 2)}
             baseUrl,
             failureType: currentValidation.failureType || 'unknown',
             process: this.cloneProcess(target.process),
-            validationResult: currentValidation as any,
+            validationResult: this.buildRepairValidationContext(currentValidation) as any,
           },
           {
             tenantId: bootstrapJob.tenantId,
@@ -1291,7 +1784,8 @@ ${JSON.stringify(forms, null, 2)}
           }
         }
 
-        const nextValidation = await this.validateProcess(
+        const nextValidation = await this.validateApiProcessRuntimeFirst(
+          bootstrapJob,
           baseUrl,
           sanitized.process,
           authConfig,
@@ -1388,33 +1882,129 @@ ${JSON.stringify(forms, null, 2)}
     };
   }
 
+  private applyRuntimeDecisionToValidationSummary(
+    processes: BusinessProcess[],
+    summary: ValidationSummary,
+    publishableFlowCodes: string[],
+    blockedFlowCodes: string[],
+    runtimeEvidence: BootstrapRuntimeEvidence,
+  ): ValidationSummary {
+    const publishableSet = new Set(
+      publishableFlowCodes
+        .map((code) => String(code || '').trim())
+        .filter(Boolean),
+    );
+    const blockedSet = new Set(
+      blockedFlowCodes
+        .map((code) => String(code || '').trim())
+        .filter(Boolean),
+    );
+    const findingsByCode = new Map(
+      (runtimeEvidence.processFindings || [])
+        .map((finding) => [String(finding.processCode || '').trim(), finding] as const),
+    );
+
+    const nextValidationResults = summary.validationResults.map((result) => {
+      const processCode = String(result.processCode || '').trim();
+      const finding = findingsByCode.get(processCode);
+      if (publishableSet.has(processCode)) {
+        return {
+          ...result,
+          overall: 'passed' as const,
+          reason: finding?.reason || result.reason,
+          failureType: undefined,
+        };
+      }
+
+      if (blockedSet.has(processCode) && result.overall === 'passed') {
+        return {
+          ...result,
+          overall: (finding?.overall === 'failed' ? 'failed' : 'partial') as ValidationOverall,
+          reason: finding?.blockedReasons?.length
+            ? finding.blockedReasons.join('；')
+            : finding?.reason || result.reason,
+          failureType: (finding?.failureType as ValidationFailureType | undefined) || result.failureType,
+        };
+      }
+
+      return result;
+    });
+
+    return this.summarizeValidationResults(processes, nextValidationResults);
+  }
+
+  private async appendRuntimeGateReportEvidence(
+    reportId: string,
+    processes: BusinessProcess[],
+    validationSummary: ValidationSummary,
+    finalStatus: 'PUBLISHED' | 'PARTIALLY_PUBLISHED' | 'VALIDATION_FAILED',
+    prePublishRound: {
+      runtimeEvidence: BootstrapRuntimeEvidence;
+      decision: BootstrapValidationDecision;
+      runtimeContract: BootstrapRuntimeContract;
+      publishableFlowCodes: string[];
+      blockedFlowCodes: string[];
+    },
+  ) {
+    const passedCount = validationSummary.validationResults.filter((result) => result.overall === 'passed').length;
+    const partialCount = validationSummary.validationResults.filter((result) => result.overall === 'partial').length;
+    const failedCount = validationSummary.validationResults.filter((result) => result.overall === 'failed').length;
+    const passedProcesses = processes.filter((process) =>
+      validationSummary.validationResults.some((result) =>
+        result.processCode === process.processCode && result.overall === 'passed',
+      ),
+    );
+    const passedEndpoints = passedProcesses.reduce((sum, process) => sum + process.endpoints.length, 0);
+    const { oclLevel, coverage, confidence } = this.computeOclMetrics(passedProcesses, passedEndpoints);
+    const risk = finalStatus === 'PUBLISHED'
+      ? 'low'
+      : finalStatus === 'PARTIALLY_PUBLISHED'
+        ? 'medium'
+        : 'high';
+
+    await this.appendReportEvidence(reportId, [{
+      type: 'runtime_gate',
+      description: `Runtime gate: ${passedCount} passed, ${partialCount} partial, ${failedCount} failed`,
+      passed: passedCount,
+      partial: partialCount,
+      failed: failedCount,
+      finalStatus,
+      details: validationSummary.validationResults as any,
+      publishableFlowCodes: prePublishRound.publishableFlowCodes,
+      blockedFlowCodes: prePublishRound.blockedFlowCodes,
+    }], {
+      oclLevel,
+      coverage,
+      confidence,
+      risk,
+      recommendation: finalStatus === 'PUBLISHED'
+        ? `Runtime gate verified ${passedCount} flows and all eligible flows were published successfully.`
+        : finalStatus === 'PARTIALLY_PUBLISHED'
+          ? `Runtime gate verified ${passedCount} flows and published them. ${failedCount + partialCount} flows remain blocked and need further runtime learning or repair.`
+          : `Runtime gate blocked all flows. Continue runtime learning or repair until at least one flow reaches publishable state.`,
+    });
+  }
+
   private shouldAttemptAutoRepair(validation: ProcessValidationResult): boolean {
-    return !!validation.failureType && REPAIRABLE_FAILURE_TYPES.has(validation.failureType);
+    return validation.overall !== 'passed' && validation.repairable === true;
   }
 
   private shouldAdoptRepair(
     previous: ProcessValidationResult,
     next: ProcessValidationResult,
   ): boolean {
-    return this.scoreValidation(next) >= this.scoreValidation(previous);
+    return this.rankValidationOverall(next.overall) > this.rankValidationOverall(previous.overall);
   }
 
-  private scoreValidation(result: ProcessValidationResult): number {
-    const overallScore = result.overall === 'passed'
-      ? 3
-      : result.overall === 'partial'
-        ? 2
-        : 1;
-    const responseScore = result.submit?.responseStructureValid ? 0.4 : 0;
-    const paramScore = typeof result.paramStructure?.confidence === 'number'
-      ? Math.min(result.paramStructure.confidence, 1) * 0.2
-      : 0;
-    const endpointChecks = result.endpointChecks || [];
-    const passedEndpointChecks = endpointChecks.filter((check) => check.status === 'passed').length;
-    const endpointScore = endpointChecks.length > 0
-      ? (passedEndpointChecks / endpointChecks.length) * 0.3
-      : 0;
-    return overallScore + responseScore + paramScore + endpointScore;
+  private rankValidationOverall(overall: ValidationOverall): number {
+    switch (overall) {
+      case 'passed':
+        return 3;
+      case 'partial':
+        return 2;
+      default:
+        return 1;
+    }
   }
 
   private mapSubmitFailureType(failureReason?: string): ValidationFailureType {
@@ -1434,10 +2024,208 @@ ${JSON.stringify(forms, null, 2)}
     }
   }
 
+  private async validateApiProcessRuntimeFirst(
+    bootstrapJob: any,
+    baseUrl: string,
+    process: BusinessProcess,
+    authConfig: any,
+    cookieSession?: string,
+  ): Promise<ProcessValidationResult> {
+    try {
+      const probe = await this.runInlineApiRuntimeProbeValidation(bootstrapJob, process, baseUrl);
+      if (probe.status === 'passed' || probe.status === 'blocked') {
+        return this.mapRuntimeProbeToValidationResult(process, probe);
+      }
+
+      const diagnosticValidation = await this.runDiagnosticValidation(
+        baseUrl,
+        process,
+        authConfig,
+        cookieSession,
+      );
+
+      return this.mergeDiagnosticValidationWithRuntimeProbeFailure(process, diagnosticValidation, probe);
+    } catch (error: any) {
+      const runtimeReason = `Runtime probe unavailable for ${process.processCode}: ${error?.message || error || 'unknown error'}`;
+      this.logger.warn(runtimeReason);
+      let diagnosticValidation: ProcessValidationResult;
+      try {
+        diagnosticValidation = await this.runDiagnosticValidation(
+          baseUrl,
+          process,
+          authConfig,
+          cookieSession,
+        );
+      } catch (legacyError: any) {
+        diagnosticValidation = {
+          processCode: process.processCode,
+          overall: 'failed',
+          failureType: this.mapRuntimeProbeFailureType({
+            status: 'failed',
+            reason: legacyError?.message || legacyError || 'Diagnostic validation unavailable',
+          }),
+          repairable: false,
+          endpointChecks: [],
+          reason: `Diagnostic validation unavailable: ${legacyError?.message || legacyError || 'unknown error'}`,
+        };
+      }
+
+      return this.mergeDiagnosticValidationWithRuntimeProbeFailure(
+        process,
+        diagnosticValidation,
+        {
+          status: 'failed',
+          probeAvailability: 'unavailable',
+          failureType: 'network_unreachable',
+          reason: runtimeReason,
+          endpointChecks: [],
+        },
+      );
+    }
+  }
+
+  private mapRuntimeProbeToValidationResult(
+    process: BusinessProcess,
+    probe: Record<string, any>,
+  ): ProcessValidationResult {
+    const overall: ValidationOverall = probe.status === 'passed'
+      ? 'passed'
+      : probe.status === 'blocked'
+        ? 'partial'
+        : 'failed';
+    const runtimeFailureType = this.mapRuntimeProbeFailureType(probe);
+    return {
+      processCode: process.processCode,
+      overall,
+      failureType: runtimeFailureType,
+      repairable: probe.repairable === true,
+      submit: probe.execution?.submitResult,
+      query: probe.queryResult?.statusResult,
+      endpointChecks: this.mapRuntimeProbeEndpointChecks(process, probe.endpointChecks),
+      reason: String(probe.reason || '').trim() || 'Runtime probe did not return a validation reason',
+    };
+  }
+
+  private mergeDiagnosticValidationWithRuntimeProbeFailure(
+    process: BusinessProcess,
+    diagnosticValidation: ProcessValidationResult,
+    probe: Record<string, any>,
+  ): ProcessValidationResult {
+    const runtimeReason = String(probe.reason || '').trim() || 'Runtime probe failed';
+    const diagnosticReason = String(diagnosticValidation.reason || '').trim();
+    const runtimeFailureType = this.mapRuntimeProbeFailureType(probe);
+    const runtimeProbeUnavailable = String(probe.probeAvailability || '').trim() === 'unavailable';
+    const mergedEndpointChecks = [
+      ...this.mapRuntimeProbeEndpointChecks(process, probe.endpointChecks),
+      ...((diagnosticValidation.endpointChecks || []).filter((item) =>
+        !((probe.endpointChecks || []) as Array<any>).some((probeItem) =>
+          String(probeItem?.category || '').trim() === String(item.category || '').trim()
+          && String(probeItem?.path || '').trim() === String(item.path || '').trim(),
+        ),
+      )),
+    ];
+
+    return {
+      ...diagnosticValidation,
+      overall: 'failed',
+      reason: diagnosticReason ? `${runtimeReason}；diagnostic validation: ${diagnosticReason}` : runtimeReason,
+      endpointChecks: mergedEndpointChecks,
+      repairable: runtimeProbeUnavailable ? false : (probe.repairable === true),
+      failureType: runtimeProbeUnavailable
+        ? (runtimeFailureType || 'network_unreachable')
+        : (runtimeFailureType || diagnosticValidation.failureType),
+    };
+  }
+
+  private mapRuntimeProbeFailureType(probe: Record<string, any>): ValidationFailureType | undefined {
+    const explicitFailureType = this.normalizeValidationFailureType(probe.failureType);
+    if (explicitFailureType) {
+      return explicitFailureType;
+    }
+
+    const reason = String(probe.reason || '').trim();
+    if (probe.status === 'passed') {
+      return undefined;
+    }
+    if (String(probe.failureType || '').trim() === 'missing_submit') {
+      return 'missing_submit';
+    }
+    if (/unable to build locator|locator .*missing|browser element .*required|无法.*定位|定位.*失败/i.test(reason)) {
+      return 'locator_missing';
+    }
+    if (/timeout of \d+ms exceeded|probe.*timeout|runtime.*timeout|timed out/i.test(reason)) {
+      return 'probe_timeout';
+    }
+    if (/认证|登录态|会话|cookie|token|unauthori|forbidden|401|403/i.test(reason)) {
+      return 'auth_failed';
+    }
+    if (/参数|样例|字段|missing|required|payload|body/i.test(reason)) {
+      return 'param_error';
+    }
+    if (/未找到|not found|404/i.test(reason)) {
+      return 'endpoint_not_found';
+    }
+    if (/网络|network|connect|timeout|timed out|econn/i.test(reason)) {
+      return 'network_unreachable';
+    }
+    if (/500|502|503|server|服务端/i.test(reason)) {
+      return 'server_error';
+    }
+    return 'unknown';
+  }
+
+  private mapRuntimeProbeEndpointChecks(
+    process: BusinessProcess,
+    rawChecks: unknown,
+  ): EndpointProbeResult[] {
+    if (!Array.isArray(rawChecks)) {
+      return [];
+    }
+    return rawChecks.map((endpoint: any) => ({
+      endpointName: String(endpoint?.endpointName || '').trim() || `${process.processName} ${endpoint?.category || 'action'}`,
+      category: String(endpoint?.category || '').trim() || 'submit',
+      method: String(endpoint?.method || 'API').trim() || 'API',
+      path: String(endpoint?.path || '').trim() || `inline://${process.processCode}/${endpoint?.category || 'submit'}`,
+      status: endpoint?.status === 'passed' || endpoint?.status === 'failed' ? endpoint.status : 'skipped',
+      checkedWith: endpoint?.checkedWith === 'system_submit_probe' ? 'endpoint_probe' : 'core_validation',
+      reachable: endpoint?.reachable === true,
+      usable: endpoint?.usable === true,
+      failureType: endpoint?.status === 'passed'
+        ? undefined
+        : (this.normalizeValidationFailureType(endpoint?.failureType) || this.mapRuntimeProbeFailureType({
+            status: 'failed',
+            reason: endpoint?.reason,
+            failureType: undefined,
+          })),
+      reason: typeof endpoint?.reason === 'string' ? endpoint.reason : null,
+    }));
+  }
+
+  private normalizeValidationFailureType(value: unknown): ValidationFailureType | undefined {
+    switch (String(value || '').trim()) {
+      case 'auth_failed':
+      case 'network_unreachable':
+      case 'endpoint_not_found':
+      case 'param_error':
+      case 'mapping_error':
+      case 'purpose_mismatch':
+      case 'server_error':
+      case 'missing_submit':
+      case 'no_base_url':
+      case 'truth_missing':
+      case 'probe_timeout':
+      case 'locator_missing':
+      case 'unknown':
+        return String(value).trim() as ValidationFailureType;
+      default:
+        return undefined;
+    }
+  }
+
   /**
    * 验证单个流程
    */
-  private async validateProcess(
+  private async runDiagnosticValidation(
     baseUrl: string,
     process: BusinessProcess,
     authConfig: any,
@@ -2010,6 +2798,12 @@ ${JSON.stringify(forms, null, 2)}
         return 'Missing submit capability';
       case 'no_base_url':
         return 'No base URL';
+      case 'truth_missing':
+        return 'Business record evidence missing';
+      case 'probe_timeout':
+        return 'Runtime probe timed out';
+      case 'locator_missing':
+        return 'Browser locator missing';
       default:
         return 'Unknown failure';
     }
@@ -2033,7 +2827,7 @@ ${JSON.stringify(forms, null, 2)}
 
   private describePageFlowLabel(kind: 'direct_link' | 'text_guide' | 'page_flow') {
     if (kind === 'direct_link') return 'Direct-link flow';
-    if (kind === 'text_guide') return 'RPA flow';
+    if (kind === 'text_guide') return 'Text-guide flow';
     return 'Page flow';
   }
 
@@ -2042,7 +2836,7 @@ ${JSON.stringify(forms, null, 2)}
       return 'Direct-link flow does not define network submit steps';
     }
     if (kind === 'text_guide') {
-      return 'RPA flow does not define submit steps';
+      return 'Text-guide flow does not define submit steps';
     }
     return 'Page flow does not define submit steps';
   }
@@ -3111,6 +3905,13 @@ ${JSON.stringify(forms, null, 2)}
     validationResults: ProcessValidationResult[],
     finalStatus: 'PUBLISHED' | 'PARTIALLY_PUBLISHED',
     failedProcessCodes: string[],
+    prePublishRound?: {
+      runtimeEvidence: BootstrapRuntimeEvidence;
+      decision: BootstrapValidationDecision;
+      runtimeContract: BootstrapRuntimeContract;
+      publishableFlowCodes: string[];
+      blockedFlowCodes: string[];
+    } | null,
   ) {
     const normalizedProcesses = this.normalizeBusinessProcessNames(processes);
 
@@ -3119,32 +3920,32 @@ ${JSON.stringify(forms, null, 2)}
       return;
     }
 
-    const rpaDefinitions = this.getRpaDefinitions(bootstrapJob);
-    const rpaDefinitionMap = new Map(rpaDefinitions.map((definition) => [definition.processCode, definition]));
+    const pageFlowDefinitions = this.getPageFlowDefinitions(bootstrapJob);
+    const pageFlowDefinitionMap = new Map(pageFlowDefinitions.map((definition) => [definition.processCode, definition]));
     const validationByProcessCode = new Map(
       validationResults.map((result) => [result.processCode, result]),
     );
-    const hasRpaDefinitions = rpaDefinitions.length > 0;
+    const hasPageFlowDefinitions = pageFlowDefinitions.length > 0;
     const hasApiEndpoints = normalizedProcesses.some((process) =>
       process.endpoints.some((endpoint) => endpoint.method.toUpperCase() !== 'RPA'),
     );
-    const connectorOaType = hasApiEndpoints && hasRpaDefinitions
+    const connectorOaType = hasApiEndpoints && hasPageFlowDefinitions
       ? 'hybrid'
-      : hasRpaDefinitions
+      : hasPageFlowDefinitions
         ? 'form-page'
         : 'openapi';
-    const adapterBuildType = hasApiEndpoints && hasRpaDefinitions
+    const adapterBuildType = hasApiEndpoints && hasPageFlowDefinitions
       ? 'hybrid'
-      : hasRpaDefinitions
+      : hasPageFlowDefinitions
         ? 'rpa'
         : 'mcp';
     const baseUrl = this.resolveBaseUrl(bootstrapJob);
     const authConfig = this.inferBootstrapExecutionAuthConfig({
       bootstrapJob,
-      rpaDefinitions,
+      pageFlowDefinitions,
       resolvedBaseUrl: baseUrl,
     });
-    const authType = authConfig.authType || (hasRpaDefinitions ? 'cookie' : 'apikey');
+    const authType = authConfig.authType || (hasPageFlowDefinitions ? 'cookie' : 'apikey');
     const oclLevel = this.computeOclLevel(processes);
 
     // 拆分 authConfig 为公开部分和敏感部分
@@ -3413,7 +4214,7 @@ ${JSON.stringify(forms, null, 2)}
           },
         });
 
-        const rpaDefinition = rpaDefinitionMap.get(proc.processCode);
+        const pageFlowDefinition = pageFlowDefinitionMap.get(proc.processCode);
 
         // 收集 body 参数作为表单 schema fields
         const schemaFields = proc.endpoints
@@ -3421,7 +4222,15 @@ ${JSON.stringify(forms, null, 2)}
           .filter((p) => p.in === 'body')
           .reduce((acc, p) => {
             if (!acc.find((f: any) => f.key === p.name)) {
-              const sourceField = rpaDefinition?.fields?.find((field) => field.key === p.name) as Record<string, any> | undefined;
+              const sourceField = pageFlowDefinition?.fields?.find((field) => field.key === p.name) as Record<string, any> | undefined;
+              if (pageFlowDefinition?.fields?.length) {
+                if (!sourceField) {
+                  return acc;
+                }
+                if (!shouldExposePageFieldToApplicant(sourceField as PageFieldBinding)) {
+                  return acc;
+                }
+              }
               const sourceOptions = this.normalizeTemplateFieldOptions(sourceField?.options);
               const rawLabel = this.sanitizeStructuredGuideLabel(
                 sourceField?.label || p.description || p.name,
@@ -3444,16 +4253,18 @@ ${JSON.stringify(forms, null, 2)}
                 ...(sourceField?.description ? { description: sourceField.description } : {}),
                 ...(sourceField?.example ? { example: sourceField.example } : {}),
                 ...(sourceField?.multiple !== undefined ? { multiple: Boolean(sourceField.multiple) } : {}),
+                ...(sourceField?.role ? { role: sourceField.role } : {}),
+                ...(sourceField?.verification ? { verification: sourceField.verification } : {}),
               });
             }
             return acc;
           }, [] as any[]);
 
-        const isDirectLink = this.isDirectLinkDefinition(rpaDefinition);
-        const hasDirectLinkSubmit = isDirectLink && this.hasDirectLinkSubmitCapability(rpaDefinition);
-        const hasDirectLinkQuery = isDirectLink && this.hasDirectLinkStatusCapability(rpaDefinition);
-        const hasRpaSubmit = !isDirectLink && Boolean(rpaDefinition?.actions?.submit);
-        const hasRpaQuery = !isDirectLink && Boolean(rpaDefinition?.actions?.queryStatus);
+        const isDirectLink = this.isDirectLinkDefinition(pageFlowDefinition);
+        const hasDirectLinkSubmit = isDirectLink && this.hasDirectLinkSubmitCapability(pageFlowDefinition);
+        const hasDirectLinkQuery = isDirectLink && this.hasDirectLinkStatusCapability(pageFlowDefinition);
+        const hasRpaSubmit = !isDirectLink && Boolean(pageFlowDefinition?.actions?.submit);
+        const hasRpaQuery = !isDirectLink && Boolean(pageFlowDefinition?.actions?.queryStatus);
 
         // 确定 FAL level
         const hasSubmit = proc.endpoints.some((e) => e.category === 'submit');
@@ -3500,24 +4311,30 @@ ${JSON.stringify(forms, null, 2)}
                 ...(hasDirectLinkQuery ? ['url'] : []),
                 ...(hasRpaQuery ? ['vision'] : []),
               ],
-          definition: (rpaDefinition || null) as any,
+          definition: (pageFlowDefinition || null) as any,
           endpoints: proc.endpoints.map((e) => ({
             path: e.path,
             method: e.method,
             category: e.category,
           })),
         });
-        const templateUiHints = {
+        const templateUiHints: Record<string, any> = {
           runtimeManifest,
-          executionModes: toLegacyExecutionModesFromRuntimeManifest(runtimeManifest),
-          rpaDefinition: (rpaDefinition || null) as any,
+          executionModes: toExecutionModesFromRuntimeManifest(runtimeManifest),
+          pageFlowDefinition: (pageFlowDefinition || null) as any,
           endpoints: proc.endpoints.map((e) => ({
             path: e.path,
             method: e.method,
             category: e.category,
           })),
           validationResult: this.toProcessTemplateValidationResult(validation),
-        } as any;
+          runtimeValidation: {
+            runtimeEvidence: prePublishRound?.runtimeEvidence || null,
+            runtimeContract: prePublishRound?.runtimeContract || null,
+            validationDecision: prePublishRound?.decision || null,
+            criticReports: prePublishRound?.decision?.criticReports || null,
+          },
+        };
 
         const templatePayload = {
           tenantId: bootstrapJob.tenantId,
@@ -3587,6 +4404,14 @@ ${JSON.stringify(forms, null, 2)}
           },
         });
 
+        await this.syncPublishedProcessToolRegistry(tx, {
+          template,
+          tenantId: bootstrapJob.tenantId,
+          connectorId: connector.id,
+          accessMode: hasSubmit ? (proc.endpoints.some((endpoint) => endpoint.category === 'submit' && endpoint.method.toUpperCase() !== 'RPA') ? 'api' : (hasDirectLinkSubmit ? 'url' : 'rpa')) : (hasDirectLinkSubmit ? 'url' : 'rpa'),
+          sourceType: 'bootstrap',
+        });
+
         publishedCount++;
       }
 
@@ -3618,11 +4443,203 @@ ${JSON.stringify(forms, null, 2)}
         data: {
           bootstrapJobId: bootstrapJob.id,
           adapterType: adapterBuildType,
-          generatedCode: `// ${adapterBuildType}-based adapter: ${toolCount} MCP tools, ${publishedCount} templates, ${rpaDefinitions.length} RPA flows`,
+          generatedCode: `// ${adapterBuildType}-based adapter: ${toolCount} MCP tools, ${publishedCount} templates, ${pageFlowDefinitions.length} page flows`,
           buildStatus: 'success',
         },
       });
+    }, {
+      maxWait: BOOTSTRAP_PUBLISH_TRANSACTION_MAX_WAIT_MS,
+      timeout: BOOTSTRAP_PUBLISH_TRANSACTION_TIMEOUT_MS,
     });
+  }
+
+  private async syncPublishedProcessToolRegistry(
+    tx: any,
+    input: {
+      template: {
+        id: string;
+        tenantId: string;
+        connectorId: string;
+        processCode: string;
+        processName: string;
+        description?: string | null;
+        version: number;
+        falLevel?: string | null;
+        schema?: unknown;
+        uiHints?: unknown;
+      };
+      tenantId: string;
+      connectorId: string;
+      accessMode?: string | null;
+      sourceType: string;
+    },
+  ) {
+    if (!tx?.toolRegistry || !tx?.toolVersion) {
+      return;
+    }
+
+    const uiHints = this.asRecord(input.template.uiHints);
+    const runtimeManifest = uiHints.runtimeManifest && typeof uiHints.runtimeManifest === 'object'
+      ? uiHints.runtimeManifest as Record<string, any>
+      : null;
+    if (!runtimeManifest) {
+      return;
+    }
+
+    const validationResult = uiHints.validationResult && typeof uiHints.validationResult === 'object'
+      ? uiHints.validationResult as Record<string, any>
+      : null;
+    const runtimeValidation = uiHints.runtimeValidation && typeof uiHints.runtimeValidation === 'object'
+      ? uiHints.runtimeValidation as Record<string, any>
+      : null;
+    const schemaFields = this.extractProcessToolSchemaFields(input.template.schema);
+    const runtimeBundle = buildProcessToolRuntimeBundle({
+      tenantId: input.tenantId,
+      connectorId: input.connectorId,
+      templateId: input.template.id,
+      templateVersion: input.template.version,
+      processCode: input.template.processCode,
+      processName: input.template.processName,
+      description: input.template.description || null,
+      accessMode: input.accessMode || null,
+      falLevel: input.template.falLevel || null,
+      schemaFields,
+      runtimeManifest: runtimeManifest as any,
+      validationResult,
+      runtimeValidation,
+      metadata: {
+        sourceType: input.sourceType,
+      },
+    });
+    const runtimeHash = createHash('sha256')
+      .update(JSON.stringify(runtimeBundle))
+      .digest('hex');
+    const toolName = `process_${String(input.template.processCode || '').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'flow'}`;
+    const existingRegistry = await tx.toolRegistry.findFirst({
+      where: {
+        connectorId: input.connectorId,
+        toolName,
+      },
+      select: {
+        id: true,
+        latestVersionNo: true,
+      },
+    });
+
+    const registry = existingRegistry
+      ? await tx.toolRegistry.update({
+        where: { id: existingRegistry.id },
+        data: {
+          processTemplateId: input.template.id,
+          processCode: input.template.processCode,
+          displayName: input.template.processName,
+          description: input.template.description || `${input.template.processName} 流程工具`,
+          schema: buildProcessToolSchema(schemaFields) as Prisma.InputJsonValue,
+          status: 'active',
+          sourceType: input.sourceType,
+          metadata: runtimeBundle.metadata as Prisma.InputJsonValue,
+        },
+      })
+      : await tx.toolRegistry.create({
+        data: {
+          tenantId: input.tenantId,
+          connectorId: input.connectorId,
+          processTemplateId: input.template.id,
+          processCode: input.template.processCode,
+          toolKind: 'process',
+          toolName,
+          displayName: input.template.processName,
+          description: input.template.description || `${input.template.processName} 流程工具`,
+          schema: buildProcessToolSchema(schemaFields) as Prisma.InputJsonValue,
+          status: 'active',
+          sourceType: input.sourceType,
+          metadata: runtimeBundle.metadata as Prisma.InputJsonValue,
+        },
+      });
+
+    const version = await tx.toolVersion.create({
+      data: {
+        tenantId: input.tenantId,
+        connectorId: input.connectorId,
+        registryId: registry.id,
+        processTemplateId: input.template.id,
+        versionNo: (existingRegistry?.latestVersionNo || 0) + 1,
+        status: 'active',
+        runtimeBundle: runtimeBundle as unknown as Prisma.InputJsonValue,
+        runtimeHash,
+        validationState: validationResult as Prisma.InputJsonValue | undefined,
+        metadata: runtimeBundle.metadata as Prisma.InputJsonValue | undefined,
+        publishedAt: new Date(),
+      },
+    });
+
+    await tx.toolRegistry.update({
+      where: { id: registry.id },
+      data: {
+        activeVersionId: version.id,
+        latestVersionNo: version.versionNo,
+      },
+    });
+
+    if (validationResult && tx.verificationLedger) {
+      await tx.verificationLedger.create({
+        data: {
+          tenantId: input.tenantId,
+          connectorId: input.connectorId,
+          registryId: registry.id,
+          versionId: version.id,
+          processTemplateId: input.template.id,
+          verificationType: String(validationResult.checkedMode || 'bootstrap_publish'),
+          status: String(validationResult.status || 'pending'),
+          summary: String(validationResult.reason || 'Bootstrap 发布流程已同步到注册表'),
+          details: validationResult as Prisma.InputJsonValue,
+          checkedAt: this.toNullableDate(validationResult.checkedAt),
+        },
+      });
+    }
+  }
+
+  private extractProcessToolSchemaFields(schema: unknown) {
+    const record = this.asRecord(schema);
+    const fields = Array.isArray(record.fields) ? record.fields : [];
+    return fields
+      .map((field) => {
+        const item = this.asRecord(field);
+        const key = String(item.key || '').trim();
+        if (!key) {
+          return null;
+        }
+
+        return {
+          key,
+          label: String(item.label || key).trim(),
+          type: String(item.type || 'string').trim(),
+          required: item.required !== false,
+          ...(item.multiple === true ? { multiple: true } : {}),
+        };
+      })
+      .filter(Boolean) as Array<{
+        key: string;
+        label: string;
+        type: string;
+        required: boolean;
+        multiple?: boolean;
+      }>;
+  }
+
+  private asRecord(value: unknown): Record<string, any> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return {};
+    }
+    return value as Record<string, any>;
+  }
+
+  private toNullableDate(value: unknown) {
+    if (typeof value !== 'string' || !value.trim()) {
+      return null;
+    }
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
   }
 
   // ============================================================
@@ -3769,81 +4786,741 @@ ${JSON.stringify(forms, null, 2)}
     return summaries;
   }
 
-  private getBootstrapMode(bootstrapJob: any): 'api_only' | 'rpa_only' | 'hybrid' {
+  private getBootstrapMode(bootstrapJob: any): 'api_only' | 'page_flow_only' | 'hybrid' {
     const authConfig = (bootstrapJob.authConfig as Record<string, any> | null) || {};
     const configuredAccessMode = String(authConfig.accessMode || '').toLowerCase();
     if (configuredAccessMode === 'backend_api') return 'api_only';
-    if (configuredAccessMode === 'direct_link' || configuredAccessMode === 'text_guide') return 'rpa_only';
+    if (configuredAccessMode === 'direct_link' || configuredAccessMode === 'text_guide') return 'page_flow_only';
 
     const configuredMode = authConfig.bootstrapMode;
-    if (configuredMode === 'rpa_only' || configuredMode === 'hybrid' || configuredMode === 'api_only') {
+    if (configuredMode === 'page_flow_only' || configuredMode === 'hybrid' || configuredMode === 'api_only') {
       return configuredMode;
     }
 
     const hasApiSources = (bootstrapJob.sources || []).some((source: any) =>
       ['openapi', 'swagger', 'custom'].includes(source.sourceType),
     );
-    const hasRpaSources = (bootstrapJob.sources || []).some((source: any) =>
-      ['manual_rpa', 'rpa_bundle'].includes(source.sourceType),
+    const hasPageFlowArtifacts = this.getPageFlowDefinitionsFromArtifacts(bootstrapJob).length > 0;
+    const hasPageFlowSources = hasPageFlowArtifacts || (bootstrapJob.sources || []).some((source: any) =>
+      hasBootstrapPageFlowMaterialSourceType(source.sourceType)
+      && this.resolveDefinitionsForSourceSelection(bootstrapJob, source).length > 0,
     );
 
-    if (hasApiSources && hasRpaSources) return 'hybrid';
-    if (hasRpaSources) return 'rpa_only';
+    if (hasApiSources && hasPageFlowSources) return 'hybrid';
+    if (hasPageFlowSources) return 'page_flow_only';
     return 'api_only';
   }
 
-  private isRpaOnlyBootstrap(bootstrapJob: any): boolean {
-    return this.getBootstrapMode(bootstrapJob) === 'rpa_only';
+  private isPageFlowOnlyBootstrap(bootstrapJob: any): boolean {
+    return this.getBootstrapMode(bootstrapJob) === 'page_flow_only';
   }
 
-  private getRpaDefinitions(bootstrapJob: any): RpaFlowDefinition[] {
+  private getPageFlowDefinitions(bootstrapJob: any): PageFlowDefinition[] {
     if (this.getBootstrapMode(bootstrapJob) === 'api_only') {
       return [];
     }
 
-    const definitions: RpaFlowDefinition[] = [];
+    const artifactDefinitions = this.getPageFlowDefinitionsFromArtifacts(bootstrapJob);
+    if (artifactDefinitions.length > 0) {
+      return artifactDefinitions;
+    }
 
-    for (const source of bootstrapJob.sources || []) {
-      if (!['manual_rpa', 'rpa_bundle'].includes(source.sourceType) || !source.sourceContent) {
+    const candidateSources = this.getPreferredPageFlowDefinitionSources(bootstrapJob);
+    const definitions: PageFlowDefinition[] = [];
+
+    for (const source of candidateSources) {
+      if (!source.sourceContent) {
         continue;
       }
 
-      const parsed = parseRpaFlowDefinitions(source.sourceContent);
-      const metadata = (source.metadata as Record<string, any> | null) || {};
-      const rawPlatformConfig = (metadata.platformConfig as Record<string, any> | null) || {};
-      const platformConfig = { ...rawPlatformConfig };
-      delete platformConfig.executorMode;
-
-      for (const definition of parsed) {
-        const runtime = {
-          ...((definition.runtime as Record<string, any> | undefined) || {}),
-        };
-        if (this.isDirectLinkDefinition(definition) && !this.hasNetworkRequest(runtime.networkSubmit)) {
-          const synthesizedSubmit = this.buildDefaultDirectLinkNetworkSubmit(runtime);
-          if (synthesizedSubmit) {
-            runtime.networkSubmit = synthesizedSubmit;
-          }
-        }
-        const executorMode = String(rawPlatformConfig.executorMode || '').toLowerCase();
-        if (!runtime.executorMode && ['browser', 'local', 'http', 'stub'].includes(executorMode)) {
-          runtime.executorMode = executorMode;
-        }
-
-        definitions.push({
-          ...definition,
-          platform: {
-            ...platformConfig,
-            ...(definition.platform || {}),
-          },
-          runtime,
-        });
-      }
+      const parsed = parsePageFlowDefinitions(source.sourceContent);
+      const compiled = source.sourceType === 'page_source_structured' || source.sourceType === 'page_source_raw'
+        ? this.structuredGuideTools.compileToFlowDefinitions({
+            content: source.sourceContent,
+            connectorBaseUrl: bootstrapJob.oaUrl || null,
+            defaultAccessMode: String(((bootstrapJob.authConfig as Record<string, any> | null) || {}).accessMode || '').toLowerCase() === 'direct_link'
+              ? 'direct_link'
+              : 'text_guide',
+            platformConfig: (source.metadata as Record<string, any> | null) || undefined,
+          })
+        : [];
+      definitions.push(
+        ...normalizeDefinitionsForBootstrapSourceContext({
+          definitions: compiled.length > 0 ? compiled : parsed,
+          source,
+          oaUrl: bootstrapJob?.oaUrl || null,
+          accessMode: String(((bootstrapJob?.authConfig as Record<string, any> | null) || {}).accessMode || '').trim().toLowerCase() || null,
+        }),
+      );
     }
 
     return definitions;
   }
 
-  private buildProcessesFromRpaDefinitions(definitions: RpaFlowDefinition[]): BusinessProcess[] {
+  private getBootstrapFlowModelsFromArtifacts(bootstrapJob: any): BootstrapFlowModelArtifact[] {
+    const artifacts = Array.isArray(bootstrapJob?.artifacts) ? bootstrapJob.artifacts as BootstrapArtifactRecord[] : [];
+    const flowModelArtifacts = artifacts
+      .filter((artifact) =>
+        artifact?.artifactType === 'flow_model_ir'
+        && typeof artifact?.artifactKey === 'string'
+        && artifact.artifactKey.startsWith('flow_model_ir:')
+        && artifact.status !== 'archived',
+      )
+      .sort((left, right) => {
+        if (left.roundNo !== right.roundNo) {
+          return right.roundNo - left.roundNo;
+        }
+        return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime();
+      });
+
+    if (flowModelArtifacts.length === 0) {
+      return [];
+    }
+
+    const deduped = new Map<string, BootstrapFlowModelArtifact>();
+    for (const artifact of flowModelArtifacts) {
+      const content = artifact.content as Record<string, any> | null;
+      if (!content || typeof content !== 'object' || Array.isArray(content)) {
+        continue;
+      }
+
+      const processCode = String(content.processCode || '').trim();
+      if (!processCode || deduped.has(processCode)) {
+        continue;
+      }
+
+      deduped.set(processCode, content as BootstrapFlowModelArtifact);
+    }
+
+    return [...deduped.values()];
+  }
+
+  private getPageFlowDefinitionsFromArtifacts(bootstrapJob: any): PageFlowDefinition[] {
+    const artifacts = Array.isArray(bootstrapJob?.artifacts) ? bootstrapJob.artifacts as BootstrapArtifactRecord[] : [];
+    const flowDefinitionArtifacts = artifacts
+      .filter((artifact) =>
+        artifact?.artifactType === 'flow_definition'
+        && typeof artifact?.artifactKey === 'string'
+        && artifact.artifactKey.startsWith('flow_definition:')
+        && artifact.status !== 'archived',
+      )
+      .sort((left, right) => {
+        if (left.roundNo !== right.roundNo) {
+          return right.roundNo - left.roundNo;
+        }
+        return new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime();
+      });
+
+    if (flowDefinitionArtifacts.length === 0) {
+      return [];
+    }
+
+    const deduped = new Map<string, PageFlowDefinition>();
+    const flowModelByCode = new Map(
+      this.getBootstrapFlowModelsFromArtifacts(bootstrapJob)
+        .map((flowModel) => [flowModel.processCode, flowModel] as const),
+    );
+    for (const artifact of flowDefinitionArtifacts) {
+      const content = artifact.content as Record<string, any>;
+      const definition = content?.definition;
+      if (!definition || typeof definition !== 'object' || Array.isArray(definition)) {
+        continue;
+      }
+
+      const processCode = String(
+        (definition as Record<string, any>).processCode
+        || content.processCode
+        || '',
+      ).trim();
+      if (!processCode || deduped.has(processCode)) {
+        continue;
+      }
+
+      const flowModel = flowModelByCode.get(processCode);
+      deduped.set(processCode, this.mergeDefinitionWithFlowModelContractHints(
+        definition as PageFlowDefinition,
+        flowModel,
+      ));
+    }
+
+    return [...deduped.values()];
+  }
+
+  private mergeDefinitionWithFlowModelContractHints(
+    definition: PageFlowDefinition,
+    flowModel?: BootstrapFlowModelArtifact,
+  ): PageFlowDefinition {
+    if (!flowModel || !Array.isArray(definition.fields) || definition.fields.length === 0) {
+      return definition;
+    }
+
+    const fieldSemanticByKey = new Map(
+      (flowModel.fieldSemantics || [])
+        .map((field) => [String(field.fieldKey || '').trim(), field] as const),
+    );
+    const fieldIssues = new Map<string, string[]>();
+    const noisyFieldKeys = new Set<string>();
+    const approvalFieldKeys = new Set<string>();
+    for (const issue of flowModel.verificationState?.unresolvedItems || []) {
+      const fieldKey = String(issue?.fieldKey || '').trim();
+      if (fieldKey) {
+        const current = fieldIssues.get(fieldKey) || [];
+        if (issue?.message) {
+          current.push(String(issue.message).trim());
+        }
+        fieldIssues.set(fieldKey, current);
+      }
+
+      const issueId = String(issue?.issueId || '').trim();
+      if (issueId.startsWith('field:noisy:')) {
+        const resolvedKey = fieldKey || issueId.slice('field:noisy:'.length).trim();
+        if (resolvedKey) {
+          noisyFieldKeys.add(resolvedKey);
+        }
+      }
+      if (issueId.startsWith('field:approval:')) {
+        const resolvedKey = fieldKey || issueId.slice('field:approval:'.length).trim();
+        if (resolvedKey) {
+          approvalFieldKeys.add(resolvedKey);
+        }
+      }
+    }
+
+    const nextFields = definition.fields.map((field) => {
+      const fieldKey = String((field as Record<string, any>).key || '').trim();
+      if (!fieldKey) {
+        return field;
+      }
+
+      const semantic = fieldSemanticByKey.get(fieldKey);
+      const runtimeBinding = semantic?.runtimeBinding || null;
+      let nextField = {
+        ...(field as Record<string, any>),
+      } as Record<string, any>;
+      const blockedReason = (fieldIssues.get(fieldKey) || []).filter(Boolean).join('；') || null;
+      const inferredRole = noisyFieldKeys.has(fieldKey)
+        ? 'instruction'
+        : approvalFieldKeys.has(fieldKey)
+          ? 'approval_node'
+          : this.mapBootstrapRoleToPageFieldRole(semantic?.role, nextField);
+
+      if (inferredRole) {
+        nextField.role = inferredRole;
+      }
+      nextField.semantic = {
+        ...(nextField.semantic && typeof nextField.semantic === 'object' && !Array.isArray(nextField.semantic)
+          ? nextField.semantic
+          : {}),
+        ...(semantic?.sourceEvidenceRefs?.length
+          ? { aliases: semantic.sourceEvidenceRefs.filter(Boolean) }
+          : {}),
+        sourceScope: nextField.semantic?.sourceScope || 'runtime_learning',
+      };
+
+      if (semantic?.description && !nextField.description) {
+        nextField.description = semantic.description;
+      }
+      if (semantic?.example && !nextField.example) {
+        nextField.example = semantic.example;
+      }
+      if (semantic?.required !== undefined) {
+        nextField.required = Boolean(semantic.required);
+      }
+      if (semantic?.multiple !== undefined) {
+        nextField.multiple = Boolean(semantic.multiple);
+      }
+      if (
+        (!Array.isArray(nextField.options) || nextField.options.length === 0)
+        && Array.isArray(semantic?.options)
+        && semantic.options.length > 0
+      ) {
+        nextField.options = semantic.options.map((option) => ({
+          label: String(option || '').trim(),
+          value: String(option || '').trim(),
+        })).filter((option) => option.label || option.value);
+      }
+      nextField.uiHints = nextField.uiHints && typeof nextField.uiHints === 'object' && !Array.isArray(nextField.uiHints)
+        ? nextField.uiHints
+        : {};
+      if (semantic?.pickerType && !nextField.uiHints.pickerType) {
+        nextField.uiHints.pickerType = semantic.pickerType;
+      }
+      if (semantic?.tableId && !nextField.uiHints.tableId) {
+        nextField.uiHints.tableId = semantic.tableId;
+      }
+      if (semantic?.groupId && !nextField.uiHints.groupId) {
+        nextField.uiHints.groupId = semantic.groupId;
+      }
+      if (semantic?.editable === false) {
+        nextField.uiHints.readonly = true;
+      }
+
+      nextField = annotatePageFieldWithRuntimeContract(
+        nextField as PageFieldBinding,
+        runtimeBinding as any,
+        {
+          blockedReason,
+        },
+      ) as Record<string, any>;
+      nextField.verification = nextField.verification && typeof nextField.verification === 'object' && !Array.isArray(nextField.verification)
+        ? nextField.verification
+        : {};
+      if (Array.isArray(semantic?.contractEvidence) && semantic.contractEvidence.length > 0) {
+        nextField.verification.evidence = Array.from(new Set([
+          ...((nextField.verification.evidence || []) as string[]),
+          ...semantic.contractEvidence,
+        ]));
+      }
+      nextField.verification.status = !shouldExposePageFieldToApplicant(nextField as PageFieldBinding)
+        ? 'excluded'
+        : (
+            semantic?.contractStatus === 'runtime_verified'
+            || isRuntimeVerifiedPageField(nextField as PageFieldBinding)
+          )
+          ? 'runtime_verified'
+          : 'semantic_only';
+
+      return nextField as typeof field;
+    });
+
+    return {
+      ...definition,
+      fields: nextFields,
+    };
+  }
+
+  private mapBootstrapRoleToPageFieldRole(
+    role: unknown,
+    field?: Record<string, any> | null,
+  ): PageFieldBinding['role'] | undefined {
+    const normalizedRole = normalizePageFieldRole(role);
+    if (normalizedRole) {
+      return normalizedRole;
+    }
+
+    const rawRole = String(role || '').trim().toLowerCase();
+    if (rawRole === 'approval_input') {
+      return 'approval_node';
+    }
+    if (rawRole === 'approval_node') {
+      return 'approval_node';
+    }
+    if (rawRole === 'feedback_only') {
+      return 'runtime_feedback';
+    }
+    if (rawRole === 'runtime_feedback') {
+      return 'runtime_feedback';
+    }
+    if (rawRole === 'readonly') {
+      return 'readonly';
+    }
+    if (rawRole === 'system_derived') {
+      return 'system_derived';
+    }
+    if (rawRole === 'instruction') {
+      return 'instruction';
+    }
+    if (rawRole === 'attachment') {
+      return 'attachment';
+    }
+    if (rawRole === 'picker') {
+      return 'picker';
+    }
+    if (rawRole === 'subtable_input') {
+      return 'subtable_input';
+    }
+    if (rawRole === 'user_input') {
+      return String(field?.type || '').trim().toLowerCase() === 'file'
+        ? 'attachment'
+        : 'applicant_input';
+    }
+    if (rawRole === 'applicant_input') {
+      return 'applicant_input';
+    }
+    if (!role && String(field?.type || '').trim().toLowerCase() === 'file') {
+      return 'attachment';
+    }
+    return undefined;
+  }
+
+  private async loadBootstrapJob(jobId: string) {
+    try {
+      return await this.prisma.bootstrapJob.findUnique({
+        where: { id: jobId },
+        include: { sources: true, artifacts: true },
+      });
+    } catch (error) {
+      if (!this.isMissingBootstrapArtifactsTableError(error)) {
+        throw error;
+      }
+
+      if (!this.missingBootstrapArtifactsTableLogged) {
+        this.missingBootstrapArtifactsTableLogged = true;
+        this.logger.warn('bootstrap_artifacts table is missing; bootstrap jobs will run without artifact persistence');
+      }
+
+      const job = await this.prisma.bootstrapJob.findUnique({
+        where: { id: jobId },
+        include: { sources: true },
+      });
+      if (!job) {
+        return job;
+      }
+      return {
+        ...job,
+        artifacts: [],
+      };
+    }
+  }
+
+  private isMissingBootstrapArtifactsTableError(error: unknown) {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
+      return false;
+    }
+
+    return error.code === 'P2021'
+      && String((error.meta as Record<string, any> | undefined)?.table || '').includes('bootstrap_artifacts');
+  }
+
+  private getPreferredPageFlowDefinitionSources(bootstrapJob: any): Array<{
+    sourceType: string;
+    sourceContent?: string;
+    metadata?: unknown;
+  }> {
+    const sources = Array.isArray(bootstrapJob.sources) ? bootstrapJob.sources : [];
+    const candidates: Array<{
+      source: {
+        sourceType: string;
+        sourceContent?: string;
+        metadata?: unknown;
+      };
+      definitions: PageFlowDefinition[];
+    }> = sources
+      .filter((source: any) => typeof source?.sourceContent === 'string' && source.sourceContent.trim())
+      .map((source: any) => ({
+        source,
+        definitions: this.resolveDefinitionsForSourceSelection(bootstrapJob, source),
+      }))
+      .filter((item: {
+        source: {
+          sourceType: string;
+          sourceContent?: string;
+          metadata?: unknown;
+        };
+        definitions: PageFlowDefinition[];
+      }) => item.definitions.length > 0);
+
+    if (candidates.length === 0) {
+      return [];
+    }
+
+    const bestScore = Math.max(...candidates.map((item) => this.scorePageFlowSourceCandidate(item.source, item.definitions)));
+    return candidates
+      .filter((item) => this.scorePageFlowSourceCandidate(item.source, item.definitions) === bestScore)
+      .map((item) => item.source);
+  }
+
+  private resolveDefinitionsForSourceSelection(bootstrapJob: any, source: any): PageFlowDefinition[] {
+    if (!source?.sourceContent || typeof source.sourceContent !== 'string') {
+      return [];
+    }
+
+    const compiled = source.sourceType === 'page_source_structured' || source.sourceType === 'page_source_raw'
+      ? this.structuredGuideTools.compileToFlowDefinitions({
+          content: source.sourceContent,
+          connectorBaseUrl: bootstrapJob.oaUrl || null,
+          defaultAccessMode: String(((bootstrapJob.authConfig as Record<string, any> | null) || {}).accessMode || '').toLowerCase() === 'direct_link'
+            ? 'direct_link'
+            : 'text_guide',
+          platformConfig: (source.metadata as Record<string, any> | null) || undefined,
+        })
+      : [];
+
+    return normalizeDefinitionsForBootstrapSourceContext({
+      definitions: compiled.length > 0 ? compiled : parsePageFlowDefinitions(source.sourceContent),
+      source,
+      oaUrl: bootstrapJob?.oaUrl || null,
+      accessMode: String(((bootstrapJob?.authConfig as Record<string, any> | null) || {}).accessMode || '').trim().toLowerCase() || null,
+    });
+  }
+
+  private scorePageFlowSourceCandidate(
+    source: { sourceType?: string },
+    definitions: PageFlowDefinition[],
+  ) {
+    return scoreBootstrapPageFlowSourceCandidate(source, definitions, {
+      hasDirectLinkSubmitCapability: (definition) => this.hasDirectLinkSubmitCapability(definition),
+      hasDirectLinkStatusCapability: (definition) => this.hasDirectLinkStatusCapability(definition),
+    });
+  }
+
+  private async runInlineRuntimeProbeValidation(
+    bootstrapJob: any,
+    process: BusinessProcess,
+    definition: PageFlowDefinition,
+  ) {
+    const runtimeManifest = buildProcessRuntimeManifest({
+      submitPaths: this.resolveInlineProbeSubmitPaths(definition),
+      queryStatusPaths: this.resolveInlineProbeQueryPaths(definition),
+      definition,
+      endpoints: [],
+    });
+    const payload = {
+      tenantId: bootstrapJob.tenantId,
+      userId: bootstrapJob.createdByUserId || undefined,
+      connectorId: bootstrapJob.connectorId || undefined,
+      connectorSeed: bootstrapJob.connectorId
+        ? undefined
+        : {
+            name: bootstrapJob.name || process.processName,
+            identityScope: bootstrapJob.identityScope || 'both',
+            baseUrl: String(bootstrapJob.oaUrl || '').trim(),
+            authType: String(((bootstrapJob.authConfig as Record<string, any> | null) || {}).authType || 'cookie').trim(),
+            authConfig: ((bootstrapJob.authConfig as Record<string, any> | null) || {}),
+          },
+      processCode: process.processCode,
+      processName: process.processName,
+      uiHints: {
+        runtimeManifest,
+        executionModes: toExecutionModesFromRuntimeManifest(runtimeManifest),
+        pageFlowDefinition: definition,
+        source: 'bootstrap_inline_probe',
+      },
+      accessMode: 'page_flow',
+    };
+    const baseUrl = this.resolveInternalBootstrapValidationBaseUrl();
+    try {
+      const response = await axios.post(
+        `${baseUrl}/api/v1/bootstrap/internal/runtime-validate`,
+        payload,
+        {
+          timeout: 300000,
+        },
+      );
+      return response.data as Record<string, any>;
+    } catch (error: any) {
+      const responseData = error?.response?.data;
+      if (responseData && typeof responseData === 'object' && !Array.isArray(responseData)) {
+        const normalized = responseData as Record<string, any>;
+        const reason = String(normalized.reason || normalized.message || '').trim();
+        if (reason) {
+          return {
+            ...normalized,
+            status: String(normalized.status || 'failed').trim() || 'failed',
+            overall: String(normalized.overall || 'failed').trim() || 'failed',
+            reason,
+            failureType: this.normalizeValidationFailureType(normalized.failureType) || 'unknown',
+          };
+        }
+      }
+      const reason = String(error?.message || 'unknown error').trim();
+      const failureType = this.mapRuntimeProbeFailureType({
+        status: 'failed',
+        reason,
+      }) || 'unknown';
+      const processEndpoints = Array.isArray(process.endpoints) && process.endpoints.length > 0
+        ? process.endpoints
+        : [{
+            name: `${process.processName} submit`,
+            category: 'submit',
+            method: isDirectLinkPageFlowDefinition(definition) ? 'URL' : 'RPA',
+            path: `inline://${process.processCode}/submit`,
+          }];
+      return {
+        status: 'failed',
+        overall: 'failed',
+        reason: `Internal page-flow probe failed: ${reason}`,
+        failureType,
+        repairable: REPAIRABLE_FAILURE_TYPES.has(failureType),
+        endpointChecks: processEndpoints.map((endpoint) => ({
+          endpointName: endpoint.name,
+          category: endpoint.category,
+          method: endpoint.method,
+          path: endpoint.path,
+          status: 'failed',
+          checkedWith: 'system_submit_probe',
+          reachable: false,
+          usable: false,
+          failureType,
+          reason,
+        })),
+      };
+    }
+  }
+
+  private async runInlineApiRuntimeProbeValidation(
+    bootstrapJob: any,
+    process: BusinessProcess,
+    baseUrl: string,
+  ) {
+    const payload = {
+      tenantId: bootstrapJob.tenantId,
+      userId: bootstrapJob.createdByUserId || undefined,
+      connectorId: bootstrapJob.connectorId || undefined,
+      connectorSeed: bootstrapJob.connectorId
+        ? undefined
+        : {
+            name: bootstrapJob.name || process.processName,
+            identityScope: bootstrapJob.identityScope || 'both',
+            baseUrl,
+            authType: String(((bootstrapJob.authConfig as Record<string, any> | null) || {}).authType || 'cookie').trim(),
+            authConfig: ((bootstrapJob.authConfig as Record<string, any> | null) || {}),
+            oaType: 'openapi',
+          },
+      processCode: process.processCode,
+      processName: process.processName,
+      uiHints: this.buildInlineApiRuntimeUiHints(process),
+      accessMode: 'api',
+    };
+    const baseRuntimeUrl = this.resolveInternalBootstrapValidationBaseUrl();
+    const response = await axios.post(
+      `${baseRuntimeUrl}/api/v1/bootstrap/internal/runtime-validate`,
+      payload,
+      {
+        timeout: 300000,
+      },
+    );
+    return response.data as Record<string, any>;
+  }
+
+  private buildInlineApiRuntimeUiHints(process: BusinessProcess) {
+    const submitEndpoint = process.endpoints.find((endpoint) => endpoint.category === 'submit');
+    const queryEndpoint = process.endpoints.find((endpoint) =>
+      endpoint.category === 'query' || endpoint.category === 'status_query',
+    );
+    const fields = submitEndpoint
+      ? submitEndpoint.parameters.map((param) => ({
+          key: String(param.name || '').trim(),
+          label: this.sanitizeStructuredGuideLabel(param.description || param.name),
+          type: String(param.type || 'string').trim() || 'string',
+          required: Boolean(param.required),
+          ...(param.defaultValue !== undefined ? { defaultValue: param.defaultValue } : {}),
+          ...(Array.isArray(param.enumValues) && param.enumValues.length > 0
+            ? {
+                options: param.enumValues.map((value) => ({
+                  label: String(value),
+                  value: String(value),
+                })),
+              }
+            : {}),
+          ...(param.description ? { description: param.description } : {}),
+          ...(param.format ? { uiHints: { format: param.format } } : {}),
+        })).filter((field) => field.key)
+      : [];
+
+    const sampleData = submitEndpoint
+      ? Object.fromEntries(
+          submitEndpoint.parameters
+            .map((param) => [String(param.name || '').trim(), this.getTestValue(param)] as const)
+            .filter(([key, value]) => key && value !== undefined),
+        )
+      : {};
+
+    const manualApiTools = process.endpoints
+      .filter((endpoint) => endpoint.method.toUpperCase() !== 'RPA')
+      .map((endpoint) => ({
+        toolName: this.generateToolName(process.processCode, endpoint),
+        toolDescription: `${process.processName} - ${endpoint.description || endpoint.name}`,
+        apiEndpoint: endpoint.path,
+        httpMethod: endpoint.method,
+        headers: {},
+        bodyTemplate: endpoint.bodyTemplate ?? this.buildInlineApiBodyTemplate(endpoint),
+        paramMapping: Object.fromEntries(
+          (endpoint.parameters || []).map((param) => [param.name, param.name]),
+        ),
+        responseMapping: endpoint.responseMapping || {
+          success: 'success',
+          data: 'data',
+          message: 'message',
+        },
+        category: endpoint.category === 'status_query' ? 'query' : endpoint.category,
+        flowCode: process.processCode,
+      }));
+
+    const definition = {
+      processCode: process.processCode,
+      processName: process.processName,
+      category: process.category,
+      description: process.description,
+      fields,
+      metadata: {
+        manualApi: {
+          tools: manualApiTools,
+        },
+        textTemplate: {
+          sampleData,
+        },
+      },
+    };
+    const runtimeManifest = buildProcessRuntimeManifest({
+      submitPaths: submitEndpoint ? ['api'] : [],
+      queryStatusPaths: queryEndpoint ? ['api'] : [],
+      definition,
+      endpoints: process.endpoints.map((endpoint) => ({
+        path: endpoint.path,
+        method: endpoint.method,
+        category: endpoint.category === 'status_query' ? 'query' : endpoint.category,
+      })),
+    });
+
+    return {
+      runtimeManifest,
+      executionModes: toExecutionModesFromRuntimeManifest(runtimeManifest),
+      pageFlowDefinition: definition,
+      endpoints: process.endpoints.map((endpoint) => ({
+        path: endpoint.path,
+        method: endpoint.method,
+        category: endpoint.category,
+      })),
+      source: 'bootstrap_inline_api_probe',
+    };
+  }
+
+  private buildInlineApiBodyTemplate(endpoint: Endpoint) {
+    const method = String(endpoint.method || '').trim().toUpperCase();
+    if (!['POST', 'PUT', 'PATCH'].includes(method)) {
+      return null;
+    }
+    const bodyKeys = (endpoint.parameters || [])
+      .filter((param) => param.in === 'body')
+      .map((param) => String(param.name || '').trim())
+      .filter(Boolean);
+    if (bodyKeys.length === 0) {
+      return null;
+    }
+    return Object.fromEntries(bodyKeys.map((key) => [key, `{{${key}}}`]));
+  }
+
+  private resolveInternalBootstrapValidationBaseUrl() {
+    const configured = [
+      process.env.INTERNAL_API_BASE_URL,
+      process.env.PUBLIC_API_BASE_URL,
+      process.env.API_BASE_URL,
+    ]
+      .map((value) => String(value || '').trim().replace(/\/+$/, ''))
+      .find(Boolean);
+    if (configured) {
+      return configured;
+    }
+    const port = String(process.env.API_PORT || '3001').trim() || '3001';
+    return `http://127.0.0.1:${port}`;
+  }
+
+  private resolveInlineProbeSubmitPaths(definition: PageFlowDefinition) {
+    if (this.isDirectLinkDefinition(definition)) {
+      return this.hasDirectLinkSubmitCapability(definition) ? ['url'] : [];
+    }
+    return definition.actions?.submit ? ['vision'] : [];
+  }
+
+  private resolveInlineProbeQueryPaths(definition: PageFlowDefinition) {
+    if (this.isDirectLinkDefinition(definition)) {
+      return this.hasDirectLinkStatusCapability(definition) ? ['url'] : [];
+    }
+    return definition.actions?.queryStatus ? ['vision'] : [];
+  }
+
+  private buildProcessesFromPageFlowDefinitions(definitions: PageFlowDefinition[]): BusinessProcess[] {
     return definitions.map((definition) => {
       const endpoints: Endpoint[] = [];
       const fields = definition.fields || [];
@@ -3856,13 +5533,13 @@ ${JSON.stringify(forms, null, 2)}
       if (hasRpaSubmit || hasNetworkSubmit) {
         endpoints.push({
           name: `${definition.processName} submit`,
-          method: 'RPA',
+          method: hasNetworkSubmit ? 'URL' : 'RPA',
           path: hasNetworkSubmit
             ? `url://${definition.processCode}/submit`
             : `rpa://${definition.processCode}/submit`,
           description: definition.description || `${definition.processName} submit flow`,
           category: 'submit',
-          parameters: fields.map((field: NonNullable<RpaFlowDefinition['fields']>[number]) => ({
+          parameters: fields.map((field: NonNullable<PageFlowDefinition['fields']>[number]) => ({
             name: field.key,
             type: field.type || 'string',
             required: !!field.required,
@@ -3886,7 +5563,7 @@ ${JSON.stringify(forms, null, 2)}
       if (hasRpaStatus || hasNetworkStatus) {
         endpoints.push({
           name: `${definition.processName} status query`,
-          method: 'RPA',
+          method: hasNetworkStatus ? 'URL' : 'RPA',
           path: hasNetworkStatus
             ? `url://${definition.processCode}/status`
             : `rpa://${definition.processCode}/status`,
@@ -3916,33 +5593,17 @@ ${JSON.stringify(forms, null, 2)}
         processName: definition.processName,
         processCode: definition.processCode,
         category: definition.category || (isDirectLink ? 'direct_link' : 'rpa'),
-        description: definition.description || `${definition.processName} ${isDirectLink ? 'URL flow' : 'RPA flow'}`,
+        description: definition.description || `${definition.processName} ${isDirectLink ? 'URL flow' : 'Text-guide flow'}`,
         endpoints,
       };
     });
   }
 
-  private isDirectLinkDefinition(definition?: RpaFlowDefinition | null) {
-    if (!definition || typeof definition !== 'object') {
-      return false;
-    }
-
-    const metadata = (definition as Record<string, any>).metadata;
-    const accessMode = String(
-      (definition as Record<string, any>).accessMode
-      || (metadata && typeof metadata === 'object' ? metadata.accessMode : '')
-      || '',
-    ).trim().toLowerCase();
-    const sourceType = String(
-      (definition as Record<string, any>).sourceType
-      || (metadata && typeof metadata === 'object' ? metadata.sourceType : '')
-      || '',
-    ).trim().toLowerCase();
-
-    return accessMode === 'direct_link' || sourceType === 'direct_link';
+  private isDirectLinkDefinition(definition?: PageFlowDefinition | null): boolean {
+    return isDirectLinkPageFlowDefinition(definition);
   }
 
-  private hasDirectLinkSubmitCapability(definition?: RpaFlowDefinition | null) {
+  private hasDirectLinkSubmitCapability(definition?: PageFlowDefinition | null) {
     if (!this.isDirectLinkDefinition(definition)) {
       return false;
     }
@@ -3951,7 +5612,7 @@ ${JSON.stringify(forms, null, 2)}
     return this.hasNetworkRequest(runtime.networkSubmit) || this.hasCaptureFormSubmitStep(runtime);
   }
 
-  private hasDirectLinkStatusCapability(definition?: RpaFlowDefinition | null) {
+  private hasDirectLinkStatusCapability(definition?: PageFlowDefinition | null) {
     if (!this.isDirectLinkDefinition(definition)) {
       return false;
     }
@@ -4014,11 +5675,11 @@ ${JSON.stringify(forms, null, 2)}
 
   private inferBootstrapExecutionAuthConfig(input: {
     bootstrapJob: any;
-    rpaDefinitions: RpaFlowDefinition[];
+    pageFlowDefinitions: PageFlowDefinition[];
     resolvedBaseUrl: string;
   }) {
     const baseAuthConfig = this.asPlainObject(input.bootstrapJob?.authConfig);
-    const directLinkDefinitions = input.rpaDefinitions.filter((definition) => this.isDirectLinkDefinition(definition));
+    const directLinkDefinitions = input.pageFlowDefinitions.filter((definition) => this.isDirectLinkDefinition(definition));
 
     if (directLinkDefinitions.length === 0) {
       return baseAuthConfig;
@@ -4079,14 +5740,121 @@ ${JSON.stringify(forms, null, 2)}
     };
   }
 
-  private hasNetworkRequest(value: unknown) {
-    return Boolean(
-      value
-      && typeof value === 'object'
-      && !Array.isArray(value)
-      && typeof (value as Record<string, any>).url === 'string'
-      && (value as Record<string, any>).url.trim(),
+  private async provisionAuthPendingConnectorIfNeeded(input: {
+    bootstrapJob: any;
+    processes: BusinessProcess[];
+    validationSummary: ValidationSummary;
+  }) {
+    const validationResults = Array.isArray(input.validationSummary.validationResults)
+      ? input.validationSummary.validationResults
+      : [];
+    if (validationResults.length === 0 || input.validationSummary.passedCount > 0) {
+      return null;
+    }
+
+    const allBlockedByAuth = validationResults.every((result) => this.isAuthBlockedValidationResult(result));
+    if (!allBlockedByAuth) {
+      return null;
+    }
+
+    if (input.bootstrapJob.connectorId) {
+      return String(input.bootstrapJob.connectorId).trim() || null;
+    }
+
+    const pageFlowDefinitions = this.getPageFlowDefinitions(input.bootstrapJob);
+    const baseUrl = this.resolveBaseUrl(input.bootstrapJob);
+    if (!baseUrl) {
+      return null;
+    }
+
+    const hasPageFlowDefinitions = pageFlowDefinitions.length > 0;
+    const hasApiEndpoints = input.processes.some((process) =>
+      process.endpoints.some((endpoint) => endpoint.method.toUpperCase() !== 'RPA'),
     );
+    const connectorOaType = hasApiEndpoints && hasPageFlowDefinitions
+      ? 'hybrid'
+      : hasPageFlowDefinitions
+        ? 'form-page'
+        : 'openapi';
+    const authConfig = this.inferBootstrapExecutionAuthConfig({
+      bootstrapJob: input.bootstrapJob,
+      pageFlowDefinitions,
+      resolvedBaseUrl: baseUrl,
+    });
+    const authType = authConfig.authType || (hasPageFlowDefinitions ? 'cookie' : 'apikey');
+    const { publicConfig, secretFields } = this.splitAuthConfig(authConfig);
+    const connectorName = String(input.bootstrapJob.name || `OA-${input.bootstrapJob.id.substring(0, 8)}`).trim();
+
+    return this.prisma.$transaction(async (tx) => {
+      const connector = await tx.connector.upsert({
+        where: {
+          tenantId_name: {
+            tenantId: input.bootstrapJob.tenantId,
+            name: connectorName,
+          },
+        },
+        create: {
+          tenantId: input.bootstrapJob.tenantId,
+          name: connectorName,
+          identityScope: input.bootstrapJob.identityScope || 'both',
+          oaType: connectorOaType,
+          baseUrl,
+          authType,
+          authConfig: publicConfig,
+          oclLevel: 'OCL0',
+          status: 'inactive',
+        },
+        update: {
+          identityScope: input.bootstrapJob.identityScope || 'both',
+          oaType: connectorOaType,
+          baseUrl,
+          authType,
+          authConfig: publicConfig,
+          oclLevel: 'OCL0',
+          status: 'inactive',
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      if (secretFields) {
+        await tx.connectorSecretRef.upsert({
+          where: { connectorId: connector.id },
+          create: {
+            tenantId: input.bootstrapJob.tenantId,
+            connectorId: connector.id,
+            secretProvider: 'env',
+            secretPath: `BOOTSTRAP_SECRET_${connector.id.replace(/-/g, '_').toUpperCase()}`,
+          },
+          update: {
+            secretProvider: 'env',
+            secretPath: `BOOTSTRAP_SECRET_${connector.id.replace(/-/g, '_').toUpperCase()}`,
+          },
+        });
+        const envKey = `BOOTSTRAP_SECRET_${connector.id.replace(/-/g, '_').toUpperCase()}`;
+        process.env[envKey] = JSON.stringify(secretFields);
+      }
+
+      return connector.id;
+    });
+  }
+
+  private isAuthBlockedValidationResult(result: ProcessValidationResult) {
+    if (result.overall === 'passed') {
+      return false;
+    }
+
+    if (result.failureType === 'auth_failed') {
+      return true;
+    }
+
+    const reason = String(result.reason || '').trim();
+    return /认证|登录态|会话|cookie|token|unauthori|forbidden|401|403/i.test(reason);
+  }
+
+  private hasNetworkRequest(value: unknown) {
+    return hasPageFlowNetworkRequest(value);
   }
 
   private sanitizeRepairedProcess(
@@ -4213,6 +5981,47 @@ ${JSON.stringify(forms, null, 2)}
         statusCode: check.statusCode ?? null,
       })),
       error: validation.submit?.error || null,
+    };
+  }
+
+  private buildRepairValidationContext(validation: ProcessValidationResult) {
+    const endpointChecks = Array.isArray(validation.endpointChecks)
+      ? validation.endpointChecks.map((check) => ({
+          endpointName: check.endpointName,
+          category: check.category,
+          method: check.method,
+          path: check.path,
+          status: check.status,
+          reachable: check.reachable,
+          usable: check.usable,
+          failureType: check.failureType || null,
+          reason: check.reason || null,
+        }))
+      : [];
+
+    return {
+      processCode: validation.processCode,
+      overall: validation.overall,
+      failureType: validation.failureType || 'unknown',
+      repairable: validation.repairable ?? false,
+      reason: validation.reason || null,
+      submit: validation.submit
+        ? {
+            success: validation.submit.success ?? null,
+            submissionId: validation.submit.submissionId ?? null,
+            errorMessage: validation.submit.errorMessage ?? validation.submit.error ?? null,
+            statusCode: validation.submit.statusCode ?? null,
+          }
+        : null,
+      query: validation.query
+        ? {
+            success: validation.query.success ?? null,
+            statusFound: validation.query.statusFound ?? null,
+            failureType: validation.query.failureType ?? null,
+            reason: validation.query.reason ?? null,
+          }
+        : null,
+      endpointChecks,
     };
   }
 
@@ -4433,7 +6242,7 @@ ${JSON.stringify(forms, null, 2)}
   private resolveBaseUrl(bootstrapJob: any): string {
     const authConfig = (bootstrapJob.authConfig as Record<string, any> | null) || {};
     const platformConfig = (authConfig.platformConfig as Record<string, any> | null) || {};
-    const rpaDefinitions = this.getRpaDefinitions(bootstrapJob);
+    const pageFlowDefinitions = this.getPageFlowDefinitions(bootstrapJob);
 
     const tryOrigin = (value: unknown): string | null => {
       const raw = String(value || '').trim();
@@ -4447,7 +6256,7 @@ ${JSON.stringify(forms, null, 2)}
     };
 
     const tryActionStepOrigin = (): string | null => {
-      for (const definition of rpaDefinitions) {
+      for (const definition of pageFlowDefinitions) {
         const submitSteps = Array.isArray(definition?.actions?.submit?.steps)
           ? definition.actions.submit.steps
           : [];
@@ -4470,7 +6279,7 @@ ${JSON.stringify(forms, null, 2)}
     };
 
     const tryRuntimeOrigin = (): string | null => {
-      for (const definition of rpaDefinitions) {
+      for (const definition of pageFlowDefinitions) {
         const runtime = (definition?.runtime as Record<string, any> | null) || {};
         const networkSubmit = (runtime.networkSubmit as Record<string, any> | null) || {};
         const networkStatus = (runtime.networkStatus as Record<string, any> | null) || {};
@@ -4486,7 +6295,7 @@ ${JSON.stringify(forms, null, 2)}
     };
 
     const tryPlatformOrigin = (): string | null => {
-      for (const definition of rpaDefinitions) {
+      for (const definition of pageFlowDefinitions) {
         const platform = (definition?.platform as Record<string, any> | null) || {};
         const portalSsoBridge = (platform.portalSsoBridge as Record<string, any> | null) || {};
 
@@ -4555,7 +6364,7 @@ ${JSON.stringify(forms, null, 2)}
   }
 
   private resolveDirectLinkPortalUrl(
-    definitions: RpaFlowDefinition[],
+    definitions: PageFlowDefinition[],
     platformConfig: Record<string, any>,
   ) {
     const candidates = [
@@ -4574,7 +6383,7 @@ ${JSON.stringify(forms, null, 2)}
   }
 
   private resolveDirectLinkBusinessBaseUrl(
-    definitions: RpaFlowDefinition[],
+    definitions: PageFlowDefinition[],
     platformConfig: Record<string, any>,
     resolvedBaseUrl: string,
   ) {
@@ -4611,7 +6420,7 @@ ${JSON.stringify(forms, null, 2)}
   }
 
   private resolveDirectLinkTargetBaseUrl(
-    definitions: RpaFlowDefinition[],
+    definitions: PageFlowDefinition[],
     platformConfig: Record<string, any>,
     businessBaseUrl?: string,
   ) {

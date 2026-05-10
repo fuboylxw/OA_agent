@@ -25,7 +25,7 @@ describe('DeliveryCapabilityRouter', () => {
           submit: ['api', 'rpa'],
           queryStatus: ['api'],
         },
-        rpaDefinition: {
+        pageFlowDefinition: {
           processCode: 'leave_apply',
           processName: '请假申请',
           platform: {
@@ -95,7 +95,7 @@ describe('DeliveryCapabilityRouter', () => {
       rules: null,
       permissions: null,
       uiHints: {
-        rpaDefinition: {
+        pageFlowDefinition: {
           processCode: 'expense_submit',
           processName: '费用报销',
           actions: {
@@ -148,7 +148,7 @@ describe('DeliveryCapabilityRouter', () => {
       rules: null,
       permissions: null,
       uiHints: {
-        rpaDefinition: {
+        pageFlowDefinition: {
           processCode: 'leave_apply_vision',
           processName: '璇峰亣鐢宠-瑙嗚璺緞',
           platform: {
@@ -203,7 +203,7 @@ describe('DeliveryCapabilityRouter', () => {
       rules: null,
       permissions: null,
       uiHints: {
-        rpaDefinition: {
+        pageFlowDefinition: {
           processCode: 'leave_apply_url_network',
           processName: '请假申请-URL网络模式',
           accessMode: 'direct_link',
@@ -282,7 +282,7 @@ describe('DeliveryCapabilityRouter', () => {
           submit: ['rpa'],
           queryStatus: ['rpa'],
         },
-        rpaDefinition: {
+        pageFlowDefinition: {
           processCode: 'manifest_first_flow',
           processName: 'Manifest First Flow',
           actions: {

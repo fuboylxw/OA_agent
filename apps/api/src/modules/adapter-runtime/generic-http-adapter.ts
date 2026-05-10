@@ -198,7 +198,9 @@ export class GenericHttpAdapter implements OAAdapter, AdapterLifecycle {
         ...request.formData,
         attachments: this.serializeAttachments(request.attachments),
       }, endpoint.paramMapping);
-      const response = await this.executeEndpoint(endpoint, this.normalizeMappedParams(mappedParams));
+      const normalizedParams = this.normalizeMappedParams(mappedParams);
+      const apiPath = this.interpolatePath(endpoint.apiEndpoint, normalizedParams);
+      const response = await this.executeEndpoint({ ...endpoint, apiEndpoint: apiPath }, normalizedParams);
       const mapped = this.applyResponseMapping(response, endpoint.responseMapping);
 
       return {

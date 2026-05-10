@@ -48,11 +48,11 @@ export class CreateBootstrapJobDto {
   @ApiProperty({
     required: false,
     description: '内部兼容模式',
-    enum: ['api_only', 'rpa_only', 'hybrid'],
+    enum: ['api_only', 'page_flow_only', 'hybrid'],
     default: 'api_only',
   })
   @IsOptional()
-  @IsIn(['api_only', 'rpa_only', 'hybrid'])
+  @IsIn(['api_only', 'page_flow_only', 'hybrid'])
   bootstrapMode?: string;
 
   @ApiProperty({
@@ -82,7 +82,7 @@ export class CreateBootstrapJobDto {
   })
   @IsOptional()
   @IsString()
-  rpaFlowContent?: string;
+  pageFlowContent?: string;
 
   @ApiProperty({
     required: false,
@@ -91,7 +91,7 @@ export class CreateBootstrapJobDto {
   })
   @IsOptional()
   @IsIn(['manual', 'recording', 'bundle', 'direct_link', 'text_guide'])
-  rpaSourceType?: string;
+  pageFlowSourceType?: string;
 
   @ApiProperty({ required: false, description: '页面接入运行配置' })
   @IsOptional()

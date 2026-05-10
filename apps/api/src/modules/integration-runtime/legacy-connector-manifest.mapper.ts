@@ -5,7 +5,10 @@ import {
   type ProviderManifest,
   type RouteKind,
 } from './types';
-import { getProcessRuntimePaths } from '@uniflow/shared-types';
+import {
+  getProcessRuntimePaths,
+  resolvePublishedAccessMode,
+} from '@uniflow/shared-types';
 
 const DEFAULT_CAPABILITIES = ['submit', 'queryStatus'] as const;
 
@@ -33,6 +36,7 @@ export class LegacyConnectorManifestMapper {
     if (capability.supportsRealtimePerm) capabilities.add('permission.check');
 
     const routes = this.buildRoutes({
+      authConfig: connector.authConfig,
       bootstrapMode: connector.bootstrapMode,
       runtimeManifest: connector.runtimeManifest,
       uiHints: connector.uiHints,
@@ -80,6 +84,7 @@ export class LegacyConnectorManifestMapper {
   }
 
   private buildRoutes(input: {
+    authConfig?: Record<string, any> | null;
     bootstrapMode?: string | null;
     runtimeManifest?: Record<string, any> | null;
     uiHints?: Record<string, any> | null;
@@ -97,7 +102,39 @@ export class LegacyConnectorManifestMapper {
       };
     }
 
-    if (input.bootstrapMode === 'rpa_only') {
+    const resolvedAccessMode = resolvePublishedAccessMode({
+      uiHints: input.uiHints,
+      authConfig: input.authConfig,
+    });
+    if (resolvedAccessMode === 'direct_link') {
+      return {
+        submit: ['url'],
+        queryStatus: ['url'],
+      };
+    }
+
+    if (resolvedAccessMode === 'text_guide') {
+      return {
+        submit: ['vision'],
+        queryStatus: ['vision'],
+      };
+    }
+
+    if (resolvedAccessMode === 'hybrid') {
+      return {
+        submit: ['api', 'vision'],
+        queryStatus: ['api'],
+      };
+    }
+
+    if (resolvedAccessMode === 'backend_api') {
+      return {
+        submit: ['api'],
+        queryStatus: ['api'],
+      };
+    }
+
+    if (input.bootstrapMode === 'page_flow_only') {
       return {
         submit: ['vision'],
         queryStatus: ['vision'],

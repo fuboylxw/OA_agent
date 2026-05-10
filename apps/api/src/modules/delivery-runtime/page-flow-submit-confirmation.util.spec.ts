@@ -1,8 +1,8 @@
-import { confirmRpaSubmit, normalizeExternalSubmissionId } from './rpa-submit-confirmation.util';
+import { confirmPageFlowSubmit, normalizeExternalSubmissionId } from './page-flow-submit-confirmation.util';
 
-describe('rpa-submit-confirmation.util', () => {
+describe('page-flow-submit-confirmation.util', () => {
   it('confirms submit when a real submission id is extracted', () => {
-    const result = confirmRpaSubmit({
+    const result = confirmPageFlowSubmit({
       actionDefinition: {
         steps: [],
       },
@@ -33,7 +33,7 @@ describe('rpa-submit-confirmation.util', () => {
   });
 
   it('rejects draft/save-only signals even if successAssert text is present', () => {
-    const result = confirmRpaSubmit({
+    const result = confirmPageFlowSubmit({
       actionDefinition: {
         steps: [],
         successAssert: {

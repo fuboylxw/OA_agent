@@ -13,6 +13,7 @@ import { AuditService } from '../audit/audit.service';
 import { RuleService } from '../rule/rule.service';
 import { PermissionService } from '../permission/permission.service';
 import { ProcessLibraryService } from '../process-library/process-library.service';
+import { ProcessToolRegistryService } from '../process-library/process-tool-registry.service';
 import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
 import { ChatSessionProcessService } from '../common/chat-session-process.service';
 import { AttachmentService } from '../attachment/attachment.service';
@@ -106,6 +107,9 @@ describe('SubmissionService Integration', () => {
 
 
   const mockProcessLibraryService = {};
+  const mockProcessToolRegistryService = {
+    learnCallableProjectionFromExecution: jest.fn().mockResolvedValue(null),
+  };
   const mockAdapterRuntimeService = {
     createAdapterForConnector: jest.fn(),
   };
@@ -144,6 +148,7 @@ describe('SubmissionService Integration', () => {
 
         { provide: PermissionService, useValue: mockPermissionService },
         { provide: ProcessLibraryService, useValue: mockProcessLibraryService },
+        { provide: ProcessToolRegistryService, useValue: mockProcessToolRegistryService },
         { provide: AdapterRuntimeService, useValue: mockAdapterRuntimeService },
         { provide: DeliveryOrchestratorService, useValue: mockDeliveryOrchestratorService },
         { provide: ChatSessionProcessService, useValue: mockChatSessionProcessService },

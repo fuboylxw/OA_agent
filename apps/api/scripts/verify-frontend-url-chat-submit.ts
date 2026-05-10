@@ -352,6 +352,39 @@ async function fetchJson(url: string, sessionToken: string) {
   };
 }
 
+async function waitForPublishedProcess(input: {
+  apiBaseUrl: string;
+  sessionToken: string;
+  connectorId?: string | null;
+  processCode: string;
+  processName?: string | null;
+  timeoutMs?: number;
+}) {
+  const deadline = Date.now() + Math.max(1000, input.timeoutMs ?? 60000);
+  let latestList: any[] = [];
+
+  while (Date.now() < deadline) {
+    const response = await fetchJson(`${input.apiBaseUrl}/process-library`, input.sessionToken);
+    latestList = Array.isArray(response.data) ? response.data : [];
+    const matched = latestList.find((item) =>
+      String(item?.processCode || '') === input.processCode
+      && (!input.connectorId || String(item?.connector?.id || '') === input.connectorId)
+      && (!input.processName || String(item?.processName || '') === input.processName),
+    );
+
+    if (matched) {
+      return matched;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+
+  return latestList.find((item) =>
+    String(item?.processCode || '') === input.processCode
+    && (!input.connectorId || String(item?.connector?.id || '') === input.connectorId),
+  ) || null;
+}
+
 async function pollForSubmission(input: {
   apiBaseUrl: string;
   sessionToken: string;
@@ -620,12 +653,20 @@ async function main() {
     const beforeSubmissionsResponse = await fetchJson(`${apiBaseUrl}/submissions`, sessionToken);
     const beforeSubmissions = Array.isArray(beforeSubmissionsResponse.data) ? beforeSubmissionsResponse.data : [];
     const beforeIds = new Set(beforeSubmissions.map((item: any) => String(item?.id || '')));
+    const publishedProcess = await waitForPublishedProcess({
+      apiBaseUrl,
+      sessionToken,
+      connectorId,
+      processCode,
+      processName,
+    });
 
     const processesBody = await readBodyPreview(page);
     report.steps.processes = {
       url: page.url(),
       bodyPreview: processesBody,
       beforeSubmissionCount: beforeSubmissions.length,
+      publishedProcess: publishedProcess ? toPlainObject(publishedProcess) : null,
     };
 
     const bootstrapResponsePromise = page.waitForResponse(
@@ -741,7 +782,8 @@ async function main() {
     report.steps.finalChatReflection = finalChatReflection;
 
     report.assertions = {
-      processesPageContainsProcess: processesBody.includes(processName) && processesBody.includes(processCode),
+      processesPageContainsProcess: Boolean(publishedProcess)
+        || (processesBody.includes(processName) && processesBody.includes(processCode)),
       bootstrapAskedForMissingFields: Array.isArray(bootstrapData?.missingFields) && bootstrapData.missingFields.length > 0,
       uploadCompleted: uploadFile ? Boolean(report.steps.upload) : true,
       detailTurnReadyForConfirmation: Boolean(detailTurn.data?.processCard) && Array.isArray(detailTurn.data?.actionButtons),

@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import axios, { type AxiosResponse } from 'axios';
 import { createPrivateKey, randomBytes, sign as cryptoSign } from 'crypto';
 import { sm2 } from 'sm-crypto';
-import type { RpaFlowDefinition } from '@uniflow/shared-types';
+import type { PageFlowDefinition } from '@uniflow/shared-types';
 import { PrismaService } from '../common/prisma.service';
 import { encryptAuthBindingPayload } from '../auth-binding/auth-binding-crypto';
 
@@ -60,7 +60,7 @@ export class OaBackendLoginService {
     authType: string;
     authConfig: Record<string, any>;
     authScope?: RuntimeAuthScope;
-    flow?: RpaFlowDefinition;
+    flow?: PageFlowDefinition;
   }): Promise<{ authConfig: Record<string, any> } | null> {
     const config = this.readBackendLoginConfig(input.authConfig);
     if (!config?.enabled) {
@@ -262,7 +262,7 @@ export class OaBackendLoginService {
     config: OaBackendLoginConfig,
     response: AxiosResponse<any>,
     baseAuthConfig: Record<string, any>,
-    flow?: RpaFlowDefinition,
+    flow?: PageFlowDefinition,
   ) {
     const cookieOrigin = this.resolveCookieOrigin(config, baseAuthConfig, flow);
     const storageState = this.extractStorageState(config, response);
@@ -363,7 +363,7 @@ export class OaBackendLoginService {
   private resolveCookieOrigin(
     config: OaBackendLoginConfig,
     authConfig: Record<string, any>,
-    flow?: RpaFlowDefinition,
+    flow?: PageFlowDefinition,
   ) {
     const candidates = [
       config.cookieOrigin,

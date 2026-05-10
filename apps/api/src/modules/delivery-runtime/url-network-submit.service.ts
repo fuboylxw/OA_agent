@@ -1,12 +1,12 @@
-import axios, { type AxiosInstance, type AxiosRequestConfig } from 'axios';
+import axios, { type AxiosInstance, type AxiosRequestConfig, type AxiosResponse } from 'axios';
 import { Injectable, Optional } from '@nestjs/common';
 import { sanitizeStructuredData } from '@uniflow/agent-kernel';
 import { ChoiceRequestPatchInferenceEngine } from '@uniflow/compat-engine';
 import type {
-  RpaFieldBinding,
-  RpaFieldRequestPatch,
-  RpaNetworkMappingRule,
-  RpaNetworkRequestDefinition,
+  PageFieldBinding,
+  PageFieldRequestPatch,
+  PageNetworkMappingRule,
+  PageNetworkRequestDefinition,
 } from '@uniflow/shared-types';
 import type { StatusResult, SubmitResult } from '@uniflow/oa-adapters';
 import { BrowserTaskRuntime } from '../browser-runtime/browser-task-runtime';
@@ -54,6 +54,74 @@ interface PreflightResult {
   snapshots?: Array<{ snapshotId: string; title?: string; url?: string }>;
 }
 
+export interface UrlNetworkFailureDiagnostics {
+  mode: 'url-network';
+  action: 'submit' | 'queryStatus';
+  connectorId: string;
+  flowCode: string;
+  jumpUrl?: string;
+  ticketIssued: boolean;
+  deliveryPath: 'url';
+  errorMessage: string;
+  preflight?: {
+    extractedValues: Record<string, any>;
+    session?: PreflightResult['session'];
+    snapshots?: PreflightResult['snapshots'];
+  };
+}
+
+export class UrlNetworkExecutionError extends Error {
+  constructor(
+    message: string,
+    readonly diagnostics: UrlNetworkFailureDiagnostics,
+    readonly artifactRefs: Array<{ id: string; kind: 'page_snapshot'; summary: string }> = [],
+  ) {
+    super(message);
+    this.name = 'UrlNetworkExecutionError';
+  }
+}
+
+interface BuiltNetworkRequestCandidate {
+  request: AxiosRequestConfig;
+  responseDefinition: PageNetworkRequestDefinition;
+  preflightValues: Record<string, any>;
+  candidateIndex: number;
+  candidateScore?: number;
+  candidateTerminalLike?: boolean;
+}
+
+interface UrlNetworkResponseMetadata {
+  success?: any;
+  submissionId?: string;
+  status?: string;
+  message?: string;
+}
+
+interface ExecutedNetworkRequestCandidate {
+  request: AxiosRequestConfig;
+  response: AxiosResponse;
+  responseDefinition: PageNetworkRequestDefinition;
+  responseMetadata: UrlNetworkResponseMetadata;
+  success: boolean;
+  businessRecordSignals: string[];
+  businessRecordIds: string[];
+  candidateIndex: number;
+  candidateScore?: number;
+  candidateTerminalLike?: boolean;
+  attempted: Array<{
+    candidateIndex: number;
+    url?: string;
+    method?: string;
+    status?: number;
+    success: boolean;
+    hasBusinessSignal: boolean;
+    submissionId?: string;
+    message?: string;
+    terminalLike?: boolean;
+    score?: number;
+  }>;
+}
+
 @Injectable()
 export class UrlNetworkSubmitService {
   private readonly client: AxiosInstance;
@@ -87,46 +155,64 @@ export class UrlNetworkSubmitService {
     }
 
     const preflight = await this.runPreflight(input);
-    const requestContext = this.buildRequestContext(input, preflight.extractedValues);
-    const request = await this.buildHttpRequest(requestDef, requestContext, input.context);
-    const response = await this.client.request(request);
-    const responseBody = response.data;
-    const responseMetadata = this.mapResponse(requestDef, responseBody);
-    const success = this.resolveSuccess(input.action, requestDef, response.status, responseMetadata);
+    let execution: ExecutedNetworkRequestCandidate;
+    try {
+      const candidates = await this.buildRequestCandidates(input, requestDef, preflight.extractedValues);
+      execution = await this.executeRequestCandidates(input, candidates);
+    } catch (error: any) {
+      const message = error?.message || `URL network ${input.action} execution failed`;
+      const artifactRefs = this.toArtifactRefs(preflight.snapshots);
+      const diagnostics = this.buildFailureDiagnostics(input, message, preflight);
+      throw new UrlNetworkExecutionError(message, diagnostics, artifactRefs);
+    }
+    const responseBody = execution.response.data;
+    const responseMetadata = execution.responseMetadata;
+    const success = execution.success;
     const summary = this.resolveSummary(input, success, responseMetadata.message);
     const artifactRefs = this.toArtifactRefs(preflight.snapshots);
-    const metadata = sanitizeStructuredData({
+    const metadata = {
+      ...sanitizeStructuredData({
       mode: 'url-network',
       action: input.action,
-      completionKind: requestDef?.completionKind || 'submitted',
+      completionKind: execution.responseDefinition?.completionKind || requestDef?.completionKind || 'submitted',
       connectorId: input.connectorId,
       flowCode: input.processCode,
       jumpUrl: input.context.ticket.jumpUrl,
       request: {
-        method: request.method,
-        url: request.url,
-        completionKind: requestDef?.completionKind || 'submitted',
-        query: request.params,
-        headers: this.maskHeaders(request.headers),
-        body: this.maskBody(request.data),
+        method: execution.request.method,
+        url: execution.request.url,
+        completionKind: execution.responseDefinition?.completionKind || requestDef?.completionKind || 'submitted',
+        query: execution.request.params,
+        headers: this.maskHeaders(execution.request.headers),
+        body: this.maskBody(execution.request.data),
       },
       response: {
-        status: response.status,
+        status: execution.response.status,
         data: responseBody,
       },
-      preflight: {
-        extractedValues: preflight.extractedValues,
-        session: preflight.session,
+      businessRecordSignals: execution.businessRecordSignals,
+      businessRecordIds: execution.businessRecordIds,
+      candidateSelection: {
+        candidateIndex: execution.candidateIndex,
+        candidateScore: execution.candidateScore,
+        candidateTerminalLike: execution.candidateTerminalLike,
+        attemptedCount: execution.attempted.length,
+        attempts: execution.attempted,
       },
       deliveryPath: 'url',
-    });
+      }),
+      preflight: {
+        extractedValues: this.sanitizePreflightValues(preflight.extractedValues),
+        session: sanitizeStructuredData(preflight.session),
+      },
+    };
 
     if (input.action === 'submit') {
       return {
         submitResult: {
           success,
           submissionId: responseMetadata.submissionId,
-          errorMessage: success ? undefined : (responseMetadata.message || `URL network submit failed with HTTP ${response.status}`),
+          errorMessage: success ? undefined : (responseMetadata.message || `URL network submit failed with HTTP ${execution.response.status}`),
           metadata,
         } satisfies SubmitResult,
         artifactRefs,
@@ -142,14 +228,197 @@ export class UrlNetworkSubmitService {
         statusDetail: success
           ? metadata
           : {
-              ...metadata,
-              error: responseMetadata.message || `URL network status failed with HTTP ${response.status}`,
+            ...metadata,
+              error: responseMetadata.message || `URL network status failed with HTTP ${execution.response.status}`,
             },
         timeline: [],
       } satisfies StatusResult,
       artifactRefs,
       summary,
     };
+  }
+
+  private async buildRequestCandidates(
+    input: UrlNetworkExecutionInput,
+    requestDef: PageNetworkRequestDefinition,
+    preflightValues: Record<string, any>,
+  ): Promise<BuiltNetworkRequestCandidate[]> {
+    if (input.action !== 'submit') {
+      const requestContext = this.buildRequestContext(input, preflightValues);
+      return [{
+        request: await this.buildHttpRequest(requestDef, requestContext, input.context),
+        responseDefinition: requestDef,
+        preflightValues,
+        candidateIndex: 0,
+      }];
+    }
+
+    const capturedCandidates = this.normalizeCapturedSubmitCandidates(preflightValues);
+    const candidateDefinitions = capturedCandidates.length > 0
+      ? capturedCandidates.map((candidate, index) => ({
+          preflightValues: this.withCapturedSubmitCandidate(preflightValues, candidate),
+          candidateIndex: index,
+          candidateScore: typeof candidate.score === 'number' ? candidate.score : undefined,
+          candidateTerminalLike: typeof candidate.terminalLike === 'boolean' ? candidate.terminalLike : undefined,
+        }))
+      : [{
+          preflightValues,
+          candidateIndex: 0,
+          candidateScore: undefined,
+          candidateTerminalLike: undefined,
+        }];
+
+    const built: BuiltNetworkRequestCandidate[] = [];
+    let lastBuildError: Error | null = null;
+    for (const candidate of candidateDefinitions) {
+      try {
+        const requestContext = this.buildRequestContext(input, candidate.preflightValues);
+        const request = await this.buildHttpRequest(requestDef, requestContext, input.context);
+        built.push({
+          request,
+          responseDefinition: requestDef,
+          preflightValues: candidate.preflightValues,
+          candidateIndex: candidate.candidateIndex,
+          candidateScore: candidate.candidateScore,
+          candidateTerminalLike: candidate.candidateTerminalLike,
+        });
+      } catch (error: any) {
+        lastBuildError = error instanceof Error ? error : new Error(String(error || 'unknown build error'));
+      }
+    }
+
+    if (built.length === 0 && lastBuildError) {
+      throw lastBuildError;
+    }
+
+    return this.rankBuiltSubmitRequestCandidates(built, input);
+  }
+
+  private async executeRequestCandidates(
+    input: UrlNetworkExecutionInput,
+    candidates: BuiltNetworkRequestCandidate[],
+  ): Promise<ExecutedNetworkRequestCandidate> {
+    if (candidates.length === 0) {
+      throw new Error(`No URL network ${input.action} request candidate could be built for ${input.processCode}`);
+    }
+
+    const attempted: Array<{
+      candidateIndex: number;
+      url?: string;
+      method?: string;
+      status?: number;
+      success: boolean;
+      hasBusinessSignal: boolean;
+      submissionId?: string;
+      message?: string;
+      terminalLike?: boolean;
+      score?: number;
+    }> = [];
+    let best: {
+      candidate: BuiltNetworkRequestCandidate;
+      response: AxiosResponse;
+      responseMetadata: UrlNetworkResponseMetadata;
+      success: boolean;
+      hasBusinessSignal: boolean;
+      businessRecordSignals: string[];
+      businessRecordIds: string[];
+    } | null = null;
+
+    for (const candidate of candidates) {
+      const response = await this.client.request(candidate.request);
+      const responseMetadata = this.mapResponse(candidate.responseDefinition, response.data);
+      const success = this.resolveSuccess(input.action, candidate.responseDefinition, response.status, responseMetadata);
+      const businessRecordIds = this.collectCandidateBusinessRecordIds(responseMetadata, response.data, candidate, success);
+      const businessRecordSignals = this.collectCandidateBusinessRecordSignals(responseMetadata, response.data, businessRecordIds, candidate, success);
+      const hasBusinessSignal = businessRecordSignals.length > 0 || businessRecordIds.length > 0;
+      attempted.push({
+        candidateIndex: candidate.candidateIndex,
+        url: this.normalizeString(candidate.request.url),
+        method: this.normalizeString(candidate.request.method),
+        status: response.status,
+        success,
+        hasBusinessSignal,
+        submissionId: responseMetadata.submissionId,
+        message: responseMetadata.message,
+        terminalLike: candidate.candidateTerminalLike,
+        score: candidate.candidateScore,
+      });
+
+      if (!best) {
+        best = {
+          candidate,
+          response,
+          responseMetadata,
+          success,
+          hasBusinessSignal,
+          businessRecordSignals,
+          businessRecordIds,
+        };
+      }
+
+      if (success && hasBusinessSignal) {
+        best = {
+          candidate,
+          response,
+          responseMetadata,
+          success,
+          hasBusinessSignal,
+          businessRecordSignals,
+          businessRecordIds,
+        };
+        break;
+      }
+
+      if (
+        success
+        && (
+          !best.success
+          || (hasBusinessSignal && !best.hasBusinessSignal)
+          || (!hasBusinessSignal && !best.hasBusinessSignal && this.isBetterSuccessfulCandidate(candidate, best.candidate))
+          || (hasBusinessSignal && best.hasBusinessSignal && this.isBetterSuccessfulCandidate(candidate, best.candidate))
+        )
+      ) {
+        best = {
+          candidate,
+          response,
+          responseMetadata,
+          success,
+          hasBusinessSignal,
+          businessRecordSignals,
+          businessRecordIds,
+        };
+      }
+    }
+
+    if (!best) {
+      throw new Error(`No URL network ${input.action} request candidate was executed for ${input.processCode}`);
+    }
+
+    return {
+      request: best.candidate.request,
+      response: best.response,
+      responseDefinition: best.candidate.responseDefinition,
+      responseMetadata: best.responseMetadata,
+      success: best.success,
+      businessRecordSignals: best.businessRecordSignals,
+      businessRecordIds: best.businessRecordIds,
+      candidateIndex: best.candidate.candidateIndex,
+      candidateScore: best.candidate.candidateScore,
+      candidateTerminalLike: best.candidate.candidateTerminalLike,
+      attempted,
+    };
+  }
+
+  private isBetterSuccessfulCandidate(
+    candidate: BuiltNetworkRequestCandidate,
+    current: BuiltNetworkRequestCandidate,
+  ) {
+    if (candidate.candidateTerminalLike !== current.candidateTerminalLike) {
+      return candidate.candidateTerminalLike === true;
+    }
+    const candidateScore = typeof candidate.candidateScore === 'number' ? candidate.candidateScore : 0;
+    const currentScore = typeof current.candidateScore === 'number' ? current.candidateScore : 0;
+    return candidateScore > currentScore;
   }
 
   private async runPreflight(input: UrlNetworkExecutionInput): Promise<PreflightResult> {
@@ -160,6 +429,7 @@ export class UrlNetworkSubmitService {
       };
     }
 
+    const pageFlow = input.context.pageFlow;
     const result = await this.browserTaskRuntime.run({
       action: input.action,
       flow: {
@@ -168,8 +438,8 @@ export class UrlNetworkSubmitService {
         actions: {
           [input.action]: action,
         },
-        platform: input.context.rpaFlow?.rpaDefinition.platform,
-        runtime: input.context.rpaFlow?.rpaDefinition.runtime,
+        platform: pageFlow?.definition.platform,
+        runtime: pageFlow?.definition.runtime,
       } as any,
       runtime: {
         ...input.context.runtime,
@@ -222,12 +492,16 @@ export class UrlNetworkSubmitService {
   }
 
   private async buildHttpRequest(
-    definition: RpaNetworkRequestDefinition,
+    definition: PageNetworkRequestDefinition,
     context: Record<string, any>,
     deliveryContext: UrlDeliveryExecutionContext,
   ): Promise<AxiosRequestConfig> {
     const method = String(this.interpolateTemplate(String(definition.method || 'POST'), context) || 'POST').toUpperCase();
-    const url = this.interpolateTemplate(definition.url, context);
+    const url = this.resolveRequestUrl(
+      this.interpolateTemplate(definition.url, context),
+      context,
+      deliveryContext,
+    );
     const params = await this.applyFieldRequestPatches(
       'query',
       this.applyMapping(definition.query, context),
@@ -300,6 +574,48 @@ export class UrlNetworkSubmitService {
     return config;
   }
 
+  private resolveRequestUrl(
+    candidateUrl: string,
+    context: Record<string, any>,
+    deliveryContext: UrlDeliveryExecutionContext,
+  ) {
+    const rawTarget = this.normalizeString(candidateUrl);
+    if (!rawTarget) {
+      throw new Error('URL network request target is empty');
+    }
+    if (this.isUnusableRequestTarget(rawTarget)) {
+      throw new Error(`Unusable URL target: ${rawTarget}`);
+    }
+
+    const absoluteDirect = this.tryResolveAbsoluteUrl(rawTarget);
+    if (absoluteDirect) {
+      return absoluteDirect;
+    }
+
+    const baseCandidates = this.uniqueStrings([
+      this.normalizeString(context.preflight?.submitPageUrl),
+      this.normalizeString(context.preflight?.submitCapture?.pageUrl),
+      this.normalizeString(context.jumpUrl),
+      this.normalizeString(deliveryContext.ticket?.jumpUrl),
+      this.normalizeString(context.preflight?.submitCapture?.url),
+      this.normalizeString(context.preflight?.submitCapture?.action),
+      this.normalizeString(context.preflight?.submitOrigin),
+      this.normalizeString(context.preflight?.submitCapture?.origin),
+      this.normalizeString(context.authPlatform?.cookieOrigin),
+      this.normalizeString(context.authPlatform?.targetBaseUrl),
+      this.normalizeString(context.authPlatform?.businessBaseUrl),
+    ]);
+
+    for (const base of baseCandidates) {
+      const resolved = this.tryResolveRelativeUrl(rawTarget, base);
+      if (resolved) {
+        return resolved;
+      }
+    }
+
+    throw new Error(`Unable to resolve request URL from target: ${rawTarget}`);
+  }
+
   private buildRequestBody(context: Record<string, any>, template: any): any {
     if (template === undefined) {
       return context.formData || {};
@@ -314,7 +630,7 @@ export class UrlNetworkSubmitService {
     }
 
     if (this.isMappingRule(template)) {
-      return this.resolveRule(template as RpaNetworkMappingRule, context);
+      return this.resolveRule(template as PageNetworkMappingRule, context);
     }
 
     if (Array.isArray(template)) {
@@ -331,7 +647,7 @@ export class UrlNetworkSubmitService {
       if (typeof value === 'string') {
         result[key] = this.interpolateTemplate(value, context);
       } else if (this.isMappingRule(value)) {
-        result[key] = this.resolveRule(value as RpaNetworkMappingRule, context);
+        result[key] = this.resolveRule(value as PageNetworkMappingRule, context);
       } else if (value && typeof value === 'object') {
         result[key] = this.buildRequestBody(context, value);
       } else {
@@ -438,7 +754,7 @@ export class UrlNetworkSubmitService {
     let patchedTarget = target;
     for (const field of fields.values()) {
       const patches = Array.isArray(field.requestPatches)
-        ? field.requestPatches as RpaFieldRequestPatch[]
+        ? field.requestPatches as PageFieldRequestPatch[]
         : [];
       if (patches.length === 0) {
         continue;
@@ -624,7 +940,7 @@ export class UrlNetworkSubmitService {
   }
 
   private hasSuccessfulDomBinding(
-    field: Pick<RpaFieldBinding, 'key' | 'label' | 'selector' | 'id' | 'name' | 'placeholder'>,
+    field: Pick<PageFieldBinding, 'key' | 'label' | 'selector' | 'id' | 'name' | 'placeholder'>,
     filledFields: Record<string, any>,
   ) {
     const candidateKeys = [
@@ -642,7 +958,7 @@ export class UrlNetworkSubmitService {
   }
 
   private async hasPatchedRequestValue(
-    field: RpaFieldBinding,
+    field: PageFieldBinding,
     submittedValue: any,
     body: any,
     query: any,
@@ -651,7 +967,7 @@ export class UrlNetworkSubmitService {
     preflightValues?: Record<string, any>,
   ) {
     const patches = Array.isArray(field.requestPatches)
-      ? field.requestPatches as RpaFieldRequestPatch[]
+      ? field.requestPatches as PageFieldRequestPatch[]
       : [];
     const hasExplicitPatchMatch = patches.some((patch) => {
       const path = String(patch?.path || '').trim();
@@ -683,18 +999,18 @@ export class UrlNetworkSubmitService {
         ));
   }
 
-  private hasExplicitRequestPatch(field: RpaFieldBinding) {
+  private hasExplicitRequestPatch(field: PageFieldBinding) {
     return Array.isArray(field.requestPatches)
       && field.requestPatches.some((patch) => patch && typeof patch === 'object' && !Array.isArray(patch));
   }
 
-  private supportsInferredBodyPatch(field: RpaFieldBinding) {
+  private supportsInferredBodyPatch(field: PageFieldBinding) {
     const normalizedType = this.normalizeString(field.type)?.toLowerCase() || '';
     return normalizedType !== 'file';
   }
 
   private canAcceptChoiceDomBindingWithoutExplicitRequestValue(
-    field: RpaFieldBinding,
+    field: PageFieldBinding,
     body: any,
     deliveryContext: UrlDeliveryExecutionContext,
     preflightValues?: Record<string, any>,
@@ -723,7 +1039,7 @@ export class UrlNetworkSubmitService {
     return candidatePaths.length === 0;
   }
 
-  private isChoiceField(field: Pick<RpaFieldBinding, 'type' | 'multiple'>) {
+  private isChoiceField(field: Pick<PageFieldBinding, 'type' | 'multiple'>) {
     const normalizedType = this.normalizeString(field.type)?.toLowerCase() || '';
     return normalizedType === 'checkbox'
       || normalizedType === 'radio'
@@ -731,7 +1047,7 @@ export class UrlNetworkSubmitService {
   }
 
   private async buildInferredBodyPatchCandidates(
-    field: RpaFieldBinding,
+    field: PageFieldBinding,
     submittedValue: any,
     body: any,
     deliveryContext: UrlDeliveryExecutionContext,
@@ -748,7 +1064,7 @@ export class UrlNetworkSubmitService {
   }
 
   private async buildChoiceBodyPatchCandidates(
-    field: RpaFieldBinding,
+    field: PageFieldBinding,
     submittedValue: any,
     body: any,
     deliveryContext: UrlDeliveryExecutionContext,
@@ -813,7 +1129,7 @@ export class UrlNetworkSubmitService {
           trace: {
             scope: 'delivery.url.choice_request_patch',
             metadata: {
-              processCode: deliveryContext.rpaFlow?.processCode,
+              processCode: deliveryContext.pageFlow?.processCode,
               fieldKey: field.key,
               candidatePath: path,
             },
@@ -833,7 +1149,7 @@ export class UrlNetworkSubmitService {
     return candidates;
   }
 
-  private inferBodyPatchPaths(field: RpaFieldBinding, body: any) {
+  private inferBodyPatchPaths(field: PageFieldBinding, body: any) {
     const paths = new Set<string>();
     const directCandidates = [
       this.normalizeString(field.requestFieldName),
@@ -888,7 +1204,7 @@ export class UrlNetworkSubmitService {
     return dynamicMappings.length > 0 ? dynamicMappings : staticMappings;
   }
 
-  private collectChoiceAliases(mapping: Record<string, any>, field: RpaFieldBinding) {
+  private collectChoiceAliases(mapping: Record<string, any>, field: PageFieldBinding) {
     return Array.from(new Set([
       ...this.collectOptionAliases(mapping?.options),
       this.normalizeString(mapping?.target?.label),
@@ -923,7 +1239,7 @@ export class UrlNetworkSubmitService {
     return this.getValueAtRequestPath(target, normalizedPath) !== undefined;
   }
 
-  private extractStructuredFieldTokens(field: Pick<RpaFieldBinding, 'id' | 'selector' | 'requestFieldName'>) {
+  private extractStructuredFieldTokens(field: Pick<PageFieldBinding, 'id' | 'selector' | 'requestFieldName'>) {
     const candidates = [
       this.normalizeString(field.id),
       this.normalizeString(field.requestFieldName),
@@ -1062,8 +1378,8 @@ export class UrlNetworkSubmitService {
     deliveryContext: UrlDeliveryExecutionContext,
     preflightValues?: Record<string, any>,
   ) {
-    const bindings = new Map<string, RpaFieldBinding>();
-    const fields = deliveryContext.rpaFlow?.rpaDefinition?.fields;
+    const bindings = new Map<string, PageFieldBinding>();
+    const fields = deliveryContext.pageFlow?.definition?.fields;
     if (!Array.isArray(fields)) {
       return this.mergeResolvedFieldBindings(bindings, preflightValues);
     }
@@ -1072,18 +1388,18 @@ export class UrlNetworkSubmitService {
       if (!field || typeof field !== 'object' || Array.isArray(field)) {
         continue;
       }
-      const key = this.normalizeString((field as RpaFieldBinding).key);
+      const key = this.normalizeString((field as PageFieldBinding).key);
       if (!key) {
         continue;
       }
-      bindings.set(key, field as RpaFieldBinding);
+      bindings.set(key, field as PageFieldBinding);
     }
 
     return this.mergeResolvedFieldBindings(bindings, preflightValues);
   }
 
   private mergeResolvedFieldBindings(
-    bindings: Map<string, RpaFieldBinding>,
+    bindings: Map<string, PageFieldBinding>,
     preflightValues?: Record<string, any>,
   ) {
     const resolvedBindings = Array.isArray(preflightValues?.resolvedFieldBindings)
@@ -1099,21 +1415,21 @@ export class UrlNetworkSubmitService {
       if (!key) {
         continue;
       }
-      const current = bindings.get(key) || ({ key } as RpaFieldBinding);
+      const current = bindings.get(key) || ({ key } as PageFieldBinding);
       bindings.set(key, {
         ...current,
         ...resolvedBinding,
         label: this.normalizeString(current.label) || this.normalizeString(resolvedBinding.label),
         key,
-      } as RpaFieldBinding);
+      } as PageFieldBinding);
     }
 
     return bindings;
   }
 
   private resolveFieldPatchValue(
-    field: RpaFieldBinding,
-    patch: RpaFieldRequestPatch,
+    field: PageFieldBinding,
+    patch: PageFieldRequestPatch,
     context: Record<string, any>,
   ) {
     const sourcePath = this.normalizeString(patch.source) || `formData.${field.key}`;
@@ -1124,7 +1440,7 @@ export class UrlNetworkSubmitService {
     return this.applyPatchTransform(rawValue, patch.transform);
   }
 
-  private applyPatchTransform(value: any, transform?: RpaFieldRequestPatch['transform']) {
+  private applyPatchTransform(value: any, transform?: PageFieldRequestPatch['transform']) {
     switch (transform) {
       case 'toString':
         return value === undefined || value === null ? value : String(value);
@@ -1328,7 +1644,7 @@ export class UrlNetworkSubmitService {
   }
 
   private applyMapping(
-    mapping: Record<string, string | RpaNetworkMappingRule> | undefined,
+    mapping: Record<string, string | PageNetworkMappingRule> | undefined,
     context: Record<string, any>,
   ) {
     if (!mapping) {
@@ -1345,7 +1661,7 @@ export class UrlNetworkSubmitService {
   }
 
   private normalizeStringMap(
-    mapping: Record<string, string | RpaNetworkMappingRule>,
+    mapping: Record<string, string | PageNetworkMappingRule>,
     context: Record<string, any>,
   ) {
     const result: Record<string, string> = {};
@@ -1360,7 +1676,7 @@ export class UrlNetworkSubmitService {
     return result;
   }
 
-  private resolveRule(rule: RpaNetworkMappingRule, context: Record<string, any>) {
+  private resolveRule(rule: PageNetworkMappingRule, context: Record<string, any>) {
     let value = rule.source
       ? this.getNestedValue(context, rule.source)
       : undefined;
@@ -1387,7 +1703,7 @@ export class UrlNetworkSubmitService {
   }
 
   private resolveBodyMode(
-    value: RpaNetworkRequestDefinition['bodyMode'],
+    value: PageNetworkRequestDefinition['bodyMode'],
     context: Record<string, any>,
   ) {
     const resolved = this.interpolateTemplate(String(value || 'json'), context).trim().toLowerCase();
@@ -1397,7 +1713,7 @@ export class UrlNetworkSubmitService {
     return 'json';
   }
 
-  private mapResponse(definition: RpaNetworkRequestDefinition, responseBody: any) {
+  private mapResponse(definition: PageNetworkRequestDefinition, responseBody: any): UrlNetworkResponseMetadata {
     const mapping = definition.responseMapping || {};
     return {
       success: mapping.successPath ? this.getNestedValue(responseBody, mapping.successPath) : undefined,
@@ -1409,7 +1725,7 @@ export class UrlNetworkSubmitService {
 
   private resolveSuccess(
     action: 'submit' | 'queryStatus',
-    definition: RpaNetworkRequestDefinition,
+    definition: PageNetworkRequestDefinition,
     statusCode: number,
     responseMetadata: { success?: any; status?: string; message?: string; submissionId?: string },
   ) {
@@ -1450,6 +1766,425 @@ export class UrlNetworkSubmitService {
       return `${input.processName} ${success ? 'draft saved' : 'draft save failed'} through URL network runtime`;
     }
     return `${input.processName} ${input.action === 'submit' ? 'submitted' : 'status queried'} through URL network runtime${success ? '' : ' with errors'}`;
+  }
+
+  private buildFailureDiagnostics(
+    input: UrlNetworkExecutionInput,
+    errorMessage: string,
+    preflight: PreflightResult,
+  ): UrlNetworkFailureDiagnostics {
+    return {
+      mode: 'url-network',
+      action: input.action,
+      connectorId: input.connectorId,
+      flowCode: input.processCode,
+      jumpUrl: input.context.ticket?.jumpUrl,
+      ticketIssued: Boolean(input.context.ticket?.ticket),
+      deliveryPath: 'url',
+      errorMessage,
+      preflight: {
+        extractedValues: this.sanitizePreflightValues(preflight.extractedValues || {}),
+        session: sanitizeStructuredData(preflight.session),
+        snapshots: sanitizeStructuredData(preflight.snapshots),
+      },
+    };
+  }
+
+  private sanitizePreflightValues(value: Record<string, any>) {
+    return this.sanitizeDiagnosticValue(value || {}, 0, new WeakSet<object>());
+  }
+
+  private sanitizeDiagnosticValue(value: any, depth: number, visited: WeakSet<object>): any {
+    if (value === null || value === undefined) {
+      return value;
+    }
+    if (typeof value === 'string') {
+      return value.length > 6000
+        ? `${value.slice(0, 6000)}...<truncated:${value.length - 6000}>`
+        : value;
+    }
+    if (typeof value !== 'object') {
+      return value;
+    }
+    if (depth >= 10) {
+      return '[depth_limited]';
+    }
+    if (visited.has(value)) {
+      return '[circular]';
+    }
+    visited.add(value);
+
+    if (Array.isArray(value)) {
+      return value.slice(0, 50).map((item) => this.sanitizeDiagnosticValue(item, depth + 1, visited));
+    }
+
+    const record: Record<string, any> = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (/(password|passwd|secret|token|authorization|cookie|api[-_]?key|appsecret|appkey)/i.test(key)) {
+        record[key] = '[redacted]';
+        continue;
+      }
+      record[key] = this.sanitizeDiagnosticValue(item, depth + 1, visited);
+    }
+    return record;
+  }
+
+  private normalizeCapturedSubmitCandidates(preflightValues: Record<string, any>) {
+    const rawCandidates = Array.isArray(preflightValues.submitCaptureCandidates)
+      ? preflightValues.submitCaptureCandidates
+      : [];
+    const singleCapture = this.asRecord(preflightValues.submitCapture);
+    const candidates = rawCandidates
+      .map((candidate) => this.asRecord(candidate))
+      .filter((candidate) => this.normalizeString(candidate.action || candidate.url));
+    if (candidates.length === 0 && Object.keys(singleCapture).length > 0) {
+      return [singleCapture];
+    }
+
+    const seen = new Set<string>();
+    const result: Record<string, any>[] = [];
+    for (const candidate of candidates) {
+      const fingerprint = [
+        this.normalizeString(candidate.method || 'POST')?.toUpperCase() || 'POST',
+        this.normalizeString(candidate.action || candidate.url) || '',
+        this.normalizeRawBody(candidate.rawBody),
+      ].join('\n');
+      if (seen.has(fingerprint)) {
+        continue;
+      }
+      seen.add(fingerprint);
+      result.push(candidate);
+    }
+    return result;
+  }
+
+  private withCapturedSubmitCandidate(
+    preflightValues: Record<string, any>,
+    candidate: Record<string, any>,
+  ) {
+    const fields = this.asRecord(candidate.fields);
+    const headers = {
+      ...this.asRecord(preflightValues.submitRequestHeaders),
+      ...this.asRecord(candidate.headers),
+    };
+    const rawBody = this.normalizeRawBody(candidate.rawBody);
+    return {
+      ...preflightValues,
+      submitCapture: {
+        ...candidate,
+        action: this.normalizeString(candidate.action || candidate.url),
+        url: this.normalizeString(candidate.url || candidate.action),
+        method: this.normalizeString(candidate.method || 'post')?.toLowerCase(),
+        fields,
+        headers,
+        rawBody,
+        bodyMode: this.normalizeString(candidate.bodyMode || preflightValues.submitBodyMode || 'form'),
+      },
+      submitFields: fields,
+      submitRequestHeaders: headers,
+      submitRawBody: rawBody,
+      submitBodyMode: this.normalizeString(candidate.bodyMode || preflightValues.submitBodyMode || 'form'),
+      submitOrigin: this.normalizeString(candidate.origin || preflightValues.submitOrigin),
+    };
+  }
+
+  private rankBuiltSubmitRequestCandidates(
+    candidates: BuiltNetworkRequestCandidate[],
+    input: UrlNetworkExecutionInput,
+  ) {
+    if (input.action !== 'submit' || candidates.length <= 1) {
+      return candidates;
+    }
+    return [...candidates].sort((left, right) => {
+      const leftScore = this.scoreBuiltSubmitRequestCandidate(left, input);
+      const rightScore = this.scoreBuiltSubmitRequestCandidate(right, input);
+      if (leftScore !== rightScore) {
+        return rightScore - leftScore;
+      }
+      return left.candidateIndex - right.candidateIndex;
+    });
+  }
+
+  private scoreBuiltSubmitRequestCandidate(
+    candidate: BuiltNetworkRequestCandidate,
+    input: UrlNetworkExecutionInput,
+  ) {
+    let score = typeof candidate.candidateScore === 'number' ? candidate.candidateScore : 0;
+    if (candidate.candidateTerminalLike === true) {
+      score += 20;
+    }
+    const body = candidate.request.data;
+    const query = candidate.request.params;
+    const headers = candidate.request.headers || {};
+    const fieldBindings = this.getFieldBindings(input.context, candidate.preflightValues);
+    let coveredFields = 0;
+    for (const field of fieldBindings.values()) {
+      const value = input.payload.formData?.[field.key];
+      if (this.isEmptyRuntimeValue(value)) {
+        continue;
+      }
+      if (
+        this.requestContainsValue(body, value)
+        || this.requestContainsValue(query, value)
+        || this.requestContainsValue(headers, value)
+      ) {
+        coveredFields += 1;
+      }
+    }
+    score += coveredFields * 12;
+    if (this.hasStructuredRequestPayload(body) || this.hasStructuredRequestPayload(query)) {
+      score += 10;
+    }
+    if (this.hasSparseNonStructuredPayload(body) && coveredFields === 0) {
+      score -= 12;
+    }
+    return score;
+  }
+
+  private collectResponseBusinessRecordSignals(
+    responseMetadata: UrlNetworkResponseMetadata,
+    responseBody: any,
+  ): string[] {
+    return Array.from(new Set([
+      ...(this.normalizeString(responseMetadata.submissionId) ? ['responseMapping.submissionId'] : []),
+      ...this.findBusinessRecordSignals(responseBody),
+    ]));
+  }
+
+  private collectCandidateBusinessRecordSignals(
+    responseMetadata: UrlNetworkResponseMetadata,
+    responseBody: any,
+    businessRecordIds: string[],
+    candidate: BuiltNetworkRequestCandidate,
+    success: boolean,
+  ): string[] {
+    const signals = [
+      ...this.collectResponseBusinessRecordSignals(responseMetadata, responseBody),
+    ];
+    if (success && businessRecordIds.length > 0) {
+      signals.push('candidate.businessRecordId');
+    }
+    if (success && candidate.candidateTerminalLike === true) {
+      signals.push(...this.findBusinessRecordSignals(candidate.request?.data || {}));
+      signals.push(...this.findBusinessRecordSignals(candidate.request?.params || {}));
+      signals.push(...this.findBusinessRecordSignals(candidate.preflightValues?.submitCapture?.fields || {}));
+    }
+    return Array.from(new Set(signals.filter(Boolean)));
+  }
+
+  private collectResponseBusinessRecordIds(
+    responseMetadata: UrlNetworkResponseMetadata,
+    responseBody: any,
+  ): string[] {
+    return Array.from(new Set([
+      this.normalizeString(responseMetadata.submissionId),
+      ...this.findBusinessRecordIdentityValues(responseBody),
+    ].filter((item): item is string => Boolean(item))));
+  }
+
+  private collectCandidateBusinessRecordIds(
+    responseMetadata: UrlNetworkResponseMetadata,
+    responseBody: any,
+    candidate: BuiltNetworkRequestCandidate,
+    success: boolean,
+  ): string[] {
+    const values = [
+      ...this.collectResponseBusinessRecordIds(responseMetadata, responseBody),
+      ...this.findBusinessRecordIdentityValuesInText(responseBody),
+    ];
+    if (success && candidate.candidateTerminalLike === true) {
+      values.push(
+        ...this.findBusinessRecordIdentityValues(candidate.request?.data || {}),
+        ...this.findBusinessRecordIdentityValues(candidate.request?.params || {}),
+        ...this.findBusinessRecordIdentityValues(candidate.preflightValues?.submitCapture?.fields || {}),
+        ...this.findBusinessRecordIdentityValuesInText(candidate.request?.url),
+      );
+    }
+    return Array.from(new Set(values.filter((item): item is string => Boolean(item))));
+  }
+
+  private findBusinessRecordSignals(value: any, path = ''): string[] {
+    const signals: string[] = [];
+    if (value === undefined || value === null) {
+      return signals;
+    }
+    if (typeof value === 'string') {
+      if (this.looksLikeJson(value)) {
+        return this.findBusinessRecordSignals(this.safeParseJson(value), path);
+      }
+      return signals;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => {
+        signals.push(...this.findBusinessRecordSignals(item, path ? `${path}.${index}` : String(index)));
+      });
+      return signals;
+    }
+    if (typeof value !== 'object') {
+      return signals;
+    }
+    for (const [key, child] of Object.entries(value)) {
+      const nextPath = path ? `${path}.${key}` : key;
+      if (this.isBusinessRecordIdentityKey(key) && this.looksLikeBusinessRecordValue(child)) {
+        signals.push(nextPath);
+      }
+      signals.push(...this.findBusinessRecordSignals(child, nextPath));
+    }
+    return [...new Set(signals)];
+  }
+
+  private findBusinessRecordIdentityValues(value: any): string[] {
+    const values: string[] = [];
+    if (value === undefined || value === null) {
+      return values;
+    }
+    if (typeof value === 'string') {
+      if (this.looksLikeJson(value)) {
+        return this.findBusinessRecordIdentityValues(this.safeParseJson(value));
+      }
+      return this.findBusinessRecordIdentityValuesInText(value);
+    }
+    if (Array.isArray(value)) {
+      return Array.from(new Set(value.flatMap((item) => this.findBusinessRecordIdentityValues(item))));
+    }
+    if (typeof value !== 'object') {
+      return values;
+    }
+    for (const [key, child] of Object.entries(value)) {
+      if (this.isBusinessRecordIdentityKey(key)) {
+        const normalized = this.normalizeString(child);
+        if (normalized && this.looksLikeBusinessRecordValue(normalized)) {
+          values.push(normalized);
+        }
+      }
+      values.push(...this.findBusinessRecordIdentityValues(child));
+    }
+    return Array.from(new Set(values));
+  }
+
+  private findBusinessRecordIdentityValuesInText(value: any): string[] {
+    const text = this.normalizeString(value);
+    if (!text) {
+      return [];
+    }
+
+    const values: string[] = [];
+    const patterns = [
+      /(?:submissionId|businessRecordId|businessId|recordId|requestId|requestNo|affairId|affairNo|workId|summaryId|instanceId|processInstanceId|processId|applicationId|appId|draftId|formRecordId)\s*[:=]\s*['"]?([A-Za-z0-9_-]{4,})/ig,
+      /[?&](?:submissionId|businessRecordId|businessId|recordId|requestId|requestNo|affairId|affairNo|workId|summaryId|instanceId|processInstanceId|processId|applicationId|appId|draftId|formRecordId)=([^&#\s'"]{4,})/ig,
+    ];
+    for (const pattern of patterns) {
+      for (const match of text.matchAll(pattern)) {
+        const candidate = this.normalizeString(match[1]);
+        if (candidate && this.looksLikeBusinessRecordValue(candidate)) {
+          values.push(candidate);
+        }
+      }
+    }
+
+    if (this.looksLikeTerminalResponseText(text)) {
+      for (const match of text.matchAll(/['"]([A-Za-z0-9_-]{4,})['"]/g)) {
+        const candidate = this.normalizeString(match[1]);
+        if (candidate && this.looksLikeBusinessRecordValue(candidate)) {
+          values.push(candidate);
+        }
+      }
+    }
+
+    return Array.from(new Set(values));
+  }
+
+  private looksLikeTerminalResponseText(value: string) {
+    return /\b(saved|submitted|success|complete|finished|draft|record|submission|workflow|process)\b/i.test(value)
+      || /保存|提交|成功|完成|草稿|待发|记录|流程/u.test(value);
+  }
+
+  private isBusinessRecordIdentityKey(key: string) {
+    const normalized = String(key || '').trim().toLowerCase();
+    if (!normalized) {
+      return false;
+    }
+    if (normalized === 'id') {
+      return true;
+    }
+    return /^(submissionid|businessrecordid|businessid|recordid|requestid|requestno|affairid|affairno|workid|summaryid|instanceid|processinstanceid|processid|applicationid|appid|draftid|formrecordid)$/i.test(normalized)
+      || /(record|submission|business|instance|process|affair|draft|application|request)(id|no|number)$/i.test(normalized);
+  }
+
+  private looksLikeBusinessRecordValue(value: unknown) {
+    const normalized = this.normalizeString(value);
+    if (!normalized) {
+      return false;
+    }
+    const lowered = normalized.toLowerCase();
+    if (['0', '1', 'true', 'false', 'ok', 'success', 'null', 'undefined'].includes(lowered)) {
+      return false;
+    }
+    if (/^\d{1,3}$/.test(normalized)) {
+      return false;
+    }
+    return normalized.length >= 4;
+  }
+
+  private hasStructuredRequestPayload(value: any) {
+    if (!value) {
+      return false;
+    }
+    if (typeof value === 'string') {
+      if (/(_json_params|csrftoken|content=|formdata|workflow|template|subject)/i.test(value)) {
+        return true;
+      }
+      if (this.looksLikeJson(value)) {
+        return this.hasStructuredRequestPayload(this.safeParseJson(value));
+      }
+      try {
+        const params = new URLSearchParams(value);
+        return Array.from(params.keys()).length > 3;
+      } catch {
+        return false;
+      }
+    }
+    if (Array.isArray(value)) {
+      return value.some((item) => this.hasStructuredRequestPayload(item));
+    }
+    if (typeof value === 'object') {
+      const keys = Object.keys(value);
+      return keys.length > 3
+        || keys.some((key) => /(_json_params|csrftoken|content|form|workflow|template|subject)/i.test(key))
+        || Object.values(value).some((item) => this.hasStructuredRequestPayload(item));
+    }
+    return false;
+  }
+
+  private hasSparseNonStructuredPayload(value: any) {
+    if (!value) {
+      return false;
+    }
+    if (typeof value === 'string') {
+      if (this.hasStructuredRequestPayload(value)) {
+        return false;
+      }
+      try {
+        const params = new URLSearchParams(value);
+        const keys = Array.from(params.keys());
+        return keys.length > 0 && keys.length <= 2;
+      } catch {
+        return value.length > 0;
+      }
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      return false;
+    }
+    return Object.keys(value).length > 0
+      && Object.keys(value).length <= 2
+      && !this.hasStructuredRequestPayload(value);
+  }
+
+  private normalizeRawBody(value: unknown) {
+    if (value === undefined || value === null) {
+      return '';
+    }
+    return typeof value === 'string' ? value : JSON.stringify(value);
   }
 
   private toArtifactRefs(snapshots: Array<{ snapshotId: string; title?: string; url?: string }> | undefined) {
@@ -1531,12 +2266,62 @@ export class UrlNetworkSubmitService {
     return path.split('.').reduce((current, key) => current?.[key], value);
   }
 
+  private tryResolveAbsoluteUrl(value: string) {
+    try {
+      const parsed = new URL(value);
+      return /^https?:$/i.test(parsed.protocol)
+        ? parsed.toString()
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private tryResolveRelativeUrl(target: string, baseCandidate?: string | null) {
+    const base = this.normalizeString(baseCandidate);
+    if (!base || this.isUnusableRequestTarget(base)) {
+      return undefined;
+    }
+    try {
+      return new URL(target, base).toString();
+    } catch {
+      const absoluteBase = this.tryResolveAbsoluteUrl(base);
+      if (!absoluteBase) {
+        return undefined;
+      }
+      try {
+        return new URL(target, absoluteBase).toString();
+      } catch {
+        return undefined;
+      }
+    }
+  }
+
+  private isUnusableRequestTarget(value: string) {
+    const normalized = String(value || '').trim();
+    if (!normalized) {
+      return true;
+    }
+    if (normalized === '#') {
+      return true;
+    }
+    return /^(javascript|about|data|mailto|tel):/i.test(normalized);
+  }
+
   private normalizeString(value: unknown) {
     if (value === null || value === undefined) {
       return undefined;
     }
     const normalized = typeof value === 'string' ? value.trim() : String(value);
     return normalized || undefined;
+  }
+
+  private uniqueStrings(values: Array<string | null | undefined>) {
+    return Array.from(new Set(
+      values
+        .map((value) => this.normalizeString(value))
+        .filter((value): value is string => Boolean(value)),
+    ));
   }
 
   private normalizeAttachmentPayload(value: UrlNetworkAttachmentPayload | null | undefined) {

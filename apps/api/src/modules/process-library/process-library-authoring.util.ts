@@ -1,6 +1,12 @@
 import { BadRequestException } from '@nestjs/common';
 import { createHash } from 'crypto';
-import { parseRpaFlowDefinitions } from '@uniflow/shared-types';
+import {
+  hasPageFlowNetworkRequest,
+  isDirectLinkPageFlowDefinition,
+  normalizeDirectLinkPageFlowDefinition,
+  parsePageFlowDefinitions,
+  type PageFlowDefinition,
+} from '@uniflow/shared-types';
 import {
   buildAuthCredentialPlaceholder,
   detectAuthCredentialFieldKind,
@@ -83,7 +89,7 @@ export function buildProcessLibraryFlowDefinitions(input: {
     throw new BadRequestException('流程定义不能为空');
   }
 
-  const parsedDefinitions = parseRpaFlowDefinitions(content);
+  const parsedDefinitions = parsePageFlowDefinitions(content);
   if (parsedDefinitions.length > 0) {
     if (input.accessMode === 'api') {
       const bundle = {
@@ -172,7 +178,7 @@ export function buildPageAutomationFlowBundle(input: {
     throw new BadRequestException('流程定义不能为空');
   }
 
-  const parsedDefinitions = parseRpaFlowDefinitions(content);
+  const parsedDefinitions = parsePageFlowDefinitions(content);
   if (parsedDefinitions.length > 0) {
     if (isTextGuideAccessMode(input.accessMode) && parsedDefinitions.some((definition) => isDirectLinkDefinition(definition))) {
       throw new BadRequestException('当前选择的是 RPA 办理方式，请不要提交链接直达（URL）定义');
@@ -181,7 +187,22 @@ export function buildPageAutomationFlowBundle(input: {
     const bundle = isDirectLinkAccessMode(input.accessMode)
       ? applyGuideAccessMode(
           {
-            flows: parsedDefinitions.map((definition) => JSON.parse(JSON.stringify(definition))),
+            flows: parsedDefinitions.map((definition) => {
+              const normalizedDefinition = JSON.parse(JSON.stringify(definition)) as PageFlowDefinition;
+              const definitionMetadata = normalizedDefinition.metadata && typeof normalizedDefinition.metadata === 'object'
+                ? normalizedDefinition.metadata
+                : {};
+              return {
+                ...normalizedDefinition,
+                accessMode: 'direct_link',
+                sourceType: 'direct_link',
+                metadata: {
+                  ...definitionMetadata,
+                  accessMode: 'direct_link',
+                  sourceType: 'direct_link',
+                },
+              };
+            }),
           },
           {
             accessMode: 'url',
@@ -416,7 +437,7 @@ function validateGeneratedApiBundle(
   },
   connectorBaseUrl?: string | null,
 ) {
-  const definitions = parseRpaFlowDefinitions(bundle);
+  const definitions = parsePageFlowDefinitions(bundle);
   if (definitions.length === 0 || !Array.isArray(bundle.flows) || bundle.flows.length === 0) {
     throw new BadRequestException('未识别出可执行的 API 流程定义');
   }
@@ -734,7 +755,7 @@ function validateGeneratedFlowBundle(
     platformConfig?: Record<string, any>;
   },
 ) {
-  const definitions = parseRpaFlowDefinitions(bundle);
+  const definitions = parsePageFlowDefinitions(bundle);
   if (definitions.length === 0 || !Array.isArray(bundle.flows) || bundle.flows.length === 0) {
     throw new BadRequestException('未识别出可执行的流程定义');
   }
@@ -914,6 +935,13 @@ function buildTextGuideFlowFromStepLines(input: {
           );
       const field = fieldKey ? fields.find((item) => item.key === fieldKey) : null;
       mergeGuideFieldInstructionMetadata(field || undefined, inputMatch);
+      if (field) {
+        (field as Record<string, any>).role = field.type === 'file' ? 'attachment' : ((field as Record<string, any>).role || 'applicant_input');
+        (field as Record<string, any>).semantic = {
+          ...toRecord((field as Record<string, any>).semantic),
+          sourceScope: (toRecord((field as Record<string, any>).semantic).sourceScope || 'step_inferred'),
+        };
+      }
       steps.push({
         type: 'input',
         fieldKey,
@@ -942,6 +970,13 @@ function buildTextGuideFlowFromStepLines(input: {
         ...selectMatch,
         type: selectFieldType,
       });
+      if (field) {
+        (field as Record<string, any>).role = field.type === 'file' ? 'attachment' : ((field as Record<string, any>).role || 'applicant_input');
+        (field as Record<string, any>).semantic = {
+          ...toRecord((field as Record<string, any>).semantic),
+          sourceScope: (toRecord((field as Record<string, any>).semantic).sourceScope || 'step_inferred'),
+        };
+      }
       steps.push({
         type: 'select',
         fieldKey,
@@ -969,6 +1004,13 @@ function buildTextGuideFlowFromStepLines(input: {
         ...uploadMatch,
         type: 'file',
       });
+      if (field) {
+        (field as Record<string, any>).role = 'attachment';
+        (field as Record<string, any>).semantic = {
+          ...toRecord((field as Record<string, any>).semantic),
+          sourceScope: (toRecord((field as Record<string, any>).semantic).sourceScope || 'step_inferred'),
+        };
+      }
       steps.push({
         type: 'upload',
         fieldKey,
@@ -1080,27 +1122,36 @@ function applyGuideAccessMode(
       const metadata = flow?.metadata && typeof flow.metadata === 'object'
         ? { ...(flow.metadata as Record<string, any>) }
         : {};
-      const platform = flow?.platform && typeof flow.platform === 'object'
-        ? { ...(flow.platform as Record<string, any>) }
-        : {};
-      const configuredBusinessBaseUrl = String(
-        input.platformConfig?.businessBaseUrl
-        || input.platformConfig?.targetBaseUrl
-        || input.connectorBaseUrl
-        || '',
-      ).trim();
-
-      if (!platform.businessBaseUrl && configuredBusinessBaseUrl) {
-        platform.businessBaseUrl = configuredBusinessBaseUrl;
-      }
-      if (!platform.targetBaseUrl && configuredBusinessBaseUrl) {
-        platform.targetBaseUrl = configuredBusinessBaseUrl;
-      }
-
+      const directLinkFlow = {
+        ...(flow as Record<string, any>),
+        accessMode: 'direct_link',
+        sourceType: 'direct_link',
+        metadata: {
+          ...metadata,
+          accessMode: 'direct_link',
+          sourceType: 'direct_link',
+        },
+      } as Record<string, any>;
       return {
-        ...buildDirectLinkRuntimeFlow({
-          ...flow,
-          platform,
+        ...normalizeDirectLinkPageFlowDefinition({
+          definition: {
+            ...directLinkFlow,
+            platform: flow?.platform && typeof flow.platform === 'object'
+              ? { ...(flow.platform as Record<string, any>) }
+              : {},
+          } as unknown as PageFlowDefinition,
+          businessBaseUrl: String(
+            input.platformConfig?.businessBaseUrl
+            || input.platformConfig?.targetBaseUrl
+            || input.connectorBaseUrl
+            || '',
+          ).trim() || undefined,
+          targetBaseUrl: String(
+            input.platformConfig?.targetBaseUrl
+            || input.platformConfig?.businessBaseUrl
+            || input.connectorBaseUrl
+            || '',
+          ).trim() || undefined,
         }),
         accessMode: 'direct_link',
         sourceType: 'direct_link',
@@ -1115,368 +1166,7 @@ function applyGuideAccessMode(
   };
 }
 
-function buildDirectLinkRuntimeFlow(flow: Record<string, any>) {
-  const platform = flow?.platform && typeof flow.platform === 'object'
-    ? { ...(flow.platform as Record<string, any>) }
-    : {};
-  const runtime = flow?.runtime && typeof flow.runtime === 'object'
-    ? { ...(flow.runtime as Record<string, any>) }
-    : {};
-  const existingNetworkSubmit = runtime.networkSubmit && typeof runtime.networkSubmit === 'object'
-    ? { ...(runtime.networkSubmit as Record<string, any>) }
-    : {};
-  const existingPreflightSteps = Array.isArray(runtime.preflight?.steps)
-    ? (runtime.preflight.steps as Array<Record<string, any>>).map((step) => ({ ...step }))
-    : [];
-  const submitSteps = Array.isArray(flow?.actions?.submit?.steps)
-    ? flow.actions.submit.steps as Array<Record<string, any>>
-    : [];
-  const preflightSteps = existingPreflightSteps.length > 0
-    ? existingPreflightSteps
-    : buildDirectLinkPreflightSteps(flow, submitSteps);
-  const queryStatus = flow?.actions?.queryStatus;
-  const inferredJumpUrlTemplate = inferDirectLinkJumpUrlTemplate({
-    platform,
-    submitSteps,
-    preflightSteps,
-  });
-
-  return {
-    ...flow,
-    platform: {
-      ...platform,
-      ...(!platform.jumpUrlTemplate && inferredJumpUrlTemplate
-        ? { jumpUrlTemplate: inferredJumpUrlTemplate }
-        : {}),
-    },
-    ...(queryStatus
-      ? {
-          actions: {
-            queryStatus,
-          },
-        }
-      : {
-          actions: undefined,
-        }),
-    runtime: {
-      ...runtime,
-      executorMode: 'http',
-      browserProvider: runtime.browserProvider || 'playwright',
-      headless: false,
-      snapshotMode: runtime.snapshotMode || 'structured-text',
-      preflight: {
-        steps: preflightSteps,
-      },
-      networkSubmit: {
-        url: existingNetworkSubmit.url || '{{preflight.submitCapture.action}}',
-        method: existingNetworkSubmit.method || '{{preflight.submitCapture.method}}',
-        bodyMode: existingNetworkSubmit.bodyMode || '{{preflight.submitBodyMode}}',
-        successMode: existingNetworkSubmit.successMode || 'http2xx',
-        completionKind: existingNetworkSubmit.completionKind || inferDirectLinkCompletionKind(submitSteps, preflightSteps),
-        headers: {
-          Origin: '{{preflight.submitOrigin}}',
-          Referer: '{{jumpUrl}}',
-          ...((existingNetworkSubmit.headers as Record<string, any> | undefined) || {}),
-        },
-        body: existingNetworkSubmit.body || {
-          source: 'preflight.submitFields',
-        },
-        responseMapping: existingNetworkSubmit.responseMapping,
-      },
-    },
-  };
-}
-
-function buildDirectLinkPreflightSteps(
-  flow: Record<string, any>,
-  submitSteps: Array<Record<string, any>>,
-) {
-  const triggerIndex = findDirectLinkSubmitTriggerIndex(submitSteps);
-  const preparationSteps = (triggerIndex >= 0 ? submitSteps.slice(0, triggerIndex) : submitSteps)
-    .filter((step) => !['input', 'select'].includes(String(step?.type || '').trim().toLowerCase()))
-    .map((step) => ({ ...step }));
-
-  const canonicalJumpUrl = normalizeDirectLinkStepUrl(flow?.platform?.jumpUrlTemplate);
-  if (!canonicalJumpUrl) {
-    return [
-      ...preparationSteps,
-      buildDirectLinkCaptureStep(flow, submitSteps[triggerIndex]),
-    ];
-  }
-
-  const entryUrl = normalizeDirectLinkStepUrl(flow?.platform?.entryUrl);
-  const businessOrigin = tryGetUrlOrigin(
-    flow?.platform?.businessBaseUrl,
-    flow?.platform?.targetBaseUrl,
-    canonicalJumpUrl,
-  );
-  const normalizedPreparationSteps: Array<Record<string, any>> = [];
-  let insertedCanonicalJump = false;
-
-  const insertCanonicalJump = () => {
-    if (insertedCanonicalJump) {
-      return;
-    }
-    normalizedPreparationSteps.push({
-      type: 'goto',
-      value: canonicalJumpUrl,
-      description: `访问 ${canonicalJumpUrl}`,
-    });
-    insertedCanonicalJump = true;
-  };
-
-  for (const step of preparationSteps) {
-    const stepType = String(step?.type || '').trim().toLowerCase();
-    if (stepType === 'goto') {
-      const stepUrl = normalizeDirectLinkStepUrl(step?.value);
-      if (!stepUrl) {
-        normalizedPreparationSteps.push(step);
-        continue;
-      }
-
-      if (stepUrl === canonicalJumpUrl) {
-        insertCanonicalJump();
-        continue;
-      }
-
-      const isStructuredEntryUrl = Boolean(entryUrl && stepUrl === entryUrl);
-      const isBusinessNavigationStep = Boolean(
-        businessOrigin
-        && safeSameOrigin(stepUrl, businessOrigin)
-        && !isStructuredEntryUrl,
-      );
-
-      if (isBusinessNavigationStep) {
-        insertCanonicalJump();
-        continue;
-      }
-
-      normalizedPreparationSteps.push(step);
-      continue;
-    }
-
-    insertCanonicalJump();
-    normalizedPreparationSteps.push(step);
-  }
-
-  insertCanonicalJump();
-  return [
-    ...normalizedPreparationSteps,
-    buildDirectLinkCaptureStep(flow, submitSteps[triggerIndex]),
-  ];
-}
-
-function findDirectLinkSubmitTriggerIndex(steps: Array<Record<string, any>>) {
-  for (let index = steps.length - 1; index >= 0; index -= 1) {
-    if (String(steps[index]?.type || '').trim().toLowerCase() === 'click') {
-      return index;
-    }
-  }
-
-  return -1;
-}
-
-function buildDirectLinkCaptureStep(
-  flow: Record<string, any>,
-  triggerStep?: Record<string, any>,
-) {
-  const fields = Array.isArray(flow?.fields) ? flow.fields as Array<Record<string, any>> : [];
-  const triggerLabel = String(
-    triggerStep?.target?.label
-    || triggerStep?.target?.value
-    || triggerStep?.value
-    || inferLastDirectLinkTriggerLabel(flow)
-    || '提交',
-  ).trim() || '提交';
-
-  return {
-    type: 'evaluate',
-    builtin: 'capture_form_submit',
-    description: `捕获“${triggerLabel}”对应的网络提交请求`,
-    options: {
-      fieldMappings: fields
-        .filter((field) => String(field?.type || '').trim().toLowerCase() !== 'file')
-        .map((field) => ({
-          fieldKey: field.key,
-          fieldType: field.type,
-          sources: [field.key, field.label].filter(Boolean),
-          ...(Array.isArray(field?.options) && field.options.length > 0
-            ? {
-                options: field.options.map((option) => ({
-                  label: String(option?.label || option?.value || '').trim(),
-                  value: String(option?.value || option?.label || '').trim(),
-                })).filter((option) => option.label && option.value),
-              }
-            : {}),
-          target: {
-            label: field.label,
-            ...(typeof field?.selector === 'string' && field.selector.trim()
-              ? { selector: field.selector.trim() }
-              : {}),
-            ...(typeof field?.id === 'string' && field.id.trim()
-              ? { id: field.id.trim() }
-              : {}),
-            ...(typeof field?.name === 'string' && field.name.trim()
-              ? { name: field.name.trim() }
-              : {}),
-            ...(typeof field?.placeholder === 'string' && field.placeholder.trim()
-              ? { placeholder: field.placeholder.trim() }
-              : {}),
-          },
-        })),
-      fileMappings: fields
-        .filter((field) => String(field?.type || '').trim().toLowerCase() === 'file')
-        .map((field) => ({
-          fieldKey: field.key,
-          target: {
-            label: field.label,
-            ...(typeof field?.selector === 'string' && field.selector.trim()
-              ? { selector: field.selector.trim() }
-              : {}),
-            ...(typeof field?.id === 'string' && field.id.trim()
-              ? { id: field.id.trim() }
-              : {}),
-            ...(typeof field?.name === 'string' && field.name.trim()
-              ? { name: field.name.trim() }
-              : {}),
-            ...(typeof field?.requestFieldName === 'string' && field.requestFieldName.trim()
-              ? { name: field.requestFieldName.trim() }
-              : {}),
-            ...(typeof field?.placeholder === 'string' && field.placeholder.trim()
-              ? { placeholder: field.placeholder.trim() }
-              : {}),
-          },
-        })),
-      trigger: {
-        text: triggerLabel,
-        exact: true,
-      },
-      output: {
-        captureKey: 'submitCapture',
-        fieldsKey: 'submitFields',
-        csrfKey: 'csrfToken',
-        filledFieldsKey: 'filledFields',
-        captureEventCountKey: 'captureEventCount',
-        bodyModeKey: 'submitBodyMode',
-        originKey: 'submitOrigin',
-        attachmentFieldMapKey: 'attachmentFieldMap',
-        headersKey: 'submitRequestHeaders',
-        rawBodyKey: 'submitRawBody',
-      },
-    },
-  };
-}
-
-function inferLastDirectLinkTriggerLabel(flow: Record<string, any>) {
-  const preflightSteps = Array.isArray(flow?.runtime?.preflight?.steps)
-    ? flow.runtime.preflight.steps as Array<Record<string, any>>
-    : [];
-  const captureStep = [...preflightSteps].reverse().find((step) => String(step?.builtin || '').trim() === 'capture_form_submit');
-  return String(captureStep?.options?.trigger?.text || '').trim() || undefined;
-}
-
-function inferDirectLinkJumpUrlTemplate(input: {
-  platform: Record<string, any>;
-  submitSteps: Array<Record<string, any>>;
-  preflightSteps: Array<Record<string, any>>;
-}) {
-  const businessOrigin = tryGetUrlOrigin(
-    input.platform.businessBaseUrl,
-    input.platform.targetBaseUrl,
-    input.platform.targetSystem,
-  );
-  const entryUrl = String(input.platform.entryUrl || '').trim();
-  const stepUrls = collectDirectLinkStepUrls([
-    ...input.submitSteps,
-    ...input.preflightSteps,
-  ]);
-
-  if (stepUrls.length === 0) {
-    return undefined;
-  }
-
-  if (businessOrigin) {
-    const matchedBusinessUrl = [...stepUrls]
-      .reverse()
-      .find((value) => safeSameOrigin(value, businessOrigin));
-    if (matchedBusinessUrl) {
-      return matchedBusinessUrl;
-    }
-  }
-
-  const matchedBusinessPath = [...stepUrls]
-    .reverse()
-    .find((value) => {
-      const normalized = normalizeDirectLinkStepUrl(value);
-      if (!normalized) {
-        return false;
-      }
-      if (entryUrl && normalized === entryUrl) {
-        return false;
-      }
-      return !safeSameOrigin(normalized, entryUrl);
-    });
-  if (matchedBusinessPath) {
-    return matchedBusinessPath;
-  }
-
-  return stepUrls[stepUrls.length - 1];
-}
-
-function collectDirectLinkStepUrls(steps: Array<Record<string, any>>) {
-  return steps
-    .filter((step) => String(step?.type || '').trim().toLowerCase() === 'goto')
-    .map((step) => normalizeDirectLinkStepUrl(step?.value))
-    .filter((value): value is string => Boolean(value));
-}
-
-function normalizeDirectLinkStepUrl(value: unknown) {
-  const raw = String(value || '').trim();
-  if (!/^https?:\/\//i.test(raw)) {
-    return undefined;
-  }
-  return raw;
-}
-
-function tryGetUrlOrigin(...values: unknown[]) {
-  for (const value of values) {
-    const raw = String(value || '').trim();
-    if (!raw) {
-      continue;
-    }
-    try {
-      return new URL(raw).origin;
-    } catch {
-      continue;
-    }
-  }
-  return undefined;
-}
-
-function safeSameOrigin(left: string, right: string) {
-  if (!left || !right) {
-    return false;
-  }
-  try {
-    return new URL(left).origin === new URL(right).origin;
-  } catch {
-    return left === right;
-  }
-}
-
-function inferDirectLinkCompletionKind(
-  submitSteps: Array<Record<string, any>>,
-  preflightSteps: Array<Record<string, any>>,
-) {
-  const clickLabels = [...submitSteps, ...preflightSteps]
-    .filter((step) => String(step?.type || '').trim().toLowerCase() === 'click')
-    .map((step) => String(step?.target?.label || step?.target?.value || step?.value || '').trim())
-    .filter(Boolean);
-  const triggerLabel = clickLabels[clickLabels.length - 1] || inferLastDirectLinkTriggerLabel({ runtime: { preflight: { steps: preflightSteps } } }) || '';
-  return /保存|草稿|待发/u.test(triggerLabel) ? 'draft' : 'submitted';
-}
-
-function parseStructuredTextGuideDocument(guideText: string) {
+export function parseStructuredTextGuideDocument(guideText: string) {
   const rawLines = guideText
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -1490,6 +1180,7 @@ function parseStructuredTextGuideDocument(guideText: string) {
     || isGuideFieldSectionHeader(line)
     || isGuideFillFieldSectionHeader(line)
     || isGuideUploadFieldSectionHeader(line)
+    || isGuideSpecialNotesSectionHeader(line)
     || isGuideTestDataSectionHeader(line),
   );
   if (!hasFlowHeader || !hasStructuredSectionAnchor) {
@@ -1525,6 +1216,7 @@ function parseStructuredTextGuideDocument(guideText: string) {
     | 'flow_fields'
     | 'flow_fill_fields'
     | 'flow_upload_fields'
+    | 'flow_special_notes'
     | 'flow_examples' = 'preamble';
   let currentFlow: {
     processName: string;
@@ -1614,12 +1306,20 @@ function parseStructuredTextGuideDocument(guideText: string) {
       continue;
     }
 
+    if (isGuideSpecialNotesSectionHeader(line)) {
+      if (currentFlow) {
+        currentSection = 'flow_special_notes';
+      }
+      continue;
+    }
+
     if (
       (currentSection === 'flow_meta'
         || currentSection === 'flow_steps'
         || currentSection === 'flow_fields'
         || currentSection === 'flow_fill_fields'
         || currentSection === 'flow_upload_fields'
+        || currentSection === 'flow_special_notes'
         || currentSection === 'flow_examples')
       && currentFlow
     ) {
@@ -1714,6 +1414,10 @@ function isGuideUploadFieldSectionHeader(line: string) {
 
 function isGuideTestDataSectionHeader(line: string) {
   return /^(?:#{1,6}\s*)?(?:测试样例|测试数据|样例|示例数据)\s*[:：]?$/u.test(line);
+}
+
+function isGuideSpecialNotesSectionHeader(line: string) {
+  return /^(?:#{1,6}\s*)?(?:特殊说明|补充说明|备注说明)\s*[:：]?$/u.test(line);
 }
 
 function isGuideGlobalSectionHeader(line: string) {
@@ -1875,9 +1579,6 @@ function parseGuideFieldDefinitionLine(line: string, forcedType?: string) {
       .filter(Boolean)
       .join('；');
     const resolvedType = type || resolveGuideImplicitFieldType({
-      label,
-      description,
-      example,
       options,
       multiple,
       uploadRequirements,
@@ -1918,9 +1619,6 @@ function parseGuideFieldDefinitionLine(line: string, forcedType?: string) {
       .filter(Boolean)
       .join('；');
     const resolvedType = type || resolveGuideImplicitFieldType({
-      label,
-      description,
-      example,
       options,
       multiple,
       uploadRequirements,
@@ -2003,6 +1701,13 @@ function normalizeGuideStructuredLine(line: string) {
     .trim();
 }
 
+function toRecord(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {};
+  }
+  return value as Record<string, any>;
+}
+
 function escapeGuideRegex(value: string) {
   return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -2046,9 +1751,6 @@ function normalizeGuideFieldTypeValue(value?: string) {
 }
 
 function resolveGuideImplicitFieldType(input: {
-  label?: string;
-  description?: string;
-  example?: string;
   options?: string[];
   multiple?: boolean;
   uploadRequirements?: string;
@@ -2059,109 +1761,7 @@ function resolveGuideImplicitFieldType(input: {
   if (input.uploadRequirements) {
     return 'file';
   }
-  if (looksLikeGuideFileField(input)) {
-    return 'file';
-  }
-  if (looksLikeGuideDateField(input)) {
-    return 'date';
-  }
-  if (looksLikeGuideTextareaField(input)) {
-    return 'textarea';
-  }
   return undefined;
-}
-
-function looksLikeGuideDateField(input: {
-  label?: string;
-  description?: string;
-  example?: string;
-}) {
-  const haystack = [
-    input.label,
-    input.description,
-    input.example,
-  ]
-    .map((item) => String(item || '').trim())
-    .filter(Boolean)
-    .join(' ');
-
-  if (!haystack) {
-    return false;
-  }
-
-  if (!/(日期|时间|起始|开始|结束|截止|到期|返校|返程|销假|生效|失效|date|time)/iu.test(haystack)) {
-    return false;
-  }
-
-  return /(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:日|号)?|\d{1,2}[/-]\d{1,2}|今天|明天|后天|下周|本周|周[一二三四五六日天])/u.test(haystack);
-}
-
-function looksLikeGuideFileField(input: {
-  label?: string;
-  description?: string;
-  example?: string;
-}) {
-  const haystack = [
-    input.label,
-    input.description,
-    input.example,
-  ]
-    .map((item) => String(item || '').trim())
-    .filter(Boolean)
-    .join(' ');
-
-  if (!haystack) {
-    return false;
-  }
-
-  if (/(不是上传|非上传|无需上传|不需要上传|仅填写|只是填写|仅需填写|不是附件入口|不是上传入口)/iu.test(haystack)) {
-    return false;
-  }
-
-  const example = String(input.example || '').trim();
-  const hasUploadVerb = /(上传|upload)/iu.test(haystack);
-  const hasAttachmentNoun = /(附件|附加|attachment)/iu.test(haystack);
-  const hasFileExtensionExample = /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|zip|rar|jpg|jpeg|png|txt)$/iu.test(example);
-  const hasFileEvidence = hasFileExtensionExample
-    || /(文件|材料|文档|图片|压缩包|扫描件|合同|证明)/iu.test([
-      input.description,
-      input.example,
-    ]
-      .map((item) => String(item || '').trim())
-      .filter(Boolean)
-      .join(' '));
-
-  if (hasUploadVerb) {
-    return true;
-  }
-
-  return hasAttachmentNoun && hasFileEvidence;
-}
-
-function looksLikeGuideTextareaField(input: {
-  label?: string;
-  description?: string;
-  example?: string;
-}) {
-  const haystack = [
-    input.label,
-    input.description,
-    input.example,
-  ]
-    .map((item) => String(item || '').trim())
-    .filter(Boolean)
-    .join(' ');
-
-  if (!haystack) {
-    return false;
-  }
-
-  if (/(事由|原因|详情|说明|内容|备注|经过|描述|情况|理由|summary|detail|description|remark)/iu.test(haystack)) {
-    return true;
-  }
-
-  const example = String(input.example || '').trim();
-  return example.length >= 20 && /[，。；：:]/u.test(example);
 }
 
 function extractGuideFieldOptions(tokens: string[]) {
@@ -2353,15 +1953,13 @@ function hydrateGuideFieldDefinitions(input: {
     const description = typeof definition.description === 'string'
       ? String(definition.description).trim()
       : undefined;
+    const lowConfidenceTextInference = isLowConfidenceGuideDescription(description);
     const example = typeof definition.example === 'string'
       ? String(definition.example).trim()
       : undefined;
     const normalizedOptions = normalizeGuideFieldOptions(definition.options);
     const inferredType = normalizeGuideFieldTypeValue(definition.type)
       || resolveGuideImplicitFieldType({
-        label,
-        description,
-        example,
         multiple: typeof definition.multiple === 'boolean' ? definition.multiple : undefined,
         options: normalizedOptions?.map((option) => option.value) || [],
       })
@@ -2373,6 +1971,20 @@ function hydrateGuideFieldDefinitions(input: {
       inferredType,
     );
     const field = input.fields.find((item) => item.key === fieldKey);
+    if (field) {
+      (field as Record<string, any>).role = inferredType === 'file'
+        ? 'attachment'
+        : ((field as Record<string, any>).role || 'applicant_input');
+      (field as Record<string, any>).semantic = {
+        ...toRecord((field as Record<string, any>).semantic),
+        sourceScope: lowConfidenceTextInference ? 'step_inferred' : 'declared_field',
+        declaredSection: inferredType === 'file' ? 'upload' : 'fill',
+      };
+      (field as Record<string, any>).uiHints = {
+        ...(toRecord((field as Record<string, any>).uiHints)),
+        ...(lowConfidenceTextInference ? { fieldConfidence: 'low', sourceEvidence: 'text_only' } : {}),
+      };
+    }
     if (field && definition.required !== undefined) {
       field.required = definition.required;
     }
@@ -2435,12 +2047,10 @@ function hydrateGuideFieldDefinitions(input: {
       continue;
     }
 
-    const fieldKey = ensureGuideField(
-      input.fields,
-      input.fieldKeyByLabel,
-      label,
-      'text',
-    );
+    const fieldKey = input.fieldKeyByLabel.get(label);
+    if (!fieldKey) {
+      continue;
+    }
     const field = input.fields.find((item) => item.key === fieldKey);
     if (field && !field.example) {
       field.example = value;
@@ -2449,6 +2059,14 @@ function hydrateGuideFieldDefinitions(input: {
   }
 
   return normalizedTestData;
+}
+
+function isLowConfidenceGuideDescription(description?: string) {
+  const normalized = String(description || '').trim();
+  if (!normalized) {
+    return false;
+  }
+  return /页面文本推断/u.test(normalized) || /待实测确认/u.test(normalized);
 }
 
 function tryAssignGuidePlatformConfig(target: Record<string, any>, line: string) {
@@ -2637,9 +2255,6 @@ function parseGuideInstruction(line: string, commands: string[]) {
     .map((segment) => normalizeGuideFieldTypeValue(segment))
     .find(Boolean)
     || resolveGuideImplicitFieldType({
-      label,
-      description,
-      example,
       options,
       multiple,
       uploadRequirements,
@@ -2772,28 +2387,9 @@ function normalizePageAutomationBundle(
 }
 
 function isDirectLinkDefinition(definition: Record<string, any> | null | undefined) {
-  if (!definition || typeof definition !== 'object') {
-    return false;
-  }
-
-  const metadata = definition.metadata && typeof definition.metadata === 'object'
-    ? definition.metadata as Record<string, any>
-    : {};
-  const accessMode = String(definition.accessMode || metadata.accessMode || '').trim().toLowerCase();
-  const sourceType = String(definition.sourceType || metadata.sourceType || '').trim().toLowerCase();
-
-  return accessMode === 'direct_link'
-    || sourceType === 'direct_link'
-    || hasNetworkRequest(definition.runtime?.networkSubmit)
-    || hasNetworkRequest(definition.runtime?.networkStatus);
+  return isDirectLinkPageFlowDefinition(definition);
 }
 
 function hasNetworkRequest(value: unknown) {
-  return Boolean(
-    value
-    && typeof value === 'object'
-    && !Array.isArray(value)
-    && typeof (value as Record<string, any>).url === 'string'
-    && (value as Record<string, any>).url.trim(),
-  );
+  return hasPageFlowNetworkRequest(value);
 }

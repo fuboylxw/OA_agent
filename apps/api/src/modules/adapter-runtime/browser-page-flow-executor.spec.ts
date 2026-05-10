@@ -1,6 +1,6 @@
-import { BrowserRpaExecutor } from './browser-rpa-executor';
+import { BrowserPageFlowExecutor } from './browser-page-flow-executor';
 
-describe('BrowserRpaExecutor', () => {
+describe('BrowserPageFlowExecutor', () => {
   it('uses action result mapping for submit and queryStatus results', async () => {
     const runtime = {
       run: jest.fn()
@@ -43,7 +43,7 @@ describe('BrowserRpaExecutor', () => {
         }),
     };
 
-    const executor = new BrowserRpaExecutor(runtime as any);
+    const executor = new BrowserPageFlowExecutor(runtime as any);
     const flow = {
       processCode: 'leave_request',
       processName: 'Leave Request',
@@ -126,7 +126,7 @@ describe('BrowserRpaExecutor', () => {
       }),
     };
 
-    const executor = new BrowserRpaExecutor(runtime as any);
+    const executor = new BrowserPageFlowExecutor(runtime as any);
     const result = await executor.execute({
       action: 'submit',
       flow: {

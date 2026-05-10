@@ -1,7 +1,7 @@
 import type { OAAdapter } from '@uniflow/oa-adapters';
-import type { RpaRuntimeDefinition, VisionStartContext } from '@uniflow/shared-types';
+import type { PageRuntimeDefinition, VisionStartContext } from '@uniflow/shared-types';
 import type { PlatformTicketResult } from '../adapter-runtime/platform-ticket-broker';
-import type { LoadedRpaFlow } from '../adapter-runtime/prisma-rpa-flow-loader';
+import type { LoadedPageFlow } from '../adapter-runtime/prisma-page-flow-loader';
 
 export interface ApiDeliveryExecutionContext {
   path: 'api';
@@ -12,9 +12,9 @@ export interface UrlDeliveryExecutionContext {
   path: 'url';
   action: 'submit' | 'queryStatus';
   authConfig: Record<string, any>;
-  rpaFlow?: LoadedRpaFlow;
+  pageFlow?: LoadedPageFlow;
   ticket: PlatformTicketResult;
-  runtime: RpaRuntimeDefinition;
+  runtime: PageRuntimeDefinition;
   navigation: {
     entryUrl?: string;
     jumpUrlTemplate?: string;
@@ -27,15 +27,15 @@ export interface VisionObservationContext {
   startContext?: VisionStartContext;
   templateBundleRef?: string;
   ocrReady: boolean;
-  snapshotMode?: RpaRuntimeDefinition['snapshotMode'];
+  snapshotMode?: PageRuntimeDefinition['snapshotMode'];
 }
 
 export interface VisionDeliveryExecutionContext {
   path: 'vision';
   action: 'submit' | 'queryStatus';
   authConfig: Record<string, any>;
-  rpaFlow?: LoadedRpaFlow;
+  pageFlow?: LoadedPageFlow;
   ticket: PlatformTicketResult;
-  runtime: RpaRuntimeDefinition;
+  runtime: PageRuntimeDefinition;
   observation: VisionObservationContext;
 }

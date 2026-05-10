@@ -1,3 +1,8 @@
+import {
+  resolveConfiguredAccessMode as resolveConfiguredAccessModeShared,
+  resolvePublishedAccessMode as resolvePublishedAccessModeShared,
+} from '@uniflow/shared-types';
+
 export type AccessModeKey = 'backend_api' | 'direct_link' | 'text_guide';
 export type ResolvedAccessModeKey = AccessModeKey | 'hybrid' | 'unknown';
 
@@ -42,26 +47,6 @@ function asRecord(value: unknown): Record<string, any> {
   return value as Record<string, any>;
 }
 
-function normalizeAccessMode(value: unknown): AccessModeKey | null {
-  const normalized = String(value || '').trim().toLowerCase();
-  if (normalized === 'backend_api' || normalized === 'direct_link' || normalized === 'text_guide') {
-    return normalized;
-  }
-  return null;
-}
-
-function normalizeBootstrapMode(value: unknown): 'api_only' | 'rpa_only' | 'hybrid' | null {
-  const normalized = String(value || '').trim().toLowerCase();
-  if (normalized === 'api_only' || normalized === 'rpa_only' || normalized === 'hybrid') {
-    return normalized;
-  }
-  return null;
-}
-
-function normalizeSourceType(value: unknown) {
-  return String(value || '').trim().toLowerCase();
-}
-
 function normalizeModeList(value: unknown) {
   if (!Array.isArray(value)) return [] as string[];
   return Array.from(new Set(
@@ -69,28 +54,6 @@ function normalizeModeList(value: unknown) {
       .map((item) => String(item || '').trim().toLowerCase())
       .filter(Boolean),
   ));
-}
-
-function hasNetworkRequest(value: unknown) {
-  const request = asRecord(value);
-  return Boolean(
-    String(request.url || '').trim()
-    || String(request.path || '').trim()
-    || String(request.endpoint || '').trim(),
-  );
-}
-
-function hasUrlRuntimeHints(rpaDefinition: unknown) {
-  const flow = asRecord(rpaDefinition);
-  const platform = asRecord(flow.platform);
-  const runtime = asRecord(flow.runtime);
-  const portalSsoBridge = asRecord(platform.portalSsoBridge);
-
-  return Boolean(
-    String(platform.jumpUrlTemplate || '').trim()
-    || String(platform.ticketBrokerUrl || '').trim()
-    || String(portalSsoBridge.targetPathTemplate || '').trim(),
-  ) || hasNetworkRequest(runtime.networkSubmit) || hasNetworkRequest(runtime.networkStatus);
 }
 
 export function readExecutionModes(uiHints: unknown) {
@@ -128,64 +91,12 @@ export function humanizeExecutionMode(mode: string) {
 }
 
 export function resolveAccessModeFromAuthConfig(authConfig: unknown): AccessModeKey | null {
-  const config = asRecord(authConfig);
-  const explicit = normalizeAccessMode(config.accessMode);
-  if (explicit) {
-    return explicit;
-  }
-
-  const bootstrapMode = normalizeBootstrapMode(config.bootstrapMode);
-  if (bootstrapMode === 'api_only') return 'backend_api';
-  if (bootstrapMode === 'rpa_only') return 'direct_link';
-  return null;
+  return resolveConfiguredAccessModeShared(authConfig);
 }
 
 export function resolvePublishedAccessMode(input: {
   uiHints?: unknown;
   authConfig?: unknown;
 }): ResolvedAccessModeKey {
-  const uiHints = asRecord(input.uiHints);
-  const authConfig = asRecord(input.authConfig);
-  const rpaDefinition = asRecord(uiHints.rpaDefinition);
-  const metadata = asRecord(rpaDefinition.metadata);
-
-  const explicitAccessMode = normalizeAccessMode(
-    uiHints.accessMode
-    || rpaDefinition.accessMode,
-  );
-  if (explicitAccessMode) {
-    return explicitAccessMode;
-  }
-
-  const sourceType = normalizeSourceType(
-    uiHints.rpaSourceType
-    || uiHints.sourceType
-    || rpaDefinition.sourceType
-    || metadata.sourceType,
-  );
-  if (sourceType === 'text_guide') return 'text_guide';
-  if (sourceType === 'direct_link') return 'direct_link';
-
-  const executionModes = readExecutionModes(uiHints);
-  const allModes = new Set([...executionModes.submit, ...executionModes.queryStatus]);
-  const hasUrl = allModes.has('url') || hasUrlRuntimeHints(rpaDefinition);
-  const hasApi = allModes.has('api');
-
-  if (hasUrl && hasApi) {
-    return resolveAccessModeFromAuthConfig(authConfig) || 'hybrid';
-  }
-  if (hasUrl) return 'direct_link';
-  if (hasApi) return 'backend_api';
-
-  const fromAuthConfig = resolveAccessModeFromAuthConfig(authConfig);
-  if (fromAuthConfig) {
-    return fromAuthConfig;
-  }
-
-  const bootstrapMode = normalizeBootstrapMode(uiHints.bootstrapMode || authConfig.bootstrapMode);
-  if (bootstrapMode === 'hybrid') return 'hybrid';
-  if (bootstrapMode === 'api_only') return 'backend_api';
-  if (bootstrapMode === 'rpa_only') return 'direct_link';
-
-  return 'unknown';
+  return resolvePublishedAccessModeShared(input);
 }

@@ -341,7 +341,7 @@ describe('BrowserActionExecutor', () => {
         },
         filledFields: {
           field_2: false,
-          '用印附件': false,
+          '附件材料': false,
         },
       }),
       stabilize: jest.fn().mockResolvedValue(undefined),
@@ -368,7 +368,7 @@ describe('BrowserActionExecutor', () => {
       extractedValues: {
         filledFields: {
           field_2: true,
-          '用印附件': true,
+          '附件材料': true,
         },
       },
       artifacts: {},
@@ -388,12 +388,12 @@ describe('BrowserActionExecutor', () => {
     expect(result.extractedValues).toEqual(expect.objectContaining({
       filledFields: {
         field_2: true,
-        '用印附件': true,
+        '附件材料': true,
       },
     }));
     expect(tab.extractedValues.filledFields).toEqual({
       field_2: true,
-      '用印附件': true,
+      '附件材料': true,
     });
   });
 
@@ -407,8 +407,8 @@ describe('BrowserActionExecutor', () => {
         ref: 'upload-field-2',
         role: 'upload',
         fieldKey: 'field_2',
-        label: '用印附件',
-        text: '用印附件',
+        label: '附件材料',
+        text: '附件材料',
       }),
     };
     const securityPolicy = {
@@ -429,7 +429,7 @@ describe('BrowserActionExecutor', () => {
         attachments: [
           {
             fieldKey: 'field_2',
-            filename: 'seal.pdf',
+            filename: 'attachment.pdf',
           },
         ],
       },
@@ -445,8 +445,8 @@ describe('BrowserActionExecutor', () => {
         fieldKey: 'field_2',
         target: {
           kind: 'upload',
-          value: '用印附件',
-          label: '用印附件',
+          value: '附件材料',
+          label: '附件材料',
         },
       } as any,
       0,
@@ -456,8 +456,66 @@ describe('BrowserActionExecutor', () => {
     expect(engine.upload).toHaveBeenCalled();
     expect(tab.extractedValues.filledFields).toEqual(expect.objectContaining({
       field_2: true,
-      '用印附件': true,
+      '附件材料': true,
     }));
+  });
+
+  it('records generic field failure evidence when browser locator resolution fails', async () => {
+    const engine = {
+      input: jest.fn().mockRejectedValue(new Error('Unable to build locator for browser element adhoc-field_1')),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue(undefined),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+    const tab = {
+      tabId: 'tab-1',
+      payload: {
+        formData: {
+          field_1: '示例值',
+        },
+      },
+      extractedValues: {},
+      artifacts: {},
+    } as any;
+
+    await expect(executor.executeStep(
+      { sessionId: 'session-1' } as any,
+      tab,
+      {
+        type: 'input',
+        fieldKey: 'field_1',
+        target: {
+          kind: 'text',
+          value: '字段一',
+          label: '字段一',
+        },
+        description: '填写字段一',
+      } as any,
+      0,
+      'snapshot-field-failure',
+    )).rejects.toThrow('Unable to build locator');
+
+    expect(tab.extractedValues.fieldFailures).toEqual({
+      field_1: expect.objectContaining({
+        fieldKey: 'field_1',
+        stepType: 'input',
+        effectiveAction: 'input',
+        failureType: 'locator_missing',
+        label: '字段一',
+        elementRef: 'adhoc-field_1',
+      }),
+    });
   });
 
   it('resolves builtin evaluate plugins without embedding raw per-flow scripts', async () => {
@@ -556,12 +614,12 @@ describe('BrowserActionExecutor', () => {
     };
     const refCache = {
       resolveElement: jest.fn().mockReturnValue({
-        ref: 'seal-school',
+        ref: 'choice-option-a',
         role: 'radio',
-        selector: '#seal-school',
-        fieldKey: 'seal_type',
-        label: '学校公章',
-        text: '学校公章',
+        selector: '#choice-option-a',
+        fieldKey: 'choice_type',
+        label: '选项甲',
+        text: '选项甲',
       }),
     };
     const securityPolicy = {
@@ -581,7 +639,7 @@ describe('BrowserActionExecutor', () => {
         tabId: 'tab-1',
         payload: {
           formData: {
-            seal_type: '学校公章',
+            choice_type: '选项甲',
           },
         },
         extractedValues: {},
@@ -589,8 +647,8 @@ describe('BrowserActionExecutor', () => {
       } as any,
       {
         type: 'select',
-        fieldKey: 'seal_type',
-        description: '勾选用印类型',
+        fieldKey: 'choice_type',
+        description: '勾选选项组',
         options: {
           __runtime: {
             repairedElementRole: 'radio',
@@ -605,13 +663,79 @@ describe('BrowserActionExecutor', () => {
       expect.anything(),
       expect.anything(),
       expect.objectContaining({
-        ref: 'seal-school',
+        ref: 'choice-option-a',
         role: 'radio',
-        selector: '#seal-school',
+        selector: '#choice-option-a',
       }),
       undefined,
     );
     expect(engine.select).not.toHaveBeenCalled();
+  });
+
+  it('keeps select semantics for checkbox-like elements when the value is multi-choice', async () => {
+    const engine = {
+      click: jest.fn().mockResolvedValue(undefined),
+      select: jest.fn().mockResolvedValue(undefined),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'seal-group',
+        role: 'checkbox',
+        selector: '#seal-group',
+        fieldKey: 'select_type',
+        label: '选项组',
+        text: '选项组',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    await executor.executeStep(
+      { sessionId: 'session-1' } as any,
+      {
+        tabId: 'tab-1',
+        payload: {
+          formData: {
+            select_type: ['选项甲', '选项乙'],
+          },
+        },
+        extractedValues: {},
+        artifacts: {},
+      } as any,
+      {
+        type: 'select',
+        fieldKey: 'select_type',
+        description: '勾选选项组',
+        options: {
+          __runtime: {
+            repairedElementRole: 'checkbox',
+          },
+        },
+      },
+      0,
+      'snapshot-select-repair-multi',
+    );
+
+    expect(engine.select).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        ref: 'seal-group',
+        role: 'checkbox',
+        selector: '#seal-group',
+      }),
+      ['选项甲', '选项乙'],
+    );
+    expect(engine.click).not.toHaveBeenCalled();
   });
 
   it('falls back to repaired element-role hints when ref cache is unavailable', async () => {
@@ -640,7 +764,7 @@ describe('BrowserActionExecutor', () => {
         tabId: 'tab-1',
         payload: {
           formData: {
-            seal_type: '学校公章',
+            choice_type: '选项甲',
           },
         },
         extractedValues: {},
@@ -648,9 +772,9 @@ describe('BrowserActionExecutor', () => {
       } as any,
       {
         type: 'select',
-        fieldKey: 'seal_type',
-        selector: '#seal-school',
-        description: '勾选用印类型',
+        fieldKey: 'choice_type',
+        selector: '#choice-option-a',
+        description: '勾选选项组',
         options: {
           __runtime: {
             repairedElementRole: 'radio',
@@ -666,8 +790,8 @@ describe('BrowserActionExecutor', () => {
       expect.anything(),
       expect.objectContaining({
         role: 'radio',
-        selector: '#seal-school',
-        fieldKey: 'seal_type',
+        selector: '#choice-option-a',
+        fieldKey: 'choice_type',
       }),
       undefined,
     );

@@ -1,7 +1,7 @@
 import { inflateSync } from 'zlib';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { BrowserSnapshotElement, RpaTargetDefinition } from '@uniflow/shared-types';
+import type { BrowserSnapshotElement, PageTargetDefinition } from '@uniflow/shared-types';
 
 interface DecodedPng {
   width: number;
@@ -24,7 +24,7 @@ export interface PixelTemplateMatchResult {
 export class PngImageTemplateMatcher {
   async matchTargetOnScreenshot(
     screenshot: Buffer,
-    target: RpaTargetDefinition,
+    target: PageTargetDefinition,
     candidates: BrowserSnapshotElement[],
   ): Promise<PixelTemplateMatchResult> {
     const templateBuffer = await this.loadTemplateBuffer(target);
@@ -56,7 +56,7 @@ export class PngImageTemplateMatcher {
     return best;
   }
 
-  private async loadTemplateBuffer(target: RpaTargetDefinition) {
+  private async loadTemplateBuffer(target: PageTargetDefinition) {
     if (target.imageUrl?.startsWith('data:image/png;base64,')) {
       return Buffer.from(target.imageUrl.split(',')[1] || '', 'base64');
     }

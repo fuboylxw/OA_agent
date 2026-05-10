@@ -1,15 +1,24 @@
 import { ProcessLibraryService } from './process-library.service';
 import { PrismaService } from '../common/prisma.service';
 import { TextGuideLlmParserService } from '../bootstrap/text-guide-llm-parser.service';
+import { BootstrapRuntimeProbeValidationService } from '../bootstrap/bootstrap-runtime-probe-validation.service';
+import { BootstrapRuntimeLearningService } from '../bootstrap/bootstrap-runtime-learning.service';
 import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
 import { DeliveryOrchestratorService } from '../delivery-runtime/delivery-orchestrator.service';
+import { ProcessToolRegistryService } from './process-tool-registry.service';
 
 describe('ProcessLibraryService', () => {
   let service: ProcessLibraryService;
   let prisma: any;
   let textGuideLlmParserService: Pick<TextGuideLlmParserService, 'parse'>;
-  let adapterRuntimeService: Pick<AdapterRuntimeService, 'createApiAdapterForConnector' | 'createRpaAdapterForConnector' | 'destroyAdapter' | 'resolveAuthConfigForExecution'>;
-  let deliveryOrchestrator: Pick<DeliveryOrchestratorService, 'submit'>;
+  let bootstrapRuntimeLearningService: Pick<BootstrapRuntimeLearningService, 'learnFromDeliveryProbe'>;
+  let adapterRuntimeService: Pick<AdapterRuntimeService, 'createApiAdapterForConnector' | 'createPageFlowAdapterForConnector' | 'destroyAdapter' | 'resolveAuthConfigForExecution'>;
+  let deliveryOrchestrator: Pick<DeliveryOrchestratorService, 'submit' | 'queryStatus'>;
+  let bootstrapRuntimeProbeValidationService: Pick<BootstrapRuntimeProbeValidationService, 'validateRuntime'>;
+  let processToolRegistryService: Pick<
+    ProcessToolRegistryService,
+    'registerPublishedTemplate' | 'syncTemplateValidation' | 'learnCallableProjectionFromExecution'
+  >;
 
   const validFlowContent = JSON.stringify({
     flows: [{
@@ -97,14 +106,39 @@ describe('ProcessLibraryService', () => {
     };
     adapterRuntimeService = {
       createApiAdapterForConnector: jest.fn(),
-      createRpaAdapterForConnector: jest.fn(),
+      createPageFlowAdapterForConnector: jest.fn(),
       destroyAdapter: jest.fn().mockResolvedValue(undefined),
       resolveAuthConfigForExecution: jest.fn().mockResolvedValue({
         sessionCookie: 'SESSION=ready',
       }),
     };
+    bootstrapRuntimeLearningService = {
+      learnFromDeliveryProbe: jest.fn().mockResolvedValue({
+        updated: true,
+        bootstrapJobId: 'bootstrap-1',
+        learnedFieldCount: 2,
+      }),
+    };
     deliveryOrchestrator = {
       submit: jest.fn(),
+      queryStatus: jest.fn(),
+    };
+    bootstrapRuntimeProbeValidationService = {
+      validateRuntime: jest.fn(),
+    };
+    processToolRegistryService = {
+      registerPublishedTemplate: jest.fn().mockResolvedValue({
+        registryId: 'registry-1',
+        versionId: 'version-1',
+        toolName: 'process_leave_request',
+      }),
+      syncTemplateValidation: jest.fn().mockResolvedValue(null),
+      learnCallableProjectionFromExecution: jest.fn().mockResolvedValue({
+        updated: true,
+        reason: 'projection_learned',
+        fieldCount: 1,
+        excludedFieldKeys: [],
+      }),
     };
 
     prisma = {
@@ -145,8 +179,9 @@ describe('ProcessLibraryService', () => {
     service = new ProcessLibraryService(
       prisma as unknown as PrismaService,
       textGuideLlmParserService as TextGuideLlmParserService,
-      adapterRuntimeService as AdapterRuntimeService,
-      deliveryOrchestrator as DeliveryOrchestratorService,
+      bootstrapRuntimeLearningService as BootstrapRuntimeLearningService,
+      processToolRegistryService as ProcessToolRegistryService,
+      bootstrapRuntimeProbeValidationService as BootstrapRuntimeProbeValidationService,
     );
   });
 
@@ -234,6 +269,26 @@ describe('ProcessLibraryService', () => {
             },
           },
         ],
+        artifacts: [
+          {
+            artifactKey: 'flow_model_ir:leave_request',
+            createdAt: new Date('2026-04-24T01:05:00.000Z'),
+            content: {
+              processCode: 'leave_request',
+              sourceMaturity: 'semantic_draft',
+              verificationState: {
+                runtimeVerifiedFieldCount: 2,
+                semanticOnlyFieldCount: 1,
+                completenessScore: 0.78,
+                controlCoverageScore: 0.83,
+                tableCoverageScore: 0.58,
+                branchCoverageScore: 0.64,
+                businessTruthScore: 0.81,
+                publishRisk: 'medium',
+              },
+            },
+          },
+        ],
       },
     ]);
 
@@ -256,6 +311,215 @@ describe('ProcessLibraryService', () => {
             reason: 'Direct-link flow validated with submit-only capability',
             endpointCheckedCount: 1,
             endpointPassedCount: 1,
+            runtimeVerifiedFieldCount: 2,
+            semanticOnlyFieldCount: 1,
+            completenessScore: 0.78,
+            controlCoverageScore: 0.83,
+            tableCoverageScore: 0.58,
+            branchCoverageScore: 0.64,
+            businessTruthScore: 0.81,
+            publishRisk: 'medium',
+            sourceMaturity: 'semantic_draft',
+          }),
+        }),
+      }),
+    ]);
+  });
+
+  it('hydrates runtimeValidation from bootstrap runtime artifacts when available', async () => {
+    prisma.processTemplate.findMany.mockResolvedValue([
+      {
+        id: 'template-runtime-1',
+        connectorId: 'connector-runtime-1',
+        processCode: 'leave_request',
+        processName: '请假申请',
+        processCategory: 'hr',
+        version: 1,
+        status: 'published',
+        falLevel: 'F2',
+        uiHints: {
+          runtimeManifest: {
+            version: 1,
+          },
+        },
+        createdAt: new Date('2026-04-24T00:00:00.000Z'),
+        updatedAt: new Date('2026-04-24T00:00:00.000Z'),
+        connector: {
+          id: 'connector-runtime-1',
+          name: '历史连接器',
+          identityScope: 'both',
+          oaType: 'form-page',
+          oclLevel: 'OCL2',
+        },
+      },
+    ]);
+    prisma.bootstrapJob.findMany.mockResolvedValue([
+      {
+        connectorId: 'connector-runtime-1',
+        completedAt: new Date('2026-04-24T01:00:00.000Z'),
+        updatedAt: new Date('2026-04-24T01:00:00.000Z'),
+        flowIRs: [],
+        artifacts: [
+          {
+            artifactType: 'flow_model_ir',
+            artifactKey: 'flow_model_ir:leave_request',
+            createdAt: new Date('2026-04-24T01:05:00.000Z'),
+            content: {
+              processCode: 'leave_request',
+              sourceMaturity: 'semantic_draft',
+              verificationState: {
+                runtimeVerifiedFieldCount: 2,
+                semanticOnlyFieldCount: 1,
+                completenessScore: 0.78,
+                controlCoverageScore: 0.83,
+                tableCoverageScore: 0.58,
+                branchCoverageScore: 0.64,
+                businessTruthScore: 0.81,
+                publishRisk: 'medium',
+              },
+            },
+          },
+          {
+            artifactType: 'runtime_contract',
+            artifactKey: 'runtime_contract:pre_publish',
+            createdAt: new Date('2026-04-24T01:06:00.000Z'),
+            content: {
+              processCode: 'leave_request',
+              flowContracts: [
+                {
+                  processCode: 'leave_request',
+                  publishable: true,
+                  overall: 'passed',
+                  reason: '通过',
+                },
+              ],
+            },
+          },
+          {
+            artifactType: 'runtime_evidence',
+            artifactKey: 'runtime_evidence:runtime_validation',
+            createdAt: new Date('2026-04-24T01:07:00.000Z'),
+            content: {
+              processFindings: [
+                {
+                  processCode: 'leave_request',
+                  overall: 'passed',
+                  reason: '草稿已保存',
+                },
+              ],
+            },
+          },
+          {
+            artifactType: 'validation_decision',
+            artifactKey: 'validation_decision:pre_publish',
+            createdAt: new Date('2026-04-24T01:08:00.000Z'),
+            content: {
+              decision: {
+                decision: 'pass',
+                publishable: true,
+                reason: '允许发布',
+              },
+              criticReports: [
+                {
+                  processCode: 'leave_request',
+                  processName: '请假申请',
+                  publishable: true,
+                  publishRisk: 'low',
+                  blockedReasons: [],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]);
+
+    const items = await service.list('tenant-1');
+
+    expect(items).toEqual([
+      expect.objectContaining({
+        processCode: 'leave_request',
+        uiHints: expect.objectContaining({
+          runtimeValidation: expect.objectContaining({
+            runtimeContract: expect.objectContaining({
+              flowContracts: expect.any(Array),
+            }),
+            runtimeEvidence: expect.objectContaining({
+              processFindings: expect.any(Array),
+            }),
+            validationDecision: expect.objectContaining({
+              decision: 'pass',
+            }),
+          }),
+        }),
+      }),
+    ]);
+  });
+
+  it('falls back to flow IR validation when bootstrap_artifacts table is missing', async () => {
+    prisma.processTemplate.findMany.mockResolvedValue([
+      {
+        id: 'template-legacy-2',
+        connectorId: 'connector-legacy-2',
+        processCode: 'seal_apply',
+        processName: '用印申请',
+        processCategory: 'office',
+        version: 1,
+        status: 'published',
+        falLevel: 'F2',
+        uiHints: null,
+        createdAt: new Date('2026-05-01T00:00:00.000Z'),
+        updatedAt: new Date('2026-05-01T00:00:00.000Z'),
+        connector: {
+          id: 'connector-legacy-2',
+          name: '历史连接器2',
+          identityScope: 'both',
+          oaType: 'form-page',
+          oclLevel: 'OCL2',
+        },
+      },
+    ]);
+    prisma.bootstrapJob.findMany
+      .mockRejectedValueOnce({
+        code: 'P2021',
+        meta: {
+          table: 'public.bootstrap_artifacts',
+        },
+      })
+      .mockResolvedValueOnce([
+        {
+          connectorId: 'connector-legacy-2',
+          completedAt: new Date('2026-05-01T01:00:00.000Z'),
+          updatedAt: new Date('2026-05-01T01:00:00.000Z'),
+          flowIRs: [
+            {
+              flowCode: 'seal_apply',
+              metadata: {
+                validation: {
+                  status: 'passed',
+                  reason: 'Fallback validation from flow IR only',
+                  endpointCheckedCount: 1,
+                  endpointPassedCount: 1,
+                  endpointFailedCount: 0,
+                  failedEndpoints: [],
+                },
+              },
+            },
+          ],
+        },
+      ]);
+
+    const items = await service.list('tenant-1');
+
+    expect(prisma.bootstrapJob.findMany).toHaveBeenCalledTimes(2);
+    expect(items).toEqual([
+      expect.objectContaining({
+        processCode: 'seal_apply',
+        uiHints: expect.objectContaining({
+          validationResult: expect.objectContaining({
+            status: 'passed',
+            reason: 'Fallback validation from flow IR only',
+            checkedMode: 'bootstrap_validation',
           }),
         }),
       }),
@@ -270,7 +534,7 @@ describe('ProcessLibraryService', () => {
       processCode: 'leave_request',
       processName: '请假申请',
       falLevel: 'F2',
-      rpaFlowContent: validFlowContent,
+      pageFlowContent: validFlowContent,
     })).rejects.toThrow('所属连接器不存在');
 
     expect(prisma.connector.findFirst).toHaveBeenCalledWith({
@@ -297,7 +561,7 @@ describe('ProcessLibraryService', () => {
     const result = await service.previewManualProcessTemplate('tenant-1', {
       accessMode: 'url',
       authoringMode: 'text',
-      rpaFlowContent: validUrlTextTemplate,
+      pageFlowContent: validUrlTextTemplate,
     });
 
     expect(result).toEqual({
@@ -346,7 +610,7 @@ describe('ProcessLibraryService', () => {
       processCode: 'leave_request',
       processName: '请假申请',
       falLevel: 'F2',
-      rpaFlowContent: JSON.stringify({
+      pageFlowContent: JSON.stringify({
         flows: [
           {
             processCode: 'leave_request',
@@ -376,7 +640,7 @@ describe('ProcessLibraryService', () => {
       processCode: 'leave_request',
       processName: '请假申请',
       falLevel: 'F2',
-      rpaFlowContent: JSON.stringify({
+      pageFlowContent: JSON.stringify({
         flows: [{
           processCode: 'leave_request',
           processName: '请假申请',
@@ -429,7 +693,7 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F3',
       accessMode: 'url',
       authoringMode: 'text',
-      rpaFlowContent: validUrlTextTemplate,
+      pageFlowContent: validUrlTextTemplate,
     });
 
     expect(tx.processTemplate.create).toHaveBeenCalledWith(expect.objectContaining({
@@ -513,23 +777,35 @@ describe('ProcessLibraryService', () => {
       };
     });
 
-    (adapterRuntimeService.createRpaAdapterForConnector as jest.Mock).mockResolvedValue({
-      healthCheck: jest.fn().mockResolvedValue({
-        healthy: true,
-        latencyMs: 12,
-        message: 'Loaded 1 RPA flow definitions',
-      }),
-    });
-    (deliveryOrchestrator.submit as jest.Mock).mockResolvedValue({
-      submitResult: {
-        success: true,
-        submissionId: 'OA-DRAFT-1001',
-        metadata: {
-          completionKind: 'draft',
+    (bootstrapRuntimeProbeValidationService.validateRuntime as jest.Mock).mockResolvedValue({
+      status: 'passed',
+      overall: 'passed',
+      reason: '系统已自动实测通过，并成功到达保存待发/草稿态（业务编号：OA-DRAFT-1001）。',
+      checkedMode: 'system_submit_probe',
+      checkedAt: '2026-05-02T15:00:00.000Z',
+      execution: {
+        submitResult: {
+          success: true,
+          submissionId: 'OA-DRAFT-1001',
+          metadata: {
+            completionKind: 'draft',
+          },
+        },
+        packet: {
+          success: true,
         },
       },
-      packet: {
-        success: true,
+      queryResult: {
+        statusResult: {
+          status: 'draft_saved',
+          statusDetail: {
+            submissionId: 'OA-DRAFT-1001',
+          },
+          timeline: [],
+        },
+        packet: {
+          success: true,
+        },
       },
     });
 
@@ -538,24 +814,41 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F2',
       accessMode: 'url',
       authoringMode: 'text',
-      rpaFlowContent: validUrlTextTemplate,
+      pageFlowContent: validUrlTextTemplate,
     }, {
       userId: 'user-1',
     });
 
     await jest.runOnlyPendingTimersAsync();
 
-    expect(deliveryOrchestrator.submit).toHaveBeenCalledWith(expect.objectContaining({
+    expect(bootstrapRuntimeProbeValidationService.validateRuntime).toHaveBeenCalledWith(expect.objectContaining({
+      templateId: 'template-probe-1',
       connectorId: 'connector-1',
       processCode: 'leave_request',
       processName: '请假申请',
       tenantId: 'tenant-1',
       userId: 'user-1',
-      formData: expect.objectContaining({
-        field_1: '家中有事，需要请假半天',
-        field_2: '2026-04-20',
+      uiHints: expect.objectContaining({
+        runtimeManifest: expect.any(Object),
+      }),
+      accessMode: 'url',
+    }));
+    expect(bootstrapRuntimeLearningService.learnFromDeliveryProbe).toHaveBeenCalledWith(expect.objectContaining({
+      tenantId: 'tenant-1',
+      connectorId: 'connector-1',
+      processCode: 'leave_request',
+      execution: expect.objectContaining({
+        submitResult: expect.objectContaining({
+          success: true,
+          submissionId: 'OA-DRAFT-1001',
+        }),
+        queryResult: expect.objectContaining({
+          status: 'draft_saved',
+        }),
       }),
     }));
+    expect(deliveryOrchestrator.submit).not.toHaveBeenCalled();
+    expect(deliveryOrchestrator.queryStatus).not.toHaveBeenCalled();
     expect(prisma.processTemplate.update).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: 'template-probe-1' },
       data: expect.objectContaining({
@@ -564,6 +857,11 @@ describe('ProcessLibraryService', () => {
             status: 'passed',
             checkedMode: 'system_submit_probe',
             reason: expect.stringContaining('保存待发/草稿态'),
+          }),
+          runtimeValidation: expect.objectContaining({
+            validationDecision: expect.objectContaining({
+              decision: 'pass',
+            }),
           }),
         }),
       }),
@@ -624,21 +922,28 @@ describe('ProcessLibraryService', () => {
       };
     });
 
-    (adapterRuntimeService.resolveAuthConfigForExecution as jest.Mock).mockResolvedValue({});
+    (bootstrapRuntimeProbeValidationService.validateRuntime as jest.Mock).mockResolvedValue({
+      status: 'blocked',
+      overall: 'partial',
+      reason: '系统已完成流程解析，但当前连接器缺少可复用登录态或后端登录配置，无法自动实测。请先完成该业务系统的认证绑定或配置可复用登录能力后再试。',
+      checkedMode: 'system_preflight',
+      checkedAt: '2026-05-02T15:10:00.000Z',
+      endpointChecks: [],
+    });
 
     await service.createManualProcessTemplate('tenant-1', {
       connectorId: '11111111-1111-1111-1111-111111111111',
       falLevel: 'F2',
       accessMode: 'url',
       authoringMode: 'text',
-      rpaFlowContent: validUrlTextTemplate,
+      pageFlowContent: validUrlTextTemplate,
     }, {
       userId: 'user-1',
     });
 
     await jest.runOnlyPendingTimersAsync();
 
-    expect(adapterRuntimeService.createRpaAdapterForConnector).not.toHaveBeenCalled();
+    expect(adapterRuntimeService.createPageFlowAdapterForConnector).not.toHaveBeenCalled();
     expect(deliveryOrchestrator.submit).not.toHaveBeenCalled();
     expect(prisma.processTemplate.update).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: 'template-probe-2' },
@@ -648,6 +953,11 @@ describe('ProcessLibraryService', () => {
             status: 'blocked',
             checkedMode: 'system_preflight',
             reason: expect.stringContaining('缺少可复用登录态或后端登录配置'),
+          }),
+          runtimeValidation: expect.objectContaining({
+            validationDecision: expect.objectContaining({
+              decision: 'retry',
+            }),
           }),
         }),
       }),
@@ -706,7 +1016,7 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F3',
       accessMode: 'url',
       authoringMode: 'text',
-      rpaFlowContent: templateWithoutProcessCode,
+      pageFlowContent: templateWithoutProcessCode,
     });
 
     const createCall = (tx.processTemplate.create as jest.Mock).mock.calls[0][0];
@@ -773,7 +1083,7 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F3',
       accessMode: 'url',
       authoringMode: 'text',
-      rpaFlowContent: inlineUrlTemplate,
+      pageFlowContent: inlineUrlTemplate,
     });
 
     const createCall = (tx.processTemplate.create as jest.Mock).mock.calls[0][0];
@@ -800,7 +1110,7 @@ describe('ProcessLibraryService', () => {
         queryStatus: [],
       },
     }));
-    expect(createCall.data.uiHints.rpaDefinition.fields).toEqual(expect.arrayContaining([
+    expect(createCall.data.uiHints.pageFlowDefinition.fields).toEqual(expect.arrayContaining([
       expect.objectContaining({
         label: '用印类型',
         type: 'checkbox',
@@ -848,7 +1158,7 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F2',
       accessMode: 'rpa',
       authoringMode: 'text',
-      rpaFlowContent: validRpaTextTemplate,
+      pageFlowContent: validRpaTextTemplate,
     });
 
     expect(tx.processTemplate.create).toHaveBeenCalledWith(expect.objectContaining({
@@ -920,7 +1230,7 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F2',
       accessMode: 'rpa',
       authoringMode: 'text',
-      rpaFlowContent: [
+      pageFlowContent: [
         '流程: 信息登记',
         '流程编码: info_register',
         '用户办理时需要补充的信息:',
@@ -931,7 +1241,7 @@ describe('ProcessLibraryService', () => {
       ].join('\n'),
     });
 
-    const createdDefinition = tx.processTemplate.create.mock.calls[0][0].data.uiHints.rpaDefinition;
+    const createdDefinition = tx.processTemplate.create.mock.calls[0][0].data.uiHints.pageFlowDefinition;
     expect(createdDefinition.fields).toEqual(expect.arrayContaining([
       expect.objectContaining({
         label: '附件名称',
@@ -971,7 +1281,7 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F2',
       accessMode: 'rpa',
       authoringMode: 'text',
-      rpaFlowContent: [
+      pageFlowContent: [
         '点击 新建',
         '输入 附件名称 为 申请材料.pdf',
         '点击 保存',
@@ -981,7 +1291,7 @@ describe('ProcessLibraryService', () => {
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
-  it('accepts api text templates, publishes api execution modes, and upserts manual api tools', async () => {
+  it('accepts api text templates, publishes api execution modes, and no longer syncs legacy manual api tools', async () => {
     const tx = {
       remoteProcess: {
         upsert: jest.fn().mockResolvedValue({ id: 'remote-api-1' }),
@@ -1004,7 +1314,6 @@ describe('ProcessLibraryService', () => {
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
       mCPTool: {
-        upsert: jest.fn().mockResolvedValue({ id: 'tool-1' }),
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
     };
@@ -1025,10 +1334,10 @@ describe('ProcessLibraryService', () => {
       accessMode: 'api',
       inputMethod: 'file',
       authoringMode: 'text',
-      rpaFlowContent: validApiTextTemplate,
+      pageFlowContent: validApiTextTemplate,
     });
 
-    expect(tx.mCPTool.upsert).toHaveBeenCalledTimes(2);
+    expect(tx.mCPTool.updateMany).toHaveBeenCalledTimes(1);
     expect(tx.processTemplate.create).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({
         uiHints: expect.objectContaining({
@@ -1053,6 +1362,123 @@ describe('ProcessLibraryService', () => {
           authoring: expect.objectContaining({
             accessMode: 'api',
             inputMethod: 'file',
+          }),
+        }),
+      }),
+    }));
+  });
+
+  it('routes api auto validation through the unified runtime probe service', async () => {
+    let storedUiHints: any = null;
+    const tx = {
+      remoteProcess: {
+        upsert: jest.fn().mockResolvedValue({ id: 'remote-api-probe-1' }),
+        update: jest.fn().mockResolvedValue({ id: 'remote-api-probe-1', latestTemplateId: 'template-api-probe-1' }),
+      },
+      processTemplate: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(async ({ data }: any) => {
+          storedUiHints = data.uiHints;
+          return {
+            id: 'template-api-probe-1',
+            ...data,
+            connector: {
+              id: 'connector-1',
+              name: '统一办公',
+              oaType: 'openapi',
+              oclLevel: 'OCL3',
+            },
+            createdAt: new Date('2026-05-02T15:20:00.000Z'),
+            updatedAt: new Date('2026-05-02T15:20:00.000Z'),
+          };
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      mCPTool: {
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+
+    prisma.connector.findFirst.mockResolvedValue({
+      id: 'connector-1',
+      name: '统一办公',
+      oaType: 'openapi',
+      baseUrl: 'https://oa.example.com',
+    });
+    prisma.$transaction.mockImplementation(async (callback: any) => callback(tx));
+    prisma.processTemplate.findUnique.mockImplementation(async () => ({
+      id: 'template-api-probe-1',
+      uiHints: storedUiHints,
+    }));
+    prisma.processTemplate.update.mockImplementation(async ({ data }: any) => {
+      storedUiHints = data.uiHints;
+      return {
+        id: 'template-api-probe-1',
+        uiHints: storedUiHints,
+      };
+    });
+
+    (bootstrapRuntimeProbeValidationService.validateRuntime as jest.Mock).mockResolvedValue({
+      status: 'passed',
+      overall: 'passed',
+      reason: '系统已自动实测通过，并成功到达保存待发/草稿态（业务编号：API-DRAFT-1）。',
+      checkedMode: 'system_submit_probe',
+      checkedAt: '2026-05-02T15:25:00.000Z',
+      execution: {
+        submitResult: {
+          success: true,
+          submissionId: 'API-DRAFT-1',
+          metadata: {
+            completionKind: 'draft',
+          },
+        },
+        packet: {
+          success: true,
+        },
+      },
+      queryResult: {
+        statusResult: {
+          status: 'draft_saved',
+          timeline: [],
+        },
+        packet: {
+          success: true,
+        },
+      },
+      endpointChecks: [],
+    });
+
+    await service.createManualProcessTemplate('tenant-1', {
+      connectorId: '11111111-1111-1111-1111-111111111111',
+      falLevel: 'F2',
+      accessMode: 'api',
+      authoringMode: 'text',
+      pageFlowContent: validApiTextTemplate,
+    }, {
+      userId: 'user-1',
+    });
+
+    await jest.runOnlyPendingTimersAsync();
+
+    expect(bootstrapRuntimeProbeValidationService.validateRuntime).toHaveBeenCalledWith(expect.objectContaining({
+      templateId: 'template-api-probe-1',
+      connectorId: 'connector-1',
+      processCode: 'contract_apply',
+      processName: '合同审批',
+      tenantId: 'tenant-1',
+      userId: 'user-1',
+      accessMode: 'api',
+      uiHints: expect.objectContaining({
+        runtimeManifest: expect.any(Object),
+      }),
+    }));
+    expect(prisma.processTemplate.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'template-api-probe-1' },
+      data: expect.objectContaining({
+        uiHints: expect.objectContaining({
+          validationResult: expect.objectContaining({
+            status: 'passed',
+            checkedMode: 'system_submit_probe',
           }),
         }),
       }),
@@ -1096,7 +1522,7 @@ describe('ProcessLibraryService', () => {
       processCode: 'leave_request_url',
       processName: '请假申请-URL',
       falLevel: 'F3',
-      rpaFlowContent: JSON.stringify({
+      pageFlowContent: JSON.stringify({
         flows: [{
           processCode: 'leave_request_url',
           processName: '请假申请-URL',
@@ -1168,7 +1594,7 @@ describe('ProcessLibraryService', () => {
       processCategory: ' 人事 ',
       description: ' 员工请假流程 ',
       falLevel: 'F3',
-      rpaFlowContent: validFlowContent,
+      pageFlowContent: validFlowContent,
     });
 
     expect(tx.remoteProcess.upsert).toHaveBeenCalledWith(expect.objectContaining({
@@ -1275,7 +1701,7 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F2',
       accessMode: 'rpa',
       authoringMode: 'text',
-      rpaFlowContent: validRpaTextTemplate,
+      pageFlowContent: validRpaTextTemplate,
     });
 
     expect(tx.processTemplate.create).toHaveBeenCalledWith(expect.objectContaining({
@@ -1375,7 +1801,7 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F2',
       accessMode: 'rpa',
       authoringMode: 'text',
-      rpaFlowContent: freeFormGuide,
+      pageFlowContent: freeFormGuide,
     });
 
     expect(textGuideLlmParserService.parse).toHaveBeenCalledWith(expect.objectContaining({
@@ -1384,7 +1810,7 @@ describe('ProcessLibraryService', () => {
       oaUrl: 'https://oa.example.com',
     }));
 
-    const createdDefinition = tx.processTemplate.create.mock.calls[0][0].data.uiHints.rpaDefinition;
+    const createdDefinition = tx.processTemplate.create.mock.calls[0][0].data.uiHints.pageFlowDefinition;
     expect(createdDefinition.fields).toEqual(expect.arrayContaining([
       expect.objectContaining({
         label: '文件类型、名称及份数',
@@ -1439,12 +1865,12 @@ describe('ProcessLibraryService', () => {
       falLevel: 'F2',
       accessMode: 'url',
       authoringMode: 'text',
-      rpaFlowContent: validUrlTextTemplate,
+      pageFlowContent: validUrlTextTemplate,
     });
 
     expect(textGuideLlmParserService.parse).not.toHaveBeenCalled();
 
-    const createdDefinition = tx.processTemplate.create.mock.calls[0][0].data.uiHints.rpaDefinition;
+    const createdDefinition = tx.processTemplate.create.mock.calls[0][0].data.uiHints.pageFlowDefinition;
     expect(createdDefinition.description).toBe('教职工请假申请示例');
     expect(createdDefinition.platform?.jumpUrlTemplate).toBe('https://oa.example.com/workflow/new?templateId=leave_request');
   });
@@ -1492,7 +1918,7 @@ describe('ProcessLibraryService', () => {
       processCategory: '人事',
       description: '更新后的员工请假流程',
       falLevel: 'F4',
-      rpaFlowContent: JSON.stringify({
+      pageFlowContent: JSON.stringify({
         flows: [{
           processCode: 'leave_request',
           processName: '请假申请',

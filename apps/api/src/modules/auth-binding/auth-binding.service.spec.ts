@@ -1,4 +1,5 @@
 import { PrismaService } from '../common/prisma.service';
+import { BootstrapRecoveryService } from '../bootstrap/bootstrap-recovery.service';
 import { encryptAuthBindingPayload } from './auth-binding-crypto';
 import { AuthBindingService } from './auth-binding.service';
 
@@ -18,6 +19,9 @@ describe('AuthBindingService', () => {
       count: jest.Mock;
       findMany: jest.Mock;
     };
+  };
+  let bootstrapRecoveryService: {
+    resumeAuthPendingBootstrapJobs: jest.Mock;
   };
 
   beforeEach(() => {
@@ -43,8 +47,18 @@ describe('AuthBindingService', () => {
         findMany: jest.fn(),
       },
     };
+    bootstrapRecoveryService = {
+      resumeAuthPendingBootstrapJobs: jest.fn().mockResolvedValue({
+        matchedCount: 0,
+        resumedCount: 0,
+        skipped: false,
+      }),
+    };
 
-    service = new AuthBindingService(prisma as unknown as PrismaService);
+    service = new AuthBindingService(
+      prisma as unknown as PrismaService,
+      bootstrapRecoveryService as unknown as BootstrapRecoveryService,
+    );
   });
 
   it('stores session payloads encrypted and does not expose encrypted content in the response', async () => {
@@ -133,6 +147,11 @@ describe('AuthBindingService', () => {
       ],
     }));
     expect(result.sessionAssets[0]).not.toHaveProperty('encryptedPayload');
+    expect(bootstrapRecoveryService.resumeAuthPendingBootstrapJobs).toHaveBeenCalledWith({
+      tenantId: 'tenant-1',
+      connectorId: 'connector-1',
+      bindingId: 'binding-1',
+    });
   });
 
   it('merges multiple active asset fragments into one runtime auth config', async () => {

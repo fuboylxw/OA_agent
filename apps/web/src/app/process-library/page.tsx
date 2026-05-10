@@ -297,6 +297,52 @@ function ProcessLibraryContent() {
     }
   };
 
+  const getRuntimeLearningSummary = (validationResult: any) => {
+    const runtimeVerifiedFieldCount = Number(validationResult?.runtimeVerifiedFieldCount ?? 0);
+    const semanticOnlyFieldCount = Number(validationResult?.semanticOnlyFieldCount ?? 0);
+    const completenessScore = Number(validationResult?.completenessScore);
+    const controlCoverageScore = Number(validationResult?.controlCoverageScore);
+    const tableCoverageScore = Number(validationResult?.tableCoverageScore);
+    const branchCoverageScore = Number(validationResult?.branchCoverageScore);
+    const businessTruthScore = Number(validationResult?.businessTruthScore);
+    const publishRisk = String(validationResult?.publishRisk || '').trim();
+    const sourceMaturity = String(validationResult?.sourceMaturity || '').trim();
+
+    const lines: string[] = [];
+    if (runtimeVerifiedFieldCount > 0 || semanticOnlyFieldCount > 0) {
+      lines.push(`真实字段契约: ${runtimeVerifiedFieldCount} 项已验证，${semanticOnlyFieldCount} 项待验证`);
+    }
+    if (Number.isFinite(completenessScore) && completenessScore > 0) {
+      lines.push(`模型完整度: ${(completenessScore * 100).toFixed(0)}%`);
+    }
+    if (Number.isFinite(controlCoverageScore) && controlCoverageScore > 0) {
+      lines.push(`控件验证覆盖: ${(controlCoverageScore * 100).toFixed(0)}%`);
+    }
+    if (Number.isFinite(tableCoverageScore) && tableCoverageScore > 0 && tableCoverageScore < 1) {
+      lines.push(`子表验证覆盖: ${(tableCoverageScore * 100).toFixed(0)}%`);
+    }
+    if (Number.isFinite(branchCoverageScore) && branchCoverageScore > 0 && branchCoverageScore < 1) {
+      lines.push(`分支验证覆盖: ${(branchCoverageScore * 100).toFixed(0)}%`);
+    }
+    if (Number.isFinite(businessTruthScore) && businessTruthScore > 0) {
+      lines.push(`业务真值把握度: ${(businessTruthScore * 100).toFixed(0)}%`);
+    }
+    if (publishRisk) {
+      const riskLabel = publishRisk === 'low'
+        ? '低'
+        : publishRisk === 'medium'
+          ? '中'
+          : publishRisk === 'high'
+            ? '高'
+            : publishRisk;
+      lines.push(`发布风险: ${riskLabel}`);
+    }
+    if (sourceMaturity === 'semantic_draft') {
+      lines.push('当前来源仍含语义草稿成分，需要继续通过真实试跑学习字段契约');
+    }
+    return lines;
+  };
+
   const activeFlowContent = createForm.textTemplateContent.trim();
 
   useEffect(() => {
@@ -317,7 +363,7 @@ function ProcessLibraryContent() {
           description: createForm.description.trim() || undefined,
           accessMode: createForm.accessMode,
           authoringMode: 'text',
-          rpaFlowContent: createForm.textTemplateContent,
+          pageFlowContent: createForm.textTemplateContent,
         });
 
         if (cancelled) {
@@ -410,7 +456,7 @@ function ProcessLibraryContent() {
         accessMode: createForm.accessMode,
         authoringMode: 'text',
         inputMethod: createForm.inputMethod,
-        rpaFlowContent: createForm.textTemplateContent,
+        pageFlowContent: createForm.textTemplateContent,
       };
       if (editorMode === 'edit' && editingProcessId) {
         await apiClient.put(`/process-library/id/${editingProcessId}`, payload);
@@ -453,7 +499,7 @@ function ProcessLibraryContent() {
 
   const openEditEditor = (process: ProcessTemplate) => {
     const definition = process.uiHints && typeof process.uiHints === 'object'
-      ? process.uiHints.rpaDefinition
+      ? process.uiHints.pageFlowDefinition
       : null;
     const accessMode = resolveProcessAuthoringAccessMode({
       uiHints: process.uiHints,
@@ -632,7 +678,7 @@ function ProcessLibraryContent() {
                     {(() => {
                       const mode = resolveProcessAuthoringAccessMode({
                         uiHints: process.uiHints,
-                        definition: process.uiHints?.rpaDefinition,
+                        definition: process.uiHints?.pageFlowDefinition,
                       });
                       return (
                         <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700">
@@ -755,6 +801,11 @@ function ProcessLibraryContent() {
                           错误: {process.uiHints.validationResult.error}
                         </div>
                       )}
+                      {getRuntimeLearningSummary(process.uiHints.validationResult).map((line) => (
+                        <div key={line} className="text-gray-600">
+                          {line}
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>

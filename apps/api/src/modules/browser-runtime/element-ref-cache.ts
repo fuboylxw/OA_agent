@@ -1,4 +1,4 @@
-import type { BrowserSnapshotElement, RpaStepDefinition } from '@uniflow/shared-types';
+import type { BrowserSnapshotElement, PageStepDefinition } from '@uniflow/shared-types';
 import { ImageTargetMatcher } from './image-target-matcher';
 
 interface ElementCacheRecord {
@@ -13,7 +13,9 @@ export class ElementRefCache {
 
   cacheElements(sessionId: string, tabId: string, elements: BrowserSnapshotElement[]) {
     const record = this.getRecord(sessionId, tabId);
-    return elements.map((element) => {
+    const nextElementByRef = new Map<string, BrowserSnapshotElement>();
+    const nextKeys = new Set<string>();
+    const cachedElements = elements.map((element) => {
       const cacheKey = this.buildElementKey(element);
       const ref = record.refByKey.get(cacheKey) || `e${record.nextRef++}`;
       const normalized = {
@@ -22,15 +24,25 @@ export class ElementRefCache {
       };
 
       record.refByKey.set(cacheKey, ref);
-      record.elementByRef.set(ref, normalized);
+      nextKeys.add(cacheKey);
+      nextElementByRef.set(ref, normalized);
       return normalized;
     });
+
+    for (const cacheKey of [...record.refByKey.keys()]) {
+      if (!nextKeys.has(cacheKey)) {
+        record.refByKey.delete(cacheKey);
+      }
+    }
+
+    record.elementByRef = nextElementByRef;
+    return cachedElements;
   }
 
   resolveElement(
     sessionId: string,
     tabId: string,
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
   ): BrowserSnapshotElement | undefined {
     const record = this.getRecord(sessionId, tabId);
     const elements = [...record.elementByRef.values()];

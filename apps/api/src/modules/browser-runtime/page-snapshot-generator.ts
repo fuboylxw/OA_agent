@@ -6,9 +6,9 @@ import type {
   BrowserSnapshotForm,
   BrowserSnapshotFormField,
   BrowserSnapshotRegion,
-  RpaActionDefinition,
-  RpaFieldBinding,
-  RpaStepDefinition,
+  PageActionDefinition,
+  PageFieldBinding,
+  PageStepDefinition,
 } from '@uniflow/shared-types';
 import { BrowserSecurityPolicy } from './browser-security-policy';
 import { ElementRefCache } from './element-ref-cache';
@@ -116,8 +116,8 @@ export class PageSnapshotGenerator {
   }
 
   private buildFieldElement(
-    field: RpaFieldBinding,
-    step: RpaStepDefinition | undefined,
+    field: PageFieldBinding,
+    step: PageStepDefinition | undefined,
     regionId: string,
     tab: BrowserTabRecord,
   ): BrowserSnapshotElement {
@@ -135,7 +135,7 @@ export class PageSnapshotGenerator {
   }
 
   private buildStepElement(
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     tab: BrowserTabRecord,
     mainRegionId: string,
     statusRegionId: string,
@@ -361,7 +361,7 @@ export class PageSnapshotGenerator {
     }
   }
 
-  private getActionDefinition(tab: BrowserTabRecord): RpaActionDefinition | undefined {
+  private getActionDefinition(tab: BrowserTabRecord): PageActionDefinition | undefined {
     return tab.action === 'submit'
       ? tab.flow.actions?.submit
       : tab.flow.actions?.queryStatus;
@@ -383,7 +383,7 @@ export class PageSnapshotGenerator {
     }
   }
 
-  private mapStepRole(step: RpaStepDefinition): BrowserSnapshotElementRole {
+  private mapStepRole(step: PageStepDefinition): BrowserSnapshotElementRole {
     switch (step.type) {
       case 'click':
         return 'button';

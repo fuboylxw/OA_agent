@@ -39,5 +39,5 @@ export class PreviewProcessTemplateDto {
     description: '流程模板正文',
   })
   @IsString()
-  rpaFlowContent: string;
+  pageFlowContent: string;
 }

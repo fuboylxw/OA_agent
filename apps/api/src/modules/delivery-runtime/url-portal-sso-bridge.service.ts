@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { NavigationTargetInferenceEngine } from '@uniflow/compat-engine';
-import type { RpaFlowDefinition, RpaPortalSsoBridgeDefinition } from '@uniflow/shared-types';
+import type { PageFlowDefinition, PagePortalSsoBridgeDefinition } from '@uniflow/shared-types';
 import type { PlatformTicketResult } from '../adapter-runtime/platform-ticket-broker';
 
 interface UrlPortalSsoBridgeInput {
@@ -9,7 +9,7 @@ interface UrlPortalSsoBridgeInput {
   processName: string;
   action: 'submit' | 'queryStatus';
   authConfig: Record<string, any>;
-  flow?: RpaFlowDefinition;
+  flow?: PageFlowDefinition;
   ticket: PlatformTicketResult;
 }
 
@@ -82,7 +82,7 @@ export class UrlPortalSsoBridgeService {
 
   private async resolveViaOaInfo(
     input: UrlPortalSsoBridgeInput,
-    bridge: RpaPortalSsoBridgeDefinition,
+    bridge: PagePortalSsoBridgeDefinition,
   ): Promise<UrlPortalSsoBridgeResult> {
     const playwright = require('playwright');
     const browser = await playwright.chromium.launch({
@@ -546,7 +546,7 @@ export class UrlPortalSsoBridgeService {
     return String(error?.message || error || 'unknown_error');
   }
 
-  private resolvePortalUrl(input: UrlPortalSsoBridgeInput, bridge: RpaPortalSsoBridgeDefinition) {
+  private resolvePortalUrl(input: UrlPortalSsoBridgeInput, bridge: PagePortalSsoBridgeDefinition) {
     const portalUrl = String(bridge.portalUrl || input.flow?.platform?.entryUrl || '').trim();
     if (!portalUrl) {
       throw new Error('Portal SSO bridge requires portalUrl or platform.entryUrl');
@@ -576,7 +576,7 @@ export class UrlPortalSsoBridgeService {
 
   private async resolveTargetBusinessUrl(
     input: UrlPortalSsoBridgeInput,
-    bridge: RpaPortalSsoBridgeDefinition,
+    bridge: PagePortalSsoBridgeDefinition,
     sourceUrl: string,
   ) {
     const values = {
@@ -659,7 +659,7 @@ export class UrlPortalSsoBridgeService {
       : [];
   }
 
-  private collectFlowNavigationCandidates(flow?: RpaFlowDefinition) {
+  private collectFlowNavigationCandidates(flow?: PageFlowDefinition) {
     const runtime = this.asRecord(flow?.runtime);
     const actions = this.asRecord(flow?.actions);
     const phases: Array<{ phase: 'preflight' | 'submit' | 'queryStatus'; steps: Array<Record<string, any>> }> = [
@@ -893,7 +893,7 @@ export class UrlPortalSsoBridgeService {
     return host === domain || host.endsWith(`.${domain}`);
   }
 
-  private resolveHeadlessMode(flow?: RpaFlowDefinition) {
+  private resolveHeadlessMode(flow?: PageFlowDefinition) {
     const requestedHeadless = flow?.runtime?.headless !== false;
     if (requestedHeadless) {
       return true;

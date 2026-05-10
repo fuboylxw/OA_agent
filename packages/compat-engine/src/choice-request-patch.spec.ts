@@ -27,13 +27,13 @@ describe('ChoiceRequestPatchInferenceEngine', () => {
 
   it('maps user option text to checkbox paths only when it exactly matches declared options', () => {
     const result = inferChoiceRequestPatchHeuristically({
-      submittedValue: ['党委公章'],
+      submittedValue: ['选项甲'],
       currentValue: '',
       mapping: {
-        label: '党委公章',
-        optionAliases: ['党委公章'],
+        label: '选项甲',
+        optionAliases: ['选项甲'],
       },
-      knownOptionAliases: ['党委公章', '学校公章'],
+      knownOptionAliases: ['选项甲', '选项乙'],
       siblingOptionCount: 2,
     });
 
@@ -44,13 +44,13 @@ describe('ChoiceRequestPatchInferenceEngine', () => {
 
   it('still refuses free-text option guesses when submitted text does not exactly match declared options', () => {
     const result = inferChoiceRequestPatchHeuristically({
-      submittedValue: ['帮我盖党委那个章'],
+      submittedValue: ['帮我选第一个'],
       currentValue: '',
       mapping: {
-        label: '党委公章',
-        optionAliases: ['党委公章'],
+        label: '选项甲',
+        optionAliases: ['选项甲'],
       },
-      knownOptionAliases: ['党委公章', '学校公章'],
+      knownOptionAliases: ['选项甲', '选项乙'],
       siblingOptionCount: 2,
     });
 

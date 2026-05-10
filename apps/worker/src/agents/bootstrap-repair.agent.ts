@@ -9,12 +9,49 @@ import {
 import { z } from 'zod';
 import { BusinessProcessSchema } from './api-analyzer.agent';
 
+const BootstrapRepairEndpointCheckSchema = z.object({
+  endpointName: z.string(),
+  category: z.string(),
+  method: z.string(),
+  path: z.string(),
+  status: z.enum(['passed', 'failed', 'skipped']),
+  reachable: z.boolean(),
+  usable: z.boolean(),
+  failureType: z.string().nullable().optional(),
+  reason: z.string().nullable().optional(),
+});
+
+const BootstrapRepairSubmitContextSchema = z.object({
+  success: z.boolean().nullable().optional(),
+  submissionId: z.string().nullable().optional(),
+  errorMessage: z.string().nullable().optional(),
+  statusCode: z.number().nullable().optional(),
+});
+
+const BootstrapRepairQueryContextSchema = z.object({
+  success: z.boolean().nullable().optional(),
+  statusFound: z.boolean().nullable().optional(),
+  failureType: z.string().nullable().optional(),
+  reason: z.string().nullable().optional(),
+});
+
+const BootstrapRepairValidationContextSchema = z.object({
+  processCode: z.string(),
+  overall: z.enum(['passed', 'partial', 'failed']),
+  failureType: z.string(),
+  repairable: z.boolean(),
+  reason: z.string().nullable().optional(),
+  submit: BootstrapRepairSubmitContextSchema.nullable().optional(),
+  query: BootstrapRepairQueryContextSchema.nullable().optional(),
+  endpointChecks: z.array(BootstrapRepairEndpointCheckSchema),
+});
+
 const BootstrapRepairInputSchema = z.object({
   docContent: z.string().nullable().optional(),
   baseUrl: z.string().optional(),
   failureType: z.string(),
   process: BusinessProcessSchema,
-  validationResult: z.record(z.any()),
+  validationResult: BootstrapRepairValidationContextSchema,
 });
 
 const BootstrapRepairOutputSchema = z.object({

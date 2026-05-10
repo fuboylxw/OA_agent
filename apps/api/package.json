@@ -13,6 +13,8 @@
     "prisma:generate": "corepack pnpm exec prisma generate --schema ../../prisma/schema.prisma",
     "prisma:migrate": "corepack pnpm exec prisma migrate dev --schema ../../prisma/schema.prisma",
     "prisma:seed": "corepack pnpm exec tsx ../../prisma/seed.ts",
+    "migrate:page-flow-contracts:dry": "corepack pnpm exec tsx scripts/migrate-page-flow-contracts.ts --dry-run",
+    "migrate:page-flow-contracts": "corepack pnpm exec tsx scripts/migrate-page-flow-contracts.ts --write",
     "debug:xpu:seed-connector": "corepack pnpm exec tsx scripts/ensure-xpu-whitelist-connector.ts",
     "debug:xpu:verify-whitelist-login": "corepack pnpm exec tsx scripts/verify-xpu-whitelist-login.ts",
     "verify:frontend:mobile-ui": "node scripts/verify-frontend-mobile-user-ui.js",

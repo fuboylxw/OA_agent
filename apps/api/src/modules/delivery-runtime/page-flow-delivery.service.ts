@@ -1,13 +1,13 @@
 import axios, { AxiosInstance } from 'axios';
 import { Injectable } from '@nestjs/common';
 import { sanitizeStructuredData } from '@uniflow/agent-kernel';
-import type { ArtifactReference, DeliveryPath, RpaRuntimeDefinition } from '@uniflow/shared-types';
+import type { ArtifactReference, DeliveryPath, PageRuntimeDefinition } from '@uniflow/shared-types';
 import type { StatusResult, SubmitResult } from '@uniflow/oa-adapters';
-import { BrowserRpaExecutor } from '../adapter-runtime/browser-rpa-executor';
-import { LocalRpaExecutor } from '../adapter-runtime/local-rpa-executor';
+import { BrowserPageFlowExecutor } from '../adapter-runtime/browser-page-flow-executor';
+import { LocalPageFlowExecutor } from '../adapter-runtime/local-page-flow-executor';
 import type { DeliveryStatusExecutionResult, DeliverySubmitExecutionResult } from './delivery-agent.types';
 import type { UrlDeliveryExecutionContext } from './delivery-bootstrap.types';
-import { UrlNetworkSubmitService } from './url-network-submit.service';
+import { UrlNetworkExecutionError, UrlNetworkSubmitService } from './url-network-submit.service';
 
 interface BasePageFlowExecutionInput {
   path: Extract<DeliveryPath, 'url'>;
@@ -37,8 +37,8 @@ interface PageFlowStatusInput extends BasePageFlowExecutionInput {
 @Injectable()
 export class PageFlowDeliveryService {
   private readonly client: AxiosInstance;
-  private readonly localExecutor = new LocalRpaExecutor();
-  private readonly browserExecutor = new BrowserRpaExecutor();
+  private readonly localExecutor = new LocalPageFlowExecutor();
+  private readonly browserExecutor = new BrowserPageFlowExecutor();
 
   constructor(
     private readonly urlNetworkSubmitService: UrlNetworkSubmitService,
@@ -154,7 +154,11 @@ export class PageFlowDeliveryService {
     artifactRefs: ArtifactReference[];
     summary: string;
   }> {
-    const definition = input.context.rpaFlow!.rpaDefinition;
+    const pageFlow = input.context.pageFlow;
+    if (!pageFlow) {
+      throw new Error(`No page flow is available for ${input.processCode}`);
+    }
+    const definition = pageFlow.definition;
     const runtime = this.buildRuntime(input.context.runtime);
     const ticket = input.context.ticket;
 
@@ -162,7 +166,7 @@ export class PageFlowDeliveryService {
       const metadata = sanitizeStructuredData({
         mode: 'stub',
         action,
-        flowCode: input.context.rpaFlow!.processCode,
+        flowCode: pageFlow.processCode,
         connectorId: input.connectorId,
         jumpUrl: ticket.jumpUrl,
         ticketIssued: !!ticket.ticket,
@@ -196,7 +200,7 @@ export class PageFlowDeliveryService {
           endpoint,
           {
             connectorId: input.connectorId,
-            processCode: input.context.rpaFlow!.processCode,
+            processCode: pageFlow.processCode,
             action,
             jumpUrl: ticket.jumpUrl,
             ticket: ticket.ticket,
@@ -214,7 +218,7 @@ export class PageFlowDeliveryService {
         const body = (response.data || {}) as Record<string, any>;
         const metadata = sanitizeStructuredData({
           ...body,
-          flowCode: input.context.rpaFlow!.processCode,
+          flowCode: pageFlow.processCode,
           connectorId: input.connectorId,
           deliveryPath: input.path,
         });
@@ -247,7 +251,7 @@ export class PageFlowDeliveryService {
                 errorMessage: message,
                 metadata: {
                   connectorId: input.connectorId,
-                  flowCode: input.context.rpaFlow!.processCode,
+                  flowCode: pageFlow.processCode,
                   deliveryPath: input.path,
                   jumpUrl: ticket.jumpUrl,
                   ticketIssued: !!ticket.ticket,
@@ -262,7 +266,7 @@ export class PageFlowDeliveryService {
                 statusDetail: {
                   error: message,
                   connectorId: input.connectorId,
-                  flowCode: input.context.rpaFlow!.processCode,
+                  flowCode: pageFlow.processCode,
                   deliveryPath: input.path,
                 },
                 timeline: [],
@@ -281,43 +285,54 @@ export class PageFlowDeliveryService {
         return await this.urlNetworkSubmitService.execute({
           action,
           connectorId: input.connectorId,
-          processCode: input.context.rpaFlow!.processCode,
+          processCode: pageFlow.processCode,
           processName: input.processName,
           context: input.context,
           payload,
         });
       } catch (error: any) {
         const message = error.message || `${input.path} internal network execution failed`;
+        const diagnostics = error instanceof UrlNetworkExecutionError
+          ? error.diagnostics
+          : null;
+        const artifactRefs = error instanceof UrlNetworkExecutionError
+          ? error.artifactRefs as ArtifactReference[]
+          : [] as ArtifactReference[];
         return action === 'submit'
           ? {
               submitResult: {
                 success: false,
                 errorMessage: message,
-                metadata: {
+                metadata: diagnostics || {
                   connectorId: input.connectorId,
-                  flowCode: input.context.rpaFlow!.processCode,
+                  flowCode: pageFlow.processCode,
                   deliveryPath: input.path,
                   jumpUrl: ticket.jumpUrl,
                   ticketIssued: !!ticket.ticket,
                   mode: 'url-network',
                 },
               } satisfies SubmitResult,
-              artifactRefs: [] as ArtifactReference[],
+              artifactRefs,
               summary: message,
             }
           : {
               statusResult: {
                 status: 'error',
-                statusDetail: {
-                  error: message,
-                  connectorId: input.connectorId,
-                  flowCode: input.context.rpaFlow!.processCode,
-                  deliveryPath: input.path,
-                  mode: 'url-network',
-                },
+                statusDetail: diagnostics
+                  ? {
+                      ...diagnostics,
+                      error: message,
+                    }
+                  : {
+                      error: message,
+                      connectorId: input.connectorId,
+                      flowCode: pageFlow.processCode,
+                      deliveryPath: input.path,
+                      mode: 'url-network',
+                    },
                 timeline: [],
               } satisfies StatusResult,
-              artifactRefs: [] as ArtifactReference[],
+              artifactRefs,
               summary: message,
             };
       }
@@ -342,9 +357,12 @@ export class PageFlowDeliveryService {
       ...executionResult,
       mode: executorMode,
       action,
-      flowCode: input.context.rpaFlow!.processCode,
+      flowCode: pageFlow.processCode,
       connectorId: input.connectorId,
       deliveryPath: input.path,
+      preflight: {
+        extractedValues: executionResult.extractedValues || {},
+      },
     });
     const artifactRefs = this.toArtifactRefs(executionResult.snapshots);
     const summary = executionResult.message
@@ -377,7 +395,7 @@ export class PageFlowDeliveryService {
         };
   }
 
-  private buildRuntime(runtime: RpaRuntimeDefinition | undefined) {
+  private buildRuntime(runtime: PageRuntimeDefinition | undefined) {
     return runtime || {};
   }
 

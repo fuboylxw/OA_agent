@@ -22,6 +22,7 @@ type JsonRecord = Record<string, any>;
 const TERMINAL_JOB_STATUSES = new Set([
   'PUBLISHED',
   'PARTIALLY_PUBLISHED',
+  'AUTH_PENDING',
   'FAILED',
   'VALIDATION_FAILED',
   'MANUAL_REVIEW',
@@ -265,6 +266,22 @@ async function fetchJson(url: string, sessionToken: string) {
   };
 }
 
+async function fetchJsonWithBody(url: string, sessionToken: string, body: Record<string, any>) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${sessionToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+
+  return {
+    status: response.status,
+    data: await response.json().catch(() => null),
+  };
+}
+
 async function waitForBootstrapJobResult(input: {
   apiBaseUrl: string;
   sessionToken: string;
@@ -299,6 +316,97 @@ async function waitForBootstrapJobResult(input: {
     job: lastJob,
     report: lastReport,
   };
+}
+
+async function waitForBootstrapJobStatus(input: {
+  apiBaseUrl: string;
+  sessionToken: string;
+  jobId: string;
+  statuses: string[];
+}) {
+  const deadline = Date.now() + 180000;
+  let lastJob: JsonRecord | null = null;
+
+  while (Date.now() < deadline) {
+    const jobResponse = await fetchJson(`${input.apiBaseUrl}/bootstrap/jobs/${input.jobId}`, input.sessionToken);
+    lastJob = jobResponse.data && typeof jobResponse.data === 'object'
+      ? jobResponse.data as JsonRecord
+      : null;
+
+    if (lastJob?.status && input.statuses.includes(String(lastJob.status))) {
+      return lastJob;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+
+  return lastJob;
+}
+
+async function ensureAuthBindingAndAsset(input: {
+  apiBaseUrl: string;
+  sessionToken: string;
+  connectorId: string;
+  connectorName: string;
+  cookies: BrowserCookie[];
+}) {
+  const bindingsResponse = await fetchJson(
+    `${input.apiBaseUrl}/auth-bindings?connectorId=${encodeURIComponent(input.connectorId)}`,
+    input.sessionToken,
+  );
+  const bindings = Array.isArray(bindingsResponse.data) ? bindingsResponse.data : [];
+  let binding = bindings.find((item: any) => item?.ownerType === 'user') || bindings[0];
+
+  if (!binding) {
+    const createResponse = await fetchJsonWithBody(`${input.apiBaseUrl}/auth-bindings`, input.sessionToken, {
+      connectorId: input.connectorId,
+      bindingName: `${input.connectorName} 自动恢复绑定`,
+      ownerType: 'user',
+      authType: 'oauth2',
+      authMode: 'browser_session',
+      isDefault: true,
+    });
+    if (createResponse.status < 200 || createResponse.status >= 300 || !createResponse.data?.id) {
+      throw new Error(`Failed to create auth binding: ${JSON.stringify(createResponse.data)}`);
+    }
+    binding = createResponse.data;
+  }
+
+  const payload = {
+    storageState: {
+      cookies: input.cookies.map((cookie) => ({
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain || new URL(cookie.url || 'https://202.200.206.250').hostname,
+        path: cookie.path || '/',
+        expires: cookie.expires && Number.isFinite(cookie.expires) ? cookie.expires : undefined,
+        httpOnly: cookie.httpOnly || false,
+        secure: cookie.secure || false,
+        sameSite: cookie.sameSite || undefined,
+      })),
+    },
+    sessionCookie: input.cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; '),
+    source: 'verify-frontend-url-bootstrap-example',
+  };
+
+  const assetResponse = await fetchJsonWithBody(
+    `${input.apiBaseUrl}/auth-bindings/${binding.id}/assets`,
+    input.sessionToken,
+    {
+      assetType: 'browser_session',
+      status: 'active',
+      payload,
+      metadata: {
+        source: 'verify-frontend-url-bootstrap-example',
+      },
+    },
+  );
+
+  if (assetResponse.status < 200 || assetResponse.status >= 300) {
+    throw new Error(`Failed to store auth asset: ${JSON.stringify(assetResponse.data)}`);
+  }
+
+  return binding;
 }
 
 async function waitForPublishedProcesses(input: {
@@ -376,6 +484,7 @@ async function main() {
     assertions: {},
     success: false,
   };
+  let authBindingId: string | null = null;
 
   const cookieHeaders = await requestLoginCookie(account);
   if (cookieHeaders.length === 0) {
@@ -469,7 +578,32 @@ async function main() {
       throw new Error(`Bootstrap job did not publish a connector. Job: ${JSON.stringify(jobResult.job)}`);
     }
 
-    const publishedProcesses = await waitForPublishedProcesses({
+    let effectiveJob = jobResult.job;
+    let publishedProcesses: any[] = [];
+
+    if (String(jobResult.job?.status || '') === 'AUTH_PENDING') {
+      const binding = await ensureAuthBindingAndAsset({
+        apiBaseUrl,
+        sessionToken,
+        connectorId,
+        connectorName,
+        cookies: await context.cookies(),
+      });
+      authBindingId = String(binding?.id || '');
+      const resumedJob = await waitForBootstrapJobStatus({
+        apiBaseUrl,
+        sessionToken,
+        jobId: String(createData.id),
+        statuses: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
+      });
+      effectiveJob = resumedJob || effectiveJob;
+      report.steps.authRecovery = {
+        bindingId: authBindingId,
+        resumedJob,
+      };
+    }
+
+    publishedProcesses = await waitForPublishedProcesses({
       apiBaseUrl,
       sessionToken,
       connectorId,
@@ -477,7 +611,7 @@ async function main() {
     });
 
     report.steps.bootstrapJob = {
-      job: jobResult.job,
+      job: effectiveJob,
       report: jobResult.report,
       publishedProcesses,
     };
@@ -530,7 +664,8 @@ async function main() {
     report.assertions = {
       modalLoadedExampleFile: expectedProcessNames.every((name) => textareaValue.includes(name)),
       createRequestSucceeded: createResponse.status() >= 200 && createResponse.status() < 300,
-      bootstrapPublished: ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(String(jobResult.job?.status || '')),
+      bootstrapPublished: ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(String(effectiveJob?.status || '')),
+      authRecoveryTriggered: Boolean(authBindingId),
       connectorPublished: Boolean(connectorId),
       expectedProcessesPublished: expectedProcessNames.every((name) => publishedProcessNames.includes(name)),
       generatedProcessCodes: publishedProcessCodes,
@@ -571,6 +706,7 @@ async function main() {
     outputPath,
     success: report.success,
     connectorName: report.connectorName,
+    authBindingId,
     connectorId: report.steps?.bootstrapJob?.job?.connectorId || null,
     jobId: report.steps?.createJob?.data?.id || null,
     jobStatus: report.steps?.bootstrapJob?.job?.status || null,

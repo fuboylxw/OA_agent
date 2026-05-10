@@ -45,7 +45,14 @@ export class DeliveryOrchestratorService {
   }
 
   async submit(request: DeliverySubmitRequest): Promise<DeliverySubmitExecutionResult> {
-    const prepared = await this.prepareExecution('submit', request.connectorId, request.processCode);
+    const prepared = await this.prepareExecution(
+      'submit',
+      request.connectorId,
+      request.processCode,
+      request.templateId,
+      request.processName,
+      request.uiHints,
+    );
     const executionOrder = buildExecutionOrder(
       request.selectedPath,
       request.fallbackPolicy,
@@ -81,7 +88,14 @@ export class DeliveryOrchestratorService {
   }
 
   async queryStatus(request: DeliveryStatusRequest): Promise<DeliveryStatusExecutionResult> {
-    const prepared = await this.prepareExecution('queryStatus', request.connectorId, request.processCode);
+    const prepared = await this.prepareExecution(
+      'queryStatus',
+      request.connectorId,
+      request.processCode,
+      request.templateId,
+      request.processName,
+      request.uiHints,
+    );
     const executionOrder = buildExecutionOrder(
       request.selectedPath,
       request.fallbackPolicy,
@@ -120,18 +134,57 @@ export class DeliveryOrchestratorService {
     action: 'submit' | 'queryStatus',
     connectorId: string,
     processCode: string,
+    templateId?: string,
+    processName?: string,
+    inlineUiHints?: Record<string, any>,
   ) {
-    const template = await this.prisma.processTemplate.findFirst({
-      where: {
-        connectorId,
-        processCode,
-        status: 'published',
-      },
-      orderBy: { version: 'desc' },
-    });
+    const resolvedInlineUiHints = inlineUiHints && typeof inlineUiHints === 'object' && !Array.isArray(inlineUiHints)
+      ? inlineUiHints
+      : null;
+    if (resolvedInlineUiHints) {
+      const runtimeResolution = resolveProcessRuntimeManifest(resolvedInlineUiHints);
+      if (runtimeResolution.manifest?.definition) {
+        return {
+          taskId: randomUUID(),
+          template: {
+            id: templateId || `inline:${processCode}`,
+            processName: processName || processCode,
+          },
+          uiHints: resolvedInlineUiHints,
+          availablePaths: resolveAvailablePaths(
+            runtimeResolution.manifest
+              ? { ...resolvedInlineUiHints, runtimeManifest: runtimeResolution.manifest }
+              : resolvedInlineUiHints,
+            action,
+          ),
+        };
+      }
+    }
+
+    const template = templateId
+      ? await this.prisma.processTemplate.findFirst({
+        where: {
+          id: templateId,
+          connectorId,
+          processCode,
+          status: 'published',
+        },
+      })
+      : await this.prisma.processTemplate.findFirst({
+        where: {
+          connectorId,
+          processCode,
+          status: 'published',
+        },
+        orderBy: { version: 'desc' },
+      });
 
     if (!template) {
-      throw new Error(`Published process template not found for ${processCode}`);
+      throw new Error(
+        templateId
+          ? `Published process template ${templateId} not found for ${processCode}`
+          : `Published process template not found for ${processCode}`,
+      );
     }
 
     const uiHints = ((template.uiHints as Record<string, any> | null) || {});

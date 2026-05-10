@@ -12,9 +12,11 @@ import { WorkflowApiIdentifierAgent } from './agents/workflow-api-identifier.age
 import { ApiValidatorAgent } from './agents/api-validator.agent';
 import { AdapterRuntimeModule } from '../adapter-runtime/adapter-runtime.module';
 import { DocNormalizerService } from '../api-parse/doc-normalizer.service';
+import { DeliveryRuntimeModule } from '../delivery-runtime/delivery-runtime.module';
+import { ProcessLibraryModule } from '../process-library/process-library.module';
 
 @Module({
-  imports: [CommonModule, AdapterRuntimeModule],
+  imports: [CommonModule, AdapterRuntimeModule, DeliveryRuntimeModule, ProcessLibraryModule],
   controllers: [MCPController],
   providers: [
     MCPService,

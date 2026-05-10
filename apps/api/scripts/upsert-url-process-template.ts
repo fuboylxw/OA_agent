@@ -189,7 +189,7 @@ function loadConfig(configPath: string): UrlProcessTemplateConfig {
 function mergeUiHints(existingUiHints: unknown, config: UrlProcessTemplateConfig) {
   const existing = asRecord(existingUiHints);
   const existingExecutionModes = asRecord(existing.executionModes);
-  const existingRpaDefinition = asRecord(existing.rpaDefinition);
+  const existingRpaDefinition = asRecord(existing.pageFlowDefinition);
   const existingPlatform = asRecord(existingRpaDefinition.platform);
   const existingRuntime = asRecord(existingRpaDefinition.runtime);
   const requestedExecutionModes = asRecord(config.executionModes);
@@ -216,7 +216,7 @@ function mergeUiHints(existingUiHints: unknown, config: UrlProcessTemplateConfig
       submit: submitModes,
       ...(queryModes.length > 0 ? { queryStatus: queryModes } : {}),
     },
-    rpaDefinition: {
+    pageFlowDefinition: {
       ...existingRpaDefinition,
       processCode: config.processCode,
       processName: config.processName,

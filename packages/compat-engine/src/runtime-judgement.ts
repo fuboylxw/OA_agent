@@ -1,6 +1,6 @@
 import type {
   BrowserPageSnapshot,
-  RpaAssertionDefinition,
+  PageAssertionDefinition,
 } from '@uniflow/shared-types';
 import { z } from 'zod';
 import type { InferenceLlmClient, InferenceTraceContext } from './system-inference';
@@ -77,7 +77,7 @@ export interface RuntimeStatusJudgement {
 
 export interface RuntimeSubmitEvidenceInput {
   actionDefinition?: {
-    successAssert?: RpaAssertionDefinition;
+    successAssert?: PageAssertionDefinition;
     resultMapping?: {
       submissionIdPath?: string;
       messagePath?: string;
@@ -427,23 +427,24 @@ export function inferSubmitOutcomeHeuristically(input: RuntimeSubmitEvidenceInpu
   const extractedValues = input.extractedValues || {};
   const submissionId = resolveSubmissionId(input.actionDefinition, extractedValues);
   const message = resolveMessage(input.actionDefinition, extractedValues) || input.fallbackMessage;
+  const candidateTexts = [
+    ...collectSnapshotTexts(input.finalSnapshot),
+    ...collectPrimitiveStrings(extractedValues),
+    input.fallbackMessage,
+  ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
   const matchedSignals: string[] = [];
 
   const successAssertMatched = matchesSuccessAssert(
     input.actionDefinition?.successAssert,
     extractedValues,
     input.finalSnapshot,
-    [
-      ...collectSnapshotTexts(input.finalSnapshot),
-      ...collectPrimitiveStrings(extractedValues),
-      input.fallbackMessage,
-    ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0),
+    candidateTexts,
   );
   if (successAssertMatched && input.actionDefinition?.successAssert?.value) {
     matchedSignals.push(String(input.actionDefinition.successAssert.value));
   }
 
-  if (submissionId || successAssertMatched) {
+  if (submissionId) {
     return buildSubmitJudgementFromOutcome({
       outcome: 'submitted',
       submissionId,
@@ -454,6 +455,38 @@ export function inferSubmitOutcomeHeuristically(input: RuntimeSubmitEvidenceInpu
       matchedSignals,
       source: 'heuristic',
       confidence: submissionId ? 0.93 : 0.72,
+      llmSucceeded: false,
+    });
+  }
+
+  const draftSignals = detectDraftSignals(candidateTexts);
+  if (draftSignals.length > 0) {
+    matchedSignals.push(...draftSignals);
+    return buildSubmitJudgementFromOutcome({
+      outcome: 'draft',
+      submissionId,
+      message,
+      matchedSuccessAssert: successAssertMatched,
+      matchedSuccessText: false,
+      matchedDraftSignal: true,
+      matchedSignals,
+      source: 'heuristic',
+      confidence: successAssertMatched ? 0.82 : 0.68,
+      llmSucceeded: false,
+    });
+  }
+
+  if (successAssertMatched) {
+    return buildSubmitJudgementFromOutcome({
+      outcome: 'submitted',
+      submissionId,
+      message,
+      matchedSuccessAssert: successAssertMatched,
+      matchedSuccessText: false,
+      matchedDraftSignal: false,
+      matchedSignals,
+      source: 'heuristic',
+      confidence: 0.72,
       llmSucceeded: false,
     });
   }
@@ -748,7 +781,7 @@ function resolveMessage(
 }
 
 function matchesSuccessAssert(
-  assertion: RpaAssertionDefinition | undefined,
+  assertion: PageAssertionDefinition | undefined,
   extractedValues: Record<string, any>,
   snapshot: BrowserPageSnapshot | undefined,
   candidateTexts: string[],
@@ -784,6 +817,23 @@ function matchesSuccessAssert(
   }
 
   return candidateTexts.some((value) => normalizeText(value).includes(expected));
+}
+
+function detectDraftSignals(candidateTexts: string[]) {
+  const patterns = [
+    /保存待发|待发列表|待发箱/u,
+    /草稿(?:箱|态)?/u,
+    /暂存/u,
+    /\bdraft\b/i,
+    /saved?\s+(?:as\s+)?draft/i,
+  ];
+
+  return dedupeStrings(
+    candidateTexts.filter((value) => {
+      const normalized = normalizeText(value);
+      return patterns.some((pattern) => pattern.test(normalized));
+    }),
+  );
 }
 
 function collectSnapshotTexts(snapshot: BrowserPageSnapshot | undefined) {

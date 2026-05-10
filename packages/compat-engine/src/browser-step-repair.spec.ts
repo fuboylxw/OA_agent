@@ -144,50 +144,50 @@ describe('BrowserStepRepairEngine', () => {
     const result = inferBrowserStepRepairHeuristically({
       step: {
         type: 'select',
-        fieldKey: 'seal_type',
-        description: '勾选用印类型',
+        fieldKey: 'choice_group',
+        description: '勾选选项分组',
         target: {
           kind: 'text',
-          value: '用印类型',
-          label: '用印类型',
+          value: '选项分组',
+          label: '选项分组',
         },
       },
       reason: 'old selector not found',
-      processCode: 'seal_apply',
-      processName: '用印申请',
+      processCode: 'generic_choice_apply',
+      processName: '通用选项申请',
       fields: [
         {
-          key: 'seal_type',
-          label: '用印类型',
+          key: 'choice_group',
+          label: '选项分组',
           type: 'select',
         },
       ],
       formData: {
-        seal_type: '学校公章',
+        choice_group: '选项乙',
       },
       snapshot: buildSnapshot([
         {
           ref: 'e1',
           role: 'radio',
-          selector: '#seal-school',
-          fieldKey: 'seal_type',
-          label: '学校公章',
-          text: '学校公章',
+          selector: '#choice-option-b',
+          fieldKey: 'choice_group',
+          label: '选项乙',
+          text: '选项乙',
         },
         {
           ref: 'e2',
           role: 'radio',
-          selector: '#seal-finance',
-          fieldKey: 'seal_type',
-          label: '财务专用章',
-          text: '财务专用章',
+          selector: '#choice-option-c',
+          fieldKey: 'choice_group',
+          label: '选项丙',
+          text: '选项丙',
         },
       ]),
     });
 
     expect(result.canRepair).toBe(true);
     expect(result.matchedElementRef).toBe('e1');
-    expect(result.repairedStep?.selector).toBe('#seal-school');
+    expect(result.repairedStep?.selector).toBe('#choice-option-b');
     expect((result.repairedStep?.options as any)?.__runtime?.repairedElementRole).toBe('radio');
   });
 

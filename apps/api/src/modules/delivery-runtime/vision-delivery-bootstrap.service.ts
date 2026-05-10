@@ -3,6 +3,7 @@ import { VISION_DELIVERY_PATH } from '@uniflow/shared-types';
 import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
 import { PlatformTicketBroker } from '../adapter-runtime/platform-ticket-broker';
 import type { VisionDeliveryExecutionContext } from './delivery-bootstrap.types';
+import { resolveInlineLoadedPageFlow } from './inline-page-flow.util';
 
 @Injectable()
 export class VisionDeliveryBootstrapService {
@@ -24,11 +25,18 @@ export class VisionDeliveryBootstrapService {
       tenantId: input.tenantId,
       userId: input.userId,
     });
-    const [rpaFlow] = await this.adapterRuntimeService.loadRpaFlowsForConnector(
-      input.connectorId,
-      [{ flowCode: input.processCode, flowName: input.processName }],
-    );
-    const definition = rpaFlow?.rpaDefinition;
+    const inlinePageFlow = resolveInlineLoadedPageFlow({
+      processCode: input.processCode,
+      processName: input.processName,
+      uiHints: input.uiHints,
+    });
+    const [pageFlow] = inlinePageFlow
+      ? [inlinePageFlow]
+      : await this.adapterRuntimeService.loadPageFlowsForConnector(
+        input.connectorId,
+        [{ flowCode: input.processCode, flowName: input.processName }],
+      );
+    const definition = pageFlow?.definition;
     const uiHints = input.uiHints || {};
     const ticket = definition
       ? await this.ticketBroker.issueTicket({
@@ -38,13 +46,13 @@ export class VisionDeliveryBootstrapService {
           authConfig,
           flow: definition,
         })
-      : { metadata: { source: 'missing_rpa_flow' } };
+      : { metadata: { source: 'missing_page_flow' } };
 
     return {
       path: VISION_DELIVERY_PATH,
       action: input.action,
       authConfig,
-      rpaFlow,
+      pageFlow,
       ticket,
       runtime: {
         ...(definition?.runtime || {}),
@@ -56,7 +64,7 @@ export class VisionDeliveryBootstrapService {
         templateBundleRef: typeof uiHints.visionTemplateBundleRef === 'string'
           ? uiHints.visionTemplateBundleRef
           : undefined,
-        ocrReady: Boolean(uiHints.visionOcrReady || this.hasImageTargets(rpaFlow?.rpaDefinition)),
+        ocrReady: Boolean(uiHints.visionOcrReady || this.hasImageTargets(pageFlow?.definition)),
         snapshotMode: definition?.runtime?.snapshotMode || 'structured-text',
       },
     };

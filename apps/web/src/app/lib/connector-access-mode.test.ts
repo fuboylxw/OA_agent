@@ -12,7 +12,7 @@ describe('connector-access-mode', () => {
           submit: ['url'],
           queryStatus: ['url'],
         },
-        rpaDefinition: {
+        pageFlowDefinition: {
           runtime: {
             networkSubmit: {
               url: 'https://oa.example.com/seeyon/save.do',
@@ -29,8 +29,8 @@ describe('connector-access-mode', () => {
   it('keeps text guide when the template explicitly marks text_guide source', () => {
     expect(resolvePublishedAccessMode({
       uiHints: {
-        rpaSourceType: 'text_guide',
-        rpaDefinition: {
+        pageFlowSourceType: 'text_guide',
+        pageFlowDefinition: {
           sourceType: 'text_guide',
         },
       },
@@ -41,12 +41,39 @@ describe('connector-access-mode', () => {
     expect(resolvePublishedAccessMode({
       authConfig: {
         accessMode: 'direct_link',
-        bootstrapMode: 'rpa_only',
+        bootstrapMode: 'page_flow_only',
       },
     })).toBe('direct_link');
     expect(resolveAccessModeFromAuthConfig({
       bootstrapMode: 'api_only',
     })).toBe('backend_api');
+    expect(resolveAccessModeFromAuthConfig({
+      bootstrapMode: 'page_flow_only',
+    })).toBeNull();
+  });
+
+  it('does not misclassify historical page_flow_only metadata as direct-link without url/runtime hints', () => {
+    expect(resolvePublishedAccessMode({
+      authConfig: {
+        bootstrapMode: 'page_flow_only',
+      },
+    })).toBe('unknown');
+
+    expect(resolvePublishedAccessMode({
+      uiHints: {
+        bootstrapMode: 'page_flow_only',
+        pageFlowDefinition: {
+          actions: {
+            submit: {
+              steps: [{ type: 'click', target: { kind: 'text', value: '提交' } }],
+            },
+          },
+        },
+      },
+      authConfig: {
+        bootstrapMode: 'page_flow_only',
+      },
+    })).toBe('text_guide');
   });
 
   it('formats execution modes with user-facing labels', () => {

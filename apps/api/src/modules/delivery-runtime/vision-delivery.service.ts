@@ -3,15 +3,15 @@ import { sanitizeStructuredData } from '@uniflow/agent-kernel';
 import {
   type AgentResultPacket,
   type DeliveryPath,
-  type RpaActionDefinition,
-  type RpaFlowDefinition,
+  type PageActionDefinition,
+  type PageFlowDefinition,
   URL_DELIVERY_PATH,
   VISION_DELIVERY_PATH,
 } from '@uniflow/shared-types';
 import type { StatusResult, SubmitResult } from '@uniflow/oa-adapters';
 import type { DeliveryStatusExecutionResult, DeliverySubmitExecutionResult } from './delivery-agent.types';
 import type { VisionDeliveryExecutionContext } from './delivery-bootstrap.types';
-import { confirmRpaSubmitIntelligently } from './rpa-submit-confirmation.util';
+import { confirmPageFlowSubmitIntelligently } from './page-flow-submit-confirmation.util';
 import { VisionTaskRuntime } from './vision-task-runtime';
 
 interface BaseVisionExecutionInput {
@@ -40,7 +40,8 @@ export class VisionDeliveryService {
   constructor(private readonly visionTaskRuntime: VisionTaskRuntime) {}
 
   async submit(input: VisionSubmitInput): Promise<DeliverySubmitExecutionResult> {
-    const actionDefinition = this.getActionDefinition(input.context.rpaFlow?.rpaDefinition, 'submit');
+    const pageFlow = input.context.pageFlow;
+    const actionDefinition = this.getActionDefinition(pageFlow?.definition, 'submit');
     if (!actionDefinition?.steps?.length) {
       return {
         submitResult: this.buildMissingSubmitResult(input),
@@ -51,7 +52,7 @@ export class VisionDeliveryService {
     const ticket = input.context.ticket;
     const result = await this.visionTaskRuntime.run({
       action: 'submit',
-      flow: input.context.rpaFlow!.rpaDefinition,
+      flow: pageFlow!.definition,
       runtime: input.context.runtime,
       payload: {
         flowCode: input.processCode,
@@ -64,7 +65,7 @@ export class VisionDeliveryService {
     });
 
     const confirmation = result.success
-      ? await confirmRpaSubmitIntelligently({
+      ? await confirmPageFlowSubmitIntelligently({
           actionDefinition,
           extractedValues: result.extractedValues,
           finalSnapshot: result.finalSnapshot,
@@ -75,7 +76,7 @@ export class VisionDeliveryService {
     const message = this.resolveMessage(result.extractedValues);
     const metadata = sanitizeStructuredData({
       connectorId: input.connectorId,
-      flowCode: input.context.rpaFlow!.processCode,
+      flowCode: pageFlow!.processCode,
       deliveryPath: this.path,
       mode: 'vision',
       jumpUrl: ticket.jumpUrl,
@@ -91,7 +92,7 @@ export class VisionDeliveryService {
         provider: result.provider,
         requestedProvider: result.requestedProvider,
         sessionId: result.sessionId,
-        entryUrl: input.context.rpaFlow!.rpaDefinition.platform?.entryUrl,
+        entryUrl: pageFlow!.definition.platform?.entryUrl,
         jumpUrl: ticket.jumpUrl,
         headless: input.context.runtime.headless !== false,
       },
@@ -148,7 +149,8 @@ export class VisionDeliveryService {
   }
 
   async queryStatus(input: VisionStatusInput): Promise<DeliveryStatusExecutionResult> {
-    const actionDefinition = this.getActionDefinition(input.context.rpaFlow?.rpaDefinition, 'queryStatus');
+    const pageFlow = input.context.pageFlow;
+    const actionDefinition = this.getActionDefinition(pageFlow?.definition, 'queryStatus');
     if (!actionDefinition?.steps?.length) {
       return {
         statusResult: this.buildMissingStatusResult(input),
@@ -159,7 +161,7 @@ export class VisionDeliveryService {
     const ticket = input.context.ticket;
     const result = await this.visionTaskRuntime.run({
       action: 'queryStatus',
-      flow: input.context.rpaFlow!.rpaDefinition,
+      flow: pageFlow!.definition,
       runtime: input.context.runtime,
       payload: {
         submissionId: input.submissionId,
@@ -174,7 +176,7 @@ export class VisionDeliveryService {
     const message = this.resolveMessage(result.extractedValues);
     const metadata = sanitizeStructuredData({
       connectorId: input.connectorId,
-      flowCode: input.context.rpaFlow!.processCode,
+      flowCode: pageFlow!.processCode,
       deliveryPath: this.path,
       mode: 'vision',
       jumpUrl: ticket.jumpUrl,
@@ -189,7 +191,7 @@ export class VisionDeliveryService {
         provider: result.provider,
         requestedProvider: result.requestedProvider,
         sessionId: result.sessionId,
-        entryUrl: input.context.rpaFlow!.rpaDefinition.platform?.entryUrl,
+        entryUrl: pageFlow!.definition.platform?.entryUrl,
         jumpUrl: ticket.jumpUrl,
         headless: input.context.runtime.headless !== false,
       },
@@ -302,9 +304,9 @@ export class VisionDeliveryService {
   }
 
   private getActionDefinition(
-    flow: RpaFlowDefinition | undefined,
+    flow: PageFlowDefinition | undefined,
     action: 'submit' | 'queryStatus',
-  ): RpaActionDefinition | undefined {
+  ): PageActionDefinition | undefined {
     return action === 'submit'
       ? flow?.actions?.submit
       : flow?.actions?.queryStatus;

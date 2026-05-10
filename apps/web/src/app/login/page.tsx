@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { withBrowserApiBase } from '../lib/browser-api-base-url';
-import { hasClientSession } from '../lib/client-auth';
+import { clearClientAuth, readCookieValue } from '../lib/client-auth';
 import { getOauthProviderName } from '../lib/auth-mode';
 
 function buildOauthStartUrl(returnTo?: string | null) {
@@ -24,10 +24,12 @@ export default function LoginPage() {
   const loggedOut = searchParams.get('loggedOut') === '1';
 
   useEffect(() => {
-    if (hasClientSession()) {
+    if (readCookieValue('auth_session')) {
       window.location.href = '/';
       return;
     }
+
+    clearClientAuth();
 
     if (loggedOut) {
       startedRef.current = false;

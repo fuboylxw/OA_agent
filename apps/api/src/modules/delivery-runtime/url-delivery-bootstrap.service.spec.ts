@@ -10,11 +10,11 @@ describe('UrlDeliveryBootstrapService', () => {
       resolveAuthConfigForExecution: jest.fn().mockResolvedValue({
         cookie: 'PORTAL=portal-session',
       }),
-      loadRpaFlowsForConnector: jest.fn().mockResolvedValue([
+      loadPageFlowsForConnector: jest.fn().mockResolvedValue([
         {
           processCode: 'leave_request',
           processName: '科员请假',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_request',
             processName: '科员请假',
             platform: {
@@ -111,11 +111,11 @@ describe('UrlDeliveryBootstrapService', () => {
           },
         },
       }),
-      loadRpaFlowsForConnector: jest.fn().mockResolvedValue([
+      loadPageFlowsForConnector: jest.fn().mockResolvedValue([
         {
           processCode: 'leave_request',
           processName: '科员请假',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_request',
             processName: '科员请假',
             platform: {
@@ -233,11 +233,11 @@ describe('UrlDeliveryBootstrapService', () => {
           },
         },
       }),
-      loadRpaFlowsForConnector: jest.fn().mockResolvedValue([
+      loadPageFlowsForConnector: jest.fn().mockResolvedValue([
         {
           processCode: 'seal_request',
           processName: '用印申请',
-          rpaDefinition: {
+          definition: {
             processCode: 'seal_request',
             processName: '用印申请',
             platform: {

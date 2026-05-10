@@ -41,22 +41,22 @@ describe('OptionValueBindingInferenceEngine', () => {
 
   it('resolves exact multi-select values conservatively', () => {
     const result = inferOptionValueBindingHeuristically({
-      submittedValue: '党委公章、学校公章',
+      submittedValue: '选项甲、选项乙',
       field: {
-        key: 'seal_types',
-        label: '用印类型',
+        key: 'choice_values',
+        label: '选项组',
         type: 'checkbox',
         multiple: true,
       },
       options: [
-        { label: '党委公章', value: '党委公章' },
-        { label: '学校公章', value: '学校公章' },
-        { label: '书记签名章', value: '书记签名章' },
+        { label: '选项甲', value: 'option_a' },
+        { label: '选项乙', value: 'option_b' },
+        { label: '选项丙', value: 'option_c' },
       ],
     });
 
     expect(result.canResolve).toBe(true);
-    expect(result.resolvedValue).toEqual(['党委公章', '学校公章']);
+    expect(result.resolvedValue).toEqual(['option_a', 'option_b']);
   });
 
   it('accepts a high-confidence llm override for natural aliases', async () => {
@@ -65,9 +65,9 @@ describe('OptionValueBindingInferenceEngine', () => {
         content: JSON.stringify({
           canResolve: true,
           confidence: 0.93,
-          reason: '学校章 clearly refers to 学校公章 in this option set',
-          resolvedValue: '学校公章',
-          signals: ['candidate phrase is a natural alias of 学校公章'],
+          reason: '甲类 clearly refers to 选项甲 in this option set',
+          resolvedValue: 'option_a',
+          signals: ['candidate phrase is a natural alias of 选项甲'],
         }),
         model: 'fake-model',
         usage: {
@@ -80,21 +80,21 @@ describe('OptionValueBindingInferenceEngine', () => {
 
     const engine = new OptionValueBindingInferenceEngine(fakeClient as any);
     const result = await engine.infer({
-      submittedValue: '学校章',
-      userMessage: '把用印类型改成学校章',
+      submittedValue: '甲类',
+      userMessage: '把选项组改成甲类',
       field: {
-        key: 'seal_types',
-        label: '用印类型',
+        key: 'choice_values',
+        label: '选项组',
         type: 'select',
       },
       options: [
-        { label: '党委公章', value: '党委公章' },
-        { label: '学校公章', value: '学校公章' },
+        { label: '选项甲', value: 'option_a' },
+        { label: '选项乙', value: 'option_b' },
       ],
     });
 
     expect(result.canResolve).toBe(true);
-    expect(result.resolvedValue).toBe('学校公章');
+    expect(result.resolvedValue).toBe('option_a');
     expect(result.llmSucceeded).toBe(true);
   });
 });

@@ -1,4 +1,5 @@
 import { PageFlowDeliveryService } from './page-flow-delivery.service';
+import { UrlNetworkExecutionError } from './url-network-submit.service';
 
 describe('PageFlowDeliveryService', () => {
   it('uses the internal URL network runtime when networkSubmit is configured', async () => {
@@ -36,10 +37,10 @@ describe('PageFlowDeliveryService', () => {
           },
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
           },
@@ -102,10 +103,10 @@ describe('PageFlowDeliveryService', () => {
           browserProvider: 'playwright',
         },
         navigation: {},
-        rpaFlow: {
+        pageFlow: {
           processCode: 'leave_apply',
           processName: 'Leave Apply',
-          rpaDefinition: {
+          definition: {
             processCode: 'leave_apply',
             processName: 'Leave Apply',
             actions: {
@@ -126,5 +127,115 @@ describe('PageFlowDeliveryService', () => {
     expect(browserExecutor.execute).toHaveBeenCalledTimes(1);
     expect(result.submitResult.success).toBe(true);
     expect(result.submitResult.submissionId).toBe('REQ-BROWSER-1');
+  });
+
+  it('keeps URL preflight diagnostics on failed internal network execution', async () => {
+    const urlNetworkSubmitService = {
+      execute: jest.fn().mockRejectedValue(new UrlNetworkExecutionError(
+        'URL network request target is empty',
+        {
+          mode: 'url-network',
+          action: 'submit',
+          connectorId: 'connector-1',
+          flowCode: 'generic_apply',
+          jumpUrl: 'https://oa.example.com/form/generic',
+          ticketIssued: false,
+          deliveryPath: 'url',
+          errorMessage: 'URL network request target is empty',
+          preflight: {
+            extractedValues: {
+              filledFields: {
+                field_1: true,
+              },
+              submitCaptureEvents: [
+                {
+                  type: 'submit',
+                  action: '',
+                },
+              ],
+              resolvedFieldMappings: [
+                {
+                  fieldKey: 'field_1',
+                  target: {
+                    selector: '#field_1',
+                  },
+                },
+              ],
+            },
+          },
+        },
+        [
+          {
+            id: 'snapshot-1',
+            kind: 'page_snapshot',
+            summary: 'Generic Form @ https://oa.example.com/form/generic',
+          },
+        ],
+      )),
+    };
+    const service = new PageFlowDeliveryService(urlNetworkSubmitService as any);
+
+    const result = await service.submit({
+      path: 'url',
+      connectorId: 'connector-1',
+      processCode: 'generic_apply',
+      processName: 'Generic Apply',
+      taskId: 'task-1',
+      context: {
+        path: 'url',
+        action: 'submit',
+        authConfig: {},
+        ticket: {
+          jumpUrl: 'https://oa.example.com/form/generic',
+        },
+        runtime: {
+          networkSubmit: {
+            url: '{{preflight.submitCapture.action}}',
+          },
+        },
+        navigation: {},
+        pageFlow: {
+          processCode: 'generic_apply',
+          processName: 'Generic Apply',
+          definition: {
+            processCode: 'generic_apply',
+            processName: 'Generic Apply',
+          },
+        },
+      } as any,
+      formData: {
+        field_1: '通用值',
+      },
+      idempotencyKey: 'idem-1',
+    });
+
+    expect(result.submitResult.success).toBe(false);
+    expect(result.submitResult.metadata).toEqual(expect.objectContaining({
+      mode: 'url-network',
+      preflight: expect.objectContaining({
+        extractedValues: expect.objectContaining({
+          filledFields: {
+            field_1: true,
+          },
+          submitCaptureEvents: expect.arrayContaining([
+            expect.objectContaining({
+              type: 'submit',
+            }),
+          ]),
+          resolvedFieldMappings: expect.arrayContaining([
+            expect.objectContaining({
+              fieldKey: 'field_1',
+            }),
+          ]),
+        }),
+      }),
+    }));
+    expect(result.packet.evidence.artifactRefs).toEqual([
+      {
+        id: 'snapshot-1',
+        kind: 'page_snapshot',
+        summary: 'Generic Form @ https://oa.example.com/form/generic',
+      },
+    ]);
   });
 });

@@ -8,17 +8,18 @@ import {
   type AdapterDescriptor,
   type AdapterCapabilities,
 } from '@uniflow/oa-adapters';
+import { resolveProcessRuntimeManifest } from '@uniflow/shared-types';
 import { PrismaService } from '../common/prisma.service';
 import { DelegatedCredentialService } from '../delegated-credential/delegated-credential.service';
 import { AuthBindingService } from '../auth-binding/auth-binding.service';
-import { GenericHttpAdapter } from './generic-http-adapter';
+import { GenericHttpAdapter, type EndpointDef } from './generic-http-adapter';
 import { PrismaEndpointLoader } from './prisma-endpoint-loader';
-import { PrismaRpaFlowLoader } from './prisma-rpa-flow-loader';
+import { PrismaPageFlowLoader, type LoadedPageFlow } from './prisma-page-flow-loader';
 import { PlatformTicketBroker } from './platform-ticket-broker';
-import { RpaAdapter } from './rpa-adapter';
+import { PageFlowAdapter } from './page-flow-adapter';
 import { CapabilityRoutedAdapter } from './capability-routed-adapter';
-import { LocalRpaExecutor } from './local-rpa-executor';
-import { BrowserRpaExecutor } from './browser-rpa-executor';
+import { LocalPageFlowExecutor } from './local-page-flow-executor';
+import { BrowserPageFlowExecutor } from './browser-page-flow-executor';
 import { OaBackendLoginService } from './oa-backend-login.service';
 
 const SENSITIVE_AUTH_KEYS = new Set([
@@ -41,10 +42,10 @@ export interface ExecutionAuthScope {
 export class AdapterRuntimeService {
   private readonly logger = new Logger(AdapterRuntimeService.name);
   private readonly endpointLoader: PrismaEndpointLoader;
-  private readonly rpaFlowLoader: PrismaRpaFlowLoader;
+  private readonly pageFlowLoader: PrismaPageFlowLoader;
   private readonly platformTicketBroker: PlatformTicketBroker;
-  private readonly localRpaExecutor: LocalRpaExecutor;
-  private readonly browserRpaExecutor: BrowserRpaExecutor;
+  private readonly localPageFlowExecutor: LocalPageFlowExecutor;
+  private readonly browserPageFlowExecutor: BrowserPageFlowExecutor;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -53,10 +54,10 @@ export class AdapterRuntimeService {
     private readonly oaBackendLoginService: OaBackendLoginService,
   ) {
     this.endpointLoader = new PrismaEndpointLoader(prisma);
-    this.rpaFlowLoader = new PrismaRpaFlowLoader(prisma);
+    this.pageFlowLoader = new PrismaPageFlowLoader(prisma);
     this.platformTicketBroker = new PlatformTicketBroker();
-    this.localRpaExecutor = new LocalRpaExecutor();
-    this.browserRpaExecutor = new BrowserRpaExecutor();
+    this.localPageFlowExecutor = new LocalPageFlowExecutor();
+    this.browserPageFlowExecutor = new BrowserPageFlowExecutor();
   }
 
   getRegistry(): AdapterRegistry {
@@ -84,11 +85,11 @@ export class AdapterRuntimeService {
   ): Promise<OAAdapter> {
     const connector = await this.getConnectorWithSecrets(connectorId);
     const authConfig = await this.resolveAuthConfigForExecution(connector, authScope);
-    const loadedRpaFlows = await this.rpaFlowLoader.loadFlows(connectorId);
+    const loadedPageFlows = await this.pageFlowLoader.loadFlows(connectorId);
     const requestedFlowCodes = new Set((flows || []).map((flow) => flow.flowCode));
-    const rpaFlows = requestedFlowCodes.size > 0
-      ? loadedRpaFlows.filter((flow) => requestedFlowCodes.has(flow.processCode))
-      : loadedRpaFlows;
+    const pageFlows = requestedFlowCodes.size > 0
+      ? loadedPageFlows.filter((flow) => requestedFlowCodes.has(flow.processCode))
+      : loadedPageFlows;
 
     const config = {
       oaVendor: connector.oaVendor || undefined,
@@ -106,6 +107,35 @@ export class AdapterRuntimeService {
     if (descriptor && descriptor.id !== 'mock') {
       this.logger.log(`Resolved specific adapter "${descriptor.id}" for connector ${connectorId}`);
       apiAdapter = descriptor.create(config);
+      if (hasLifecycle(apiAdapter) && apiAdapter.init) {
+        await apiAdapter.init();
+      }
+    }
+
+    const templateBackedEndpoints = !apiAdapter
+      ? await this.loadTemplateBackedApiEndpoints(connectorId, flows)
+      : [];
+
+    if (!apiAdapter && templateBackedEndpoints.length > 0) {
+      this.logger.log(
+        `Using GenericHttpAdapter for connector ${connectorId} (${templateBackedEndpoints.length} template-backed API endpoints)`,
+      );
+      apiAdapter = new GenericHttpAdapter(
+        {
+          connectorId,
+          baseUrl: connector.baseUrl,
+          authType: connector.authType,
+          authConfig,
+          flows,
+          oaVendor: connector.oaVendor || undefined,
+          oaVersion: connector.oaVersion || undefined,
+          oaType: connector.oaType as 'openapi' | 'form-page' | 'hybrid',
+          healthCheckUrl: connector.healthCheckUrl || undefined,
+        },
+        {
+          loadEndpoints: async () => templateBackedEndpoints,
+        },
+      );
       if (hasLifecycle(apiAdapter) && apiAdapter.init) {
         await apiAdapter.init();
       }
@@ -138,10 +168,10 @@ export class AdapterRuntimeService {
       }
     }
 
-    let rpaAdapter: OAAdapter | null = null;
-    if (rpaFlows.length > 0) {
-      this.logger.log(`Using RpaAdapter for connector ${connectorId} (${rpaFlows.length} RPA flows)`);
-      rpaAdapter = new RpaAdapter(
+    let pageFlowAdapter: OAAdapter | null = null;
+    if (pageFlows.length > 0) {
+      this.logger.log(`Using PageFlowAdapter for connector ${connectorId} (${pageFlows.length} page flows)`);
+      pageFlowAdapter = new PageFlowAdapter(
         {
           connectorId,
           baseUrl: connector.baseUrl,
@@ -152,31 +182,31 @@ export class AdapterRuntimeService {
           oaVersion: connector.oaVersion || undefined,
           oaType: connector.oaType as 'openapi' | 'form-page' | 'hybrid',
         },
-        rpaFlows,
+        pageFlows,
         this.platformTicketBroker,
-        this.localRpaExecutor,
-        this.browserRpaExecutor,
+        this.localPageFlowExecutor,
+        this.browserPageFlowExecutor,
         this.oaBackendLoginService,
       );
-      if (hasLifecycle(rpaAdapter) && rpaAdapter.init) {
-        await rpaAdapter.init();
+      if (hasLifecycle(pageFlowAdapter) && pageFlowAdapter.init) {
+        await pageFlowAdapter.init();
       }
     }
 
-    if (apiAdapter && rpaAdapter) {
-      return new CapabilityRoutedAdapter(apiAdapter, rpaAdapter, rpaFlows);
+    if (apiAdapter && pageFlowAdapter) {
+      return new CapabilityRoutedAdapter(apiAdapter, pageFlowAdapter, pageFlows);
     }
 
     if (apiAdapter) {
       return apiAdapter;
     }
 
-    if (rpaAdapter) {
-      return rpaAdapter;
+    if (pageFlowAdapter) {
+      return pageFlowAdapter;
     }
 
     this.logger.warn(
-      `No specific adapter, MCPTool endpoints, or RPA flows for connector ${connectorId}, using MockOAAdapter`,
+      `No specific adapter, MCPTool endpoints, or page flows for connector ${connectorId}, using MockOAAdapter`,
     );
     return new MockOAAdapter({
       oaType: config.oaType,
@@ -189,6 +219,8 @@ export class AdapterRuntimeService {
     connectorId: string,
     flows?: Array<{ flowCode: string; flowName: string }>,
     authScope?: ExecutionAuthScope,
+    templateId?: string,
+    inlineUiHints?: Record<string, any>,
   ): Promise<OAAdapter | null> {
     const connector = await this.getConnectorWithSecrets(connectorId);
     const authConfig = await this.resolveAuthConfigForExecution(connector, authScope);
@@ -208,6 +240,71 @@ export class AdapterRuntimeService {
     if (descriptor && descriptor.id !== 'mock') {
       this.logger.log(`Resolved specific API adapter "${descriptor.id}" for connector ${connectorId}`);
       apiAdapter = descriptor.create(config);
+      if (hasLifecycle(apiAdapter) && apiAdapter.init) {
+        await apiAdapter.init();
+      }
+      return apiAdapter;
+    }
+
+    const inlineEndpoints = inlineUiHints
+      ? this.extractInlineApiEndpoints({
+          flows,
+          uiHints: inlineUiHints,
+        })
+      : [];
+
+    if (inlineEndpoints.length > 0) {
+      this.logger.log(
+        `Using GenericHttpAdapter for connector ${connectorId} (${inlineEndpoints.length} inline API endpoints)`,
+      );
+      apiAdapter = new GenericHttpAdapter(
+        {
+          connectorId,
+          baseUrl: connector.baseUrl,
+          authType: connector.authType,
+          authConfig,
+          flows,
+          oaVendor: connector.oaVendor || undefined,
+          oaVersion: connector.oaVersion || undefined,
+          oaType: connector.oaType as 'openapi' | 'form-page' | 'hybrid',
+          healthCheckUrl: connector.healthCheckUrl || undefined,
+        },
+        {
+          loadEndpoints: async () => inlineEndpoints,
+        },
+      );
+      if (hasLifecycle(apiAdapter) && apiAdapter.init) {
+        await apiAdapter.init();
+      }
+      return apiAdapter;
+    }
+
+    const templateBackedEndpoints = await this.loadTemplateBackedApiEndpoints(
+      connectorId,
+      flows,
+      templateId,
+    );
+
+    if (templateBackedEndpoints.length > 0) {
+      this.logger.log(
+        `Using GenericHttpAdapter for connector ${connectorId} (${templateBackedEndpoints.length} template-backed API endpoints)`,
+      );
+      apiAdapter = new GenericHttpAdapter(
+        {
+          connectorId,
+          baseUrl: connector.baseUrl,
+          authType: connector.authType,
+          authConfig,
+          flows,
+          oaVendor: connector.oaVendor || undefined,
+          oaVersion: connector.oaVersion || undefined,
+          oaType: connector.oaType as 'openapi' | 'form-page' | 'hybrid',
+          healthCheckUrl: connector.healthCheckUrl || undefined,
+        },
+        {
+          loadEndpoints: async () => templateBackedEndpoints,
+        },
+      );
       if (hasLifecycle(apiAdapter) && apiAdapter.init) {
         await apiAdapter.init();
       }
@@ -244,20 +341,20 @@ export class AdapterRuntimeService {
     return apiAdapter;
   }
 
-  async createRpaAdapterForConnector(
+  async createPageFlowAdapterForConnector(
     connectorId: string,
     flows?: Array<{ flowCode: string; flowName: string }>,
     authScope?: ExecutionAuthScope,
-  ): Promise<RpaAdapter | null> {
+  ): Promise<PageFlowAdapter | null> {
     const connector = await this.getConnectorWithSecrets(connectorId);
     const authConfig = await this.resolveAuthConfigForExecution(connector, authScope);
-    const rpaFlows = await this.loadRpaFlowsForConnector(connectorId, flows);
-    if (rpaFlows.length === 0) {
+    const pageFlows = await this.loadPageFlowsForConnector(connectorId, flows);
+    if (pageFlows.length === 0) {
       return null;
     }
 
-    this.logger.log(`Using RpaAdapter for connector ${connectorId} (${rpaFlows.length} RPA flows)`);
-    const rpaAdapter = new RpaAdapter(
+    this.logger.log(`Using PageFlowAdapter for connector ${connectorId} (${pageFlows.length} page flows)`);
+    const pageFlowAdapter = new PageFlowAdapter(
       {
         connectorId,
         baseUrl: connector.baseUrl,
@@ -268,25 +365,73 @@ export class AdapterRuntimeService {
         oaVersion: connector.oaVersion || undefined,
         oaType: connector.oaType as 'openapi' | 'form-page' | 'hybrid',
       },
-      rpaFlows,
+      pageFlows,
       this.platformTicketBroker,
-      this.localRpaExecutor,
-      this.browserRpaExecutor,
+      this.localPageFlowExecutor,
+      this.browserPageFlowExecutor,
       this.oaBackendLoginService,
     );
-    await rpaAdapter.init();
-    return rpaAdapter;
+    await pageFlowAdapter.init();
+    return pageFlowAdapter;
   }
 
-  async loadRpaFlowsForConnector(
+  async loadPageFlowsForConnector(
     connectorId: string,
     flows?: Array<{ flowCode: string; flowName: string }>,
-  ) {
-    const loadedRpaFlows = await this.rpaFlowLoader.loadFlows(connectorId);
+  ): Promise<LoadedPageFlow[]> {
+    const loadedPageFlows = await this.pageFlowLoader.loadFlows(connectorId);
     const requestedFlowCodes = new Set((flows || []).map((flow) => flow.flowCode));
     return requestedFlowCodes.size > 0
-      ? loadedRpaFlows.filter((flow) => requestedFlowCodes.has(flow.processCode))
-      : loadedRpaFlows;
+      ? loadedPageFlows.filter((flow) => requestedFlowCodes.has(flow.processCode))
+      : loadedPageFlows;
+  }
+
+  async loadTemplateBackedApiEndpoints(
+    connectorId: string,
+    flows?: Array<{ flowCode: string; flowName: string }>,
+    templateId?: string,
+  ): Promise<EndpointDef[]> {
+    if (!templateId && (!Array.isArray(flows) || flows.length === 0)) {
+      return [];
+    }
+
+    const templates = templateId
+      ? await this.prisma.processTemplate.findMany({
+          where: {
+            id: templateId,
+            connectorId,
+            status: 'published',
+          },
+          orderBy: { version: 'desc' },
+          select: {
+            processCode: true,
+            processName: true,
+            uiHints: true,
+          },
+        })
+      : await this.prisma.processTemplate.findMany({
+          where: {
+            connectorId,
+            status: 'published',
+            processCode: {
+              in: Array.from(new Set((flows || []).map((flow) => flow.flowCode).filter(Boolean))),
+            },
+          },
+          orderBy: { version: 'desc' },
+          select: {
+            processCode: true,
+            processName: true,
+            uiHints: true,
+          },
+        });
+
+    return templates.flatMap((template) =>
+      this.extractTemplateBackedApiEndpoints({
+        processCode: template.processCode,
+        processName: template.processName,
+        uiHints: template.uiHints,
+      }),
+    );
   }
 
   async destroyAdapter(adapter: OAAdapter): Promise<void> {
@@ -309,6 +454,73 @@ export class AdapterRuntimeService {
     }
 
     return connector;
+  }
+
+  private extractTemplateBackedApiEndpoints(input: {
+    processCode: string;
+    processName: string;
+    uiHints: unknown;
+  }): EndpointDef[] {
+    const uiHints = this.asRecord(input.uiHints);
+    const runtimeDefinition = this.asRecord(resolveProcessRuntimeManifest(uiHints).manifest?.definition)
+      || this.asRecord(uiHints.pageFlowDefinition);
+    const metadata = this.asRecord(runtimeDefinition.metadata);
+    const manualApi = this.asRecord(metadata.manualApi);
+    const rawTools = Array.isArray(manualApi.tools) ? manualApi.tools : [];
+
+    return rawTools.reduce<EndpointDef[]>((acc, item) => {
+      const tool = this.asRecord(item);
+      const category = this.normalizeCategory(tool.category);
+      if (!category) {
+        return acc;
+      }
+
+      const apiEndpoint = this.normalizeString(tool.apiEndpoint || tool.url);
+      if (!apiEndpoint) {
+        return acc;
+      }
+
+      acc.push({
+        toolName: this.normalizeString(tool.toolName) || `template_${input.processCode}_${category}`,
+        category,
+        apiEndpoint,
+        httpMethod: this.normalizeString(
+          tool.httpMethod || tool.method || (category === 'submit' ? 'POST' : 'GET'),
+        ).toUpperCase(),
+        headers: this.asRecord(tool.headers) || undefined,
+        bodyTemplate: tool.bodyTemplate ?? undefined,
+        paramMapping: this.asRecord(tool.paramMapping),
+        responseMapping: this.asRecord(tool.responseMapping),
+        flowCode: input.processCode,
+      });
+
+      return acc;
+    }, []);
+  }
+
+  private extractInlineApiEndpoints(input: {
+    flows?: Array<{ flowCode: string; flowName: string }>;
+    uiHints: Record<string, any>;
+  }): EndpointDef[] {
+    const runtimeManifest = resolveProcessRuntimeManifest(input.uiHints).manifest;
+    const flowCode = String(
+      runtimeManifest?.definition?.processCode
+      || input.flows?.[0]?.flowCode
+      || '',
+    ).trim();
+    const processName = String(
+      runtimeManifest?.definition?.processName
+      || input.flows?.[0]?.flowName
+      || flowCode,
+    ).trim();
+    if (!flowCode) {
+      return [];
+    }
+    return this.extractTemplateBackedApiEndpoints({
+      processCode: flowCode,
+      processName,
+      uiHints: input.uiHints,
+    });
   }
 
   async resolveAuthConfig(connector: {
@@ -519,5 +731,27 @@ export class AdapterRuntimeService {
     }
 
     return merged;
+  }
+
+  private asRecord(value: unknown): Record<string, any> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return {};
+    }
+    return value as Record<string, any>;
+  }
+
+  private normalizeString(value: unknown) {
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  private normalizeCategory(value: unknown): 'submit' | 'query' | null {
+    const normalized = this.normalizeString(value).toLowerCase();
+    if (normalized === 'submit') {
+      return 'submit';
+    }
+    if (normalized === 'query' || normalized === 'status_query') {
+      return 'query';
+    }
+    return null;
   }
 }

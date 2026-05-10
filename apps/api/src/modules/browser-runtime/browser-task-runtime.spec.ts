@@ -1,4 +1,4 @@
-import type { RpaFlowDefinition } from '@uniflow/shared-types';
+import type { PageFlowDefinition } from '@uniflow/shared-types';
 import { BrowserTaskRuntime } from './browser-task-runtime';
 
 describe('BrowserTaskRuntime', () => {
@@ -1971,7 +1971,7 @@ describe('BrowserTaskRuntime', () => {
   });
 });
 
-function buildFlow(overrides?: Partial<RpaFlowDefinition>): RpaFlowDefinition {
+function buildFlow(overrides?: Partial<PageFlowDefinition>): PageFlowDefinition {
   return {
     processCode: 'expense_submit',
     processName: 'Expense Submit',

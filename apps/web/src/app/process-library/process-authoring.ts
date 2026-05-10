@@ -1,4 +1,5 @@
 import { FLOW_TEXT_TEMPLATE_PLACEHOLDERS } from '../lib/flow-text-templates';
+import { shouldExposePageFieldToApplicant } from '@uniflow/shared-types';
 
 export type ProcessAuthoringAccessMode = 'rpa' | 'url' | 'api';
 export type ProcessAuthoringInputMode = 'manual' | 'file';
@@ -229,7 +230,7 @@ function buildApiTextTemplateFromUiHints(input: {
     ? definition.platform as Record<string, any>
     : {};
   const fields = Array.isArray(definition.fields)
-    ? definition.fields as Array<Record<string, any>>
+    ? (definition.fields as Array<Record<string, any>>).filter((field) => shouldExposePageFieldToApplicant(field as any))
     : [];
   const endpoints = Array.isArray(uiHints.endpoints) ? uiHints.endpoints as Array<Record<string, any>> : [];
   const submitEndpoint = endpoints.find((endpoint) => String(endpoint?.category || '').trim().toLowerCase() === 'submit')
@@ -378,7 +379,7 @@ export function buildProcessAuthoringTextTemplate(input: {
     ? definition.platform as Record<string, any>
     : {};
   const fields = Array.isArray(definition.fields)
-    ? definition.fields as Array<Record<string, any>>
+    ? (definition.fields as Array<Record<string, any>>).filter((field) => shouldExposePageFieldToApplicant(field as any))
     : [];
 
   const successText = String(definition?.actions?.submit?.successAssert?.value || '').trim();

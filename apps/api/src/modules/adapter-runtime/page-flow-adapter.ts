@@ -15,14 +15,14 @@ import type {
 } from '@uniflow/oa-adapters';
 import type { AdapterLifecycle } from '@uniflow/oa-adapters';
 import { sanitizeStructuredData } from '@uniflow/agent-kernel';
-import type { RpaFlowDefinition } from '@uniflow/shared-types';
-import type { LoadedRpaFlow } from './prisma-rpa-flow-loader';
+import type { PageFlowDefinition } from '@uniflow/shared-types';
+import type { LoadedPageFlow } from './prisma-page-flow-loader';
 import { PlatformTicketBroker } from './platform-ticket-broker';
-import { LocalRpaExecutor } from './local-rpa-executor';
-import { BrowserRpaExecutor } from './browser-rpa-executor';
+import { LocalPageFlowExecutor } from './local-page-flow-executor';
+import { BrowserPageFlowExecutor } from './browser-page-flow-executor';
 import { OaBackendLoginService } from './oa-backend-login.service';
 
-export interface RpaAdapterConfig {
+export interface PageFlowAdapterConfig {
   connectorId: string;
   baseUrl: string;
   authType: string;
@@ -36,16 +36,16 @@ export interface RpaAdapterConfig {
   oaType: 'openapi' | 'form-page' | 'hybrid';
 }
 
-export class RpaAdapter implements OAAdapter, AdapterLifecycle {
+export class PageFlowAdapter implements OAAdapter, AdapterLifecycle {
   private readonly client: AxiosInstance;
-  private readonly flowMap = new Map<string, LoadedRpaFlow>();
+  private readonly flowMap = new Map<string, LoadedPageFlow>();
 
   constructor(
-    private readonly config: RpaAdapterConfig,
-    private readonly flows: LoadedRpaFlow[],
+    private readonly config: PageFlowAdapterConfig,
+    private readonly flows: LoadedPageFlow[],
     private readonly ticketBroker: PlatformTicketBroker,
-    private readonly localExecutor: LocalRpaExecutor,
-    private readonly browserExecutor: BrowserRpaExecutor,
+    private readonly localExecutor: LocalPageFlowExecutor,
+    private readonly browserExecutor: BrowserPageFlowExecutor,
     private readonly oaBackendLoginService?: OaBackendLoginService,
   ) {
     this.client = axios.create({
@@ -68,16 +68,16 @@ export class RpaAdapter implements OAAdapter, AdapterLifecycle {
 
   async discover(): Promise<DiscoverResult> {
     return {
-      oaVendor: this.config.oaVendor || 'RPA',
+      oaVendor: this.config.oaVendor || 'PageFlow',
       oaVersion: this.config.oaVersion,
       oaType: this.config.oaType,
       authType: this.config.authType as any,
       discoveredFlows: this.flows.map((flow) => ({
         flowCode: flow.processCode,
         flowName: flow.processName,
-        entryUrl: flow.rpaDefinition.platform?.entryUrl,
-        submitUrl: flow.rpaDefinition.runtime?.submitEndpoint,
-        queryUrl: flow.rpaDefinition.runtime?.statusEndpoint,
+        entryUrl: flow.definition.platform?.entryUrl,
+        submitUrl: flow.definition.runtime?.submitEndpoint,
+        queryUrl: flow.definition.runtime?.statusEndpoint,
       })),
     };
   }
@@ -87,17 +87,17 @@ export class RpaAdapter implements OAAdapter, AdapterLifecycle {
       healthy: this.flows.length > 0,
       latencyMs: 0,
       message: this.flows.length > 0
-        ? `Loaded ${this.flows.length} RPA flow definitions`
-        : 'No RPA flow definitions configured',
+        ? `Loaded ${this.flows.length} page flow definitions`
+        : 'No page flow definitions configured',
     };
   }
 
   async submit(request: SubmitRequest): Promise<SubmitResult> {
     const flow = this.flowMap.get(request.flowCode);
-    if (!flow?.rpaDefinition.actions?.submit) {
+    if (!flow?.definition.actions?.submit) {
       return {
         success: false,
-        errorMessage: `No RPA submit flow configured for ${request.flowCode}`,
+        errorMessage: `No page-flow submit definition configured for ${request.flowCode}`,
       };
     }
 
@@ -114,10 +114,10 @@ export class RpaAdapter implements OAAdapter, AdapterLifecycle {
 
   async queryStatus(submissionId: string): Promise<StatusResult> {
     const flow = this.findFlowForAction('queryStatus');
-    if (!flow?.rpaDefinition.actions?.queryStatus) {
+    if (!flow?.definition.actions?.queryStatus) {
       return {
         status: 'error',
-        statusDetail: { error: 'No RPA status query flow configured' },
+        statusDetail: { error: 'No page-flow status query definition configured' },
       };
     }
 
@@ -139,36 +139,36 @@ export class RpaAdapter implements OAAdapter, AdapterLifecycle {
   }
 
   async cancel(_submissionId: string): Promise<CancelResult> {
-    return { success: false, message: 'RPA cancel is not configured' };
+    return { success: false, message: 'Page-flow cancel is not configured' };
   }
 
   async urge(_submissionId: string): Promise<UrgeResult> {
-    return { success: false, message: 'RPA urge is not configured' };
+    return { success: false, message: 'Page-flow urge is not configured' };
   }
 
   async delegate(_request: DelegateRequest): Promise<DelegateResult> {
-    return { success: false, message: 'RPA delegate is not configured' };
+    return { success: false, message: 'Page-flow delegate is not configured' };
   }
 
   async supplement(_request: SupplementRequest): Promise<SupplementResult> {
-    return { success: false, message: 'RPA supplement is not configured' };
+    return { success: false, message: 'Page-flow supplement is not configured' };
   }
 
   private findFlowForAction(action: 'submit' | 'queryStatus') {
     return this.flows.find((flow) => {
       if (action === 'submit') {
-        return !!flow.rpaDefinition.actions?.submit;
+        return !!flow.definition.actions?.submit;
       }
-      return !!flow.rpaDefinition.actions?.queryStatus;
+      return !!flow.definition.actions?.queryStatus;
     });
   }
 
   private async executeAction(
     action: 'submit' | 'queryStatus',
-    flow: LoadedRpaFlow,
+    flow: LoadedPageFlow,
     payload: Record<string, any>,
   ): Promise<SubmitResult> {
-    const definition = flow.rpaDefinition;
+    const definition = flow.definition;
     const runtime = definition.runtime || {};
     const endpoint = action === 'submit' ? runtime.submitEndpoint : runtime.statusEndpoint;
     const executionAuthConfig = await this.resolveExecutionAuthConfig(
@@ -280,7 +280,7 @@ export class RpaAdapter implements OAAdapter, AdapterLifecycle {
     };
   }
 
-  private classifyDeliveryPath(flow: RpaFlowDefinition): 'url' | 'vision' {
+  private classifyDeliveryPath(flow: PageFlowDefinition): 'url' | 'vision' {
     const steps = [
       ...(flow.actions?.submit?.steps || []),
       ...(flow.actions?.queryStatus?.steps || []),
@@ -288,7 +288,7 @@ export class RpaAdapter implements OAAdapter, AdapterLifecycle {
     return steps.some((step) => step.target?.kind === 'image') ? 'vision' : 'url';
   }
 
-  private async resolveExecutionAuthConfig(definition: RpaFlowDefinition, shouldRefreshBackendLogin: boolean) {
+  private async resolveExecutionAuthConfig(definition: PageFlowDefinition, shouldRefreshBackendLogin: boolean) {
     let authConfig = this.config.authConfig;
     if (
       !shouldRefreshBackendLogin

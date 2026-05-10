@@ -21,9 +21,11 @@ export class ApiDeliveryAgent implements DeliveryAgent {
 
   async submit(input: ResolvedDeliverySubmitRequest): Promise<DeliverySubmitExecutionResult> {
     const { adapter } = await this.apiDeliveryBootstrapService.prepare({
+      templateId: input.templateId,
       connectorId: input.connectorId,
       processCode: input.processCode,
       processName: input.processName || input.processCode,
+      uiHints: input.uiHints,
       tenantId: input.tenantId,
       userId: input.userId,
     });
@@ -111,9 +113,11 @@ export class ApiDeliveryAgent implements DeliveryAgent {
 
   async queryStatus(input: ResolvedDeliveryStatusRequest): Promise<DeliveryStatusExecutionResult> {
     const { adapter } = await this.apiDeliveryBootstrapService.prepare({
+      templateId: input.templateId,
       connectorId: input.connectorId,
       processCode: input.processCode,
       processName: input.processName || input.processCode,
+      uiHints: input.uiHints,
       tenantId: input.tenantId,
       userId: input.userId,
     });

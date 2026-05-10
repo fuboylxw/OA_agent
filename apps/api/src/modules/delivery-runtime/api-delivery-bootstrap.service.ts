@@ -7,9 +7,11 @@ export class ApiDeliveryBootstrapService {
   constructor(private readonly adapterRuntimeService: AdapterRuntimeService) {}
 
   async prepare(input: {
+    templateId?: string;
     connectorId: string;
     processCode: string;
     processName: string;
+    uiHints?: Record<string, any>;
     tenantId?: string;
     userId?: string;
   }): Promise<ApiDeliveryExecutionContext> {
@@ -20,6 +22,8 @@ export class ApiDeliveryBootstrapService {
         tenantId: input.tenantId,
         userId: input.userId,
       },
+      input.templateId,
+      input.uiHints,
     );
 
     return {

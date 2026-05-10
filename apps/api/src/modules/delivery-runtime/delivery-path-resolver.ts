@@ -4,9 +4,11 @@ import {
   getProcessRuntimeDefinition,
   getProcessRuntimeEndpoints,
   getProcessRuntimePaths,
+  hasPageFlowNetworkRequest,
   isDeliveryPath,
+  isDirectLinkPageFlowDefinition,
   type DeliveryPath,
-  type RpaFlowDefinition,
+  type PageFlowDefinition,
   URL_DELIVERY_PATH,
   VISION_DELIVERY_PATH,
 } from '@uniflow/shared-types';
@@ -24,10 +26,10 @@ export function resolveAvailablePaths(
   }
 
   const runtimePaths = getProcessRuntimePaths(uiHints, action);
-  const rpaDefinition = getProcessRuntimeDefinition(uiHints) as RpaFlowDefinition | undefined;
-  const runtime = rpaDefinition?.runtime;
+  const pageFlowDefinition = getProcessRuntimeDefinition(uiHints) as PageFlowDefinition | undefined;
+  const runtime = pageFlowDefinition?.runtime;
   const endpoints = getProcessRuntimeEndpoints(uiHints);
-  const directLink = isDirectLinkDefinition(rpaDefinition);
+  const directLink = isDirectLinkDefinition(pageFlowDefinition);
   const hasApi = runtimePaths.includes(API_DELIVERY_PATH)
     || endpoints.some((endpoint) =>
       isApiEndpoint(endpoint)
@@ -35,8 +37,8 @@ export function resolveAvailablePaths(
         || (action === 'queryStatus' && ['query', 'status_query'].includes(String(endpoint?.category || '')))),
     );
   const hasFlowAction = action === 'submit'
-    ? Boolean(rpaDefinition?.actions?.submit)
-    : Boolean(rpaDefinition?.actions?.queryStatus);
+    ? Boolean(pageFlowDefinition?.actions?.submit)
+    : Boolean(pageFlowDefinition?.actions?.queryStatus);
   const hasNetworkRequest = action === 'submit'
     ? hasRuntimeNetworkRequest(runtime?.networkSubmit)
     : hasRuntimeNetworkRequest(runtime?.networkStatus);
@@ -45,9 +47,9 @@ export function resolveAvailablePaths(
   const hasUrlAction = runtimePaths.includes(URL_DELIVERY_PATH)
     || (directLink && hasNetworkRequest);
   const hasUrl = hasUrlAction && Boolean(
-    rpaDefinition?.platform?.entryUrl
-    || rpaDefinition?.platform?.jumpUrlTemplate
-    || rpaDefinition?.platform?.ticketBrokerUrl
+    pageFlowDefinition?.platform?.entryUrl
+    || pageFlowDefinition?.platform?.jumpUrlTemplate
+    || pageFlowDefinition?.platform?.ticketBrokerUrl
     || (directLink && runtime),
   );
   const preferred: DeliveryPath[] = hasVision
@@ -97,26 +99,9 @@ function isApiEndpoint(endpoint: any) {
 }
 
 function hasRuntimeNetworkRequest(value: unknown) {
-  return Boolean(
-    value
-    && typeof value === 'object'
-    && !Array.isArray(value)
-    && typeof (value as Record<string, any>).url === 'string'
-    && (value as Record<string, any>).url.trim(),
-  );
+  return hasPageFlowNetworkRequest(value);
 }
 
-function isDirectLinkDefinition(definition?: RpaFlowDefinition) {
-  if (!definition || typeof definition !== 'object') {
-    return false;
-  }
-
-  const raw = definition as Record<string, any>;
-  const metadata = raw.metadata && typeof raw.metadata === 'object'
-    ? raw.metadata as Record<string, any>
-    : {};
-  const accessMode = String(raw.accessMode || metadata.accessMode || '').trim().toLowerCase();
-  const sourceType = String(raw.sourceType || metadata.sourceType || '').trim().toLowerCase();
-
-  return accessMode === 'direct_link' || sourceType === 'direct_link';
+function isDirectLinkDefinition(definition?: PageFlowDefinition) {
+  return isDirectLinkPageFlowDefinition(definition);
 }

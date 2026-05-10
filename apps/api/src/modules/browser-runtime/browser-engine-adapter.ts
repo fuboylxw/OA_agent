@@ -1,6 +1,7 @@
-import type { BrowserSnapshotElement, RpaTargetDefinition } from '@uniflow/shared-types';
+import type { BrowserSnapshotElement, PageTargetDefinition } from '@uniflow/shared-types';
 import type {
   BrowserPageCapture,
+  BrowserFieldOutcome,
   BrowserSessionRecord,
   BrowserTabRecord,
   BrowserTaskWarning,
@@ -19,25 +20,25 @@ export interface BrowserEngineAdapter {
     tab: BrowserTabRecord,
     element: BrowserSnapshotElement | undefined,
     value: any,
-  ): Promise<void>;
+  ): Promise<BrowserFieldOutcome | void>;
   select(
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
     element: BrowserSnapshotElement | undefined,
     value: any,
-  ): Promise<void>;
+  ): Promise<BrowserFieldOutcome | void>;
   click(
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
     element: BrowserSnapshotElement | undefined,
-    target?: RpaTargetDefinition,
+    target?: PageTargetDefinition,
   ): Promise<void>;
   upload(
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
     element: BrowserSnapshotElement | undefined,
     value: any,
-  ): Promise<void>;
+  ): Promise<BrowserFieldOutcome | void>;
   extract(
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
@@ -136,6 +137,7 @@ class StubBrowserEngineAdapter implements BrowserEngineAdapter {
   ) {
     const key = element?.fieldKey || element?.label || element?.selector || `field_${Object.keys(tab.formValues).length + 1}`;
     tab.formValues[key] = value;
+    return { state: 'filled' as const };
   }
 
   async select(
@@ -146,13 +148,14 @@ class StubBrowserEngineAdapter implements BrowserEngineAdapter {
   ) {
     const key = element?.fieldKey || element?.label || element?.selector || `select_${Object.keys(tab.formValues).length + 1}`;
     tab.formValues[key] = value;
+    return { state: 'choice_selected' as const };
   }
 
   async click(
     _session: BrowserSessionRecord,
     tab: BrowserTabRecord,
     element: BrowserSnapshotElement | undefined,
-    _target?: RpaTargetDefinition,
+    _target?: PageTargetDefinition,
   ) {
     tab.artifacts.lastClickedRef = element?.ref;
     tab.artifacts.lastClickedLabel = element?.label || element?.text;
@@ -171,6 +174,7 @@ class StubBrowserEngineAdapter implements BrowserEngineAdapter {
       fieldKey: element?.fieldKey,
       filename,
     });
+    return { state: 'upload_attached' as const };
   }
 
   async extract(

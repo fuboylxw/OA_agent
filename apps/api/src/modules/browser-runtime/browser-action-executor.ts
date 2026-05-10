@@ -1,5 +1,5 @@
-import type { BrowserSnapshotElement, RpaStepDefinition } from '@uniflow/shared-types';
-import type { RpaExecutedStep } from '../adapter-runtime/rpa-executor';
+import type { BrowserSnapshotElement, PageStepDefinition } from '@uniflow/shared-types';
+import type { PageFlowExecutedStep } from '../adapter-runtime/page-flow-executor';
 import { BrowserSecurityPolicy } from './browser-security-policy';
 import { ElementRefCache } from './element-ref-cache';
 import type { BrowserEngineAdapter } from './browser-engine-adapter';
@@ -22,11 +22,11 @@ export class BrowserActionExecutor {
   async executeStep(
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     index: number,
     snapshotId: string | undefined,
   ): Promise<{
-    stepResult: RpaExecutedStep;
+    stepResult: PageFlowExecutedStep;
     extractedValues?: Record<string, any>;
     refreshSnapshot: boolean;
   }> {
@@ -38,90 +38,101 @@ export class BrowserActionExecutor {
     const value = this.resolveValue(resolvedStep, tab.payload);
     const effectiveAction = this.resolveEffectiveAction(resolvedStep, element, value);
     let extractedValues: Record<string, any> | undefined;
+    let fieldOutcome: NonNullable<PageFlowExecutedStep['fieldOutcome']> | undefined;
 
-    switch (effectiveAction) {
-      case 'goto':
-        await this.engine.navigate(session, tab, this.resolveUrl(resolvedStep, tab));
-        break;
-      case 'wait':
-        await this.engine.stabilize(session, tab, resolvedStep.timeoutMs);
-        break;
-      case 'input':
-        await this.engine.input(session, tab, element, value);
-        break;
-      case 'select':
-        await this.engine.select(session, tab, element, value);
-        break;
-      case 'click':
-        await this.engine.click(session, tab, element, resolvedStep.target);
-        break;
-      case 'upload':
-        await this.engine.upload(session, tab, element, value);
-        if (resolvedStep.fieldKey) {
-          const filledFields = (
-            tab.extractedValues.filledFields
-            && typeof tab.extractedValues.filledFields === 'object'
-            && !Array.isArray(tab.extractedValues.filledFields)
-          )
-            ? tab.extractedValues.filledFields as Record<string, any>
-            : {};
-          filledFields[resolvedStep.fieldKey] = true;
-          if (element?.label) {
-            filledFields[element.label] = true;
+    try {
+      switch (effectiveAction) {
+        case 'goto':
+          await this.engine.navigate(session, tab, this.resolveUrl(resolvedStep, tab));
+          break;
+        case 'wait':
+          await this.engine.stabilize(session, tab, resolvedStep.timeoutMs);
+          break;
+        case 'input':
+          fieldOutcome = await this.engine.input(session, tab, element, value) || undefined;
+          break;
+        case 'select':
+          fieldOutcome = await this.engine.select(session, tab, element, value) || undefined;
+          break;
+        case 'click':
+          await this.engine.click(session, tab, element, resolvedStep.target);
+          break;
+        case 'upload':
+          fieldOutcome = await this.engine.upload(session, tab, element, value) || undefined;
+          if (resolvedStep.fieldKey) {
+            const filledFields = (
+              tab.extractedValues.filledFields
+              && typeof tab.extractedValues.filledFields === 'object'
+              && !Array.isArray(tab.extractedValues.filledFields)
+            )
+              ? tab.extractedValues.filledFields as Record<string, any>
+              : {};
+            filledFields[resolvedStep.fieldKey] = true;
+            if (element?.label) {
+              filledFields[element.label] = true;
+            }
+            tab.extractedValues.filledFields = filledFields;
           }
-          tab.extractedValues.filledFields = filledFields;
+          break;
+        case 'extract': {
+          const extracted = await this.engine.extract(session, tab, element);
+          const key = resolvedStep.fieldKey || 'lastExtracted';
+          extractedValues = {
+            [key]: extracted,
+          };
+          break;
         }
-        break;
-      case 'extract': {
-        const extracted = await this.engine.extract(session, tab, element);
-        const key = resolvedStep.fieldKey || 'lastExtracted';
-        extractedValues = {
-          [key]: extracted,
-        };
-        break;
+        case 'evaluate': {
+          const evaluationScript = resolvedStep.script?.trim()
+            || this.evaluateBuiltins.resolve(resolvedStep);
+          const evaluated = await this.engine.evaluate(
+            session,
+            tab,
+            evaluationScript,
+            this.buildEvaluateContext(tab, resolvedStep, value),
+          );
+          extractedValues = this.normalizeEvaluateOutput(
+            resolvedStep,
+            evaluated,
+            tab.extractedValues,
+          );
+          break;
+        }
+        case 'download': {
+          const downloaded = await this.engine.download(session, tab, element);
+          tab.artifacts.lastDownload = downloaded;
+          break;
+        }
+        case 'screenshot': {
+          const screenshot = await this.engine.screenshot(session, tab);
+          tab.artifacts.lastScreenshot = screenshot;
+          break;
+        }
+        default:
+          throw new Error(`Unsupported browser step type: ${resolvedStep.type}`);
       }
-      case 'evaluate': {
-        const evaluationScript = resolvedStep.script?.trim()
-          || this.evaluateBuiltins.resolve(resolvedStep);
-        const evaluated = await this.engine.evaluate(
-          session,
-          tab,
-          evaluationScript,
-          this.buildEvaluateContext(tab, resolvedStep, value),
-        );
-        extractedValues = this.normalizeEvaluateOutput(
-          resolvedStep,
-          evaluated,
-          tab.extractedValues,
-        );
-        break;
-      }
-      case 'download': {
-        const downloaded = await this.engine.download(session, tab, element);
-        tab.artifacts.lastDownload = downloaded;
-        break;
-      }
-      case 'screenshot': {
-        const screenshot = await this.engine.screenshot(session, tab);
-        tab.artifacts.lastScreenshot = screenshot;
-        break;
-      }
-      default:
-        throw new Error(`Unsupported browser step type: ${resolvedStep.type}`);
+    } catch (error: any) {
+      this.recordStepFailureEvidence(tab, resolvedStep, element, effectiveAction, error);
+      throw error;
     }
 
     await this.engine.stabilize(session, tab, resolvedStep.timeoutMs);
     if (extractedValues) {
       Object.assign(tab.extractedValues, extractedValues);
     }
+    const stepResult = this.buildStepResult(resolvedStep, index, snapshotId, element, value, 'executed');
+    if (fieldOutcome) {
+      stepResult.fieldOutcome = fieldOutcome;
+    }
+
     return {
-      stepResult: this.buildStepResult(resolvedStep, index, snapshotId, element, value, 'executed'),
+      stepResult,
       extractedValues,
       refreshSnapshot: resolvedStep.type !== 'wait',
     };
   }
 
-  private resolveElement(sessionId: string, tabId: string, step: RpaStepDefinition) {
+  private resolveElement(sessionId: string, tabId: string, step: PageStepDefinition) {
     const element = this.refCache.resolveElement(sessionId, tabId, step);
     if (!element) {
       if (
@@ -134,10 +145,26 @@ export class BrowserActionExecutor {
       }
       throw new Error(`Unable to resolve target for step ${step.type}`);
     }
+    if (this.shouldFallbackToAdHocElement(step, element)) {
+      return this.buildAdHocElement(step);
+    }
     return element;
   }
 
-  private resolveValue(step: RpaStepDefinition, payload: Record<string, any>) {
+  private shouldFallbackToAdHocElement(step: PageStepDefinition, element: BrowserSnapshotElement) {
+    switch (step.type) {
+      case 'input':
+        return !['input', 'textarea'].includes(element.role);
+      case 'select':
+        return !['select', 'radio', 'checkbox'].includes(element.role);
+      case 'upload':
+        return !['upload', 'button', 'input'].includes(element.role);
+      default:
+        return false;
+    }
+  }
+
+  private resolveValue(step: PageStepDefinition, payload: Record<string, any>) {
     if (step.fieldKey) {
       const authKind = detectAuthCredentialFieldKind({
         key: step.fieldKey,
@@ -158,14 +185,14 @@ export class BrowserActionExecutor {
     return step.value;
   }
 
-  private resolveUrl(step: RpaStepDefinition, tab: BrowserTabRecord) {
+  private resolveUrl(step: PageStepDefinition, tab: BrowserTabRecord) {
     const candidate = step.target?.kind === 'url'
       ? step.target.value
       : step.value || step.selector || tab.ticket.jumpUrl || tab.flow.platform?.entryUrl || tab.url;
     return this.securityPolicy.sanitizeUrl(candidate);
   }
 
-  private interpolateStep(step: RpaStepDefinition, payload: Record<string, any>): RpaStepDefinition {
+  private interpolateStep(step: PageStepDefinition, payload: Record<string, any>): PageStepDefinition {
     return {
       ...step,
       selector: this.interpolateTemplate(step.selector, payload),
@@ -220,7 +247,7 @@ export class BrowserActionExecutor {
     return path.split('.').reduce<any>((current, key) => current?.[key], value);
   }
 
-  private buildAdHocElement(step: RpaStepDefinition): BrowserSnapshotElement {
+  private buildAdHocElement(step: PageStepDefinition): BrowserSnapshotElement {
     const runtimeRegionId = this.readRuntimeString(step, 'preferredRegionId');
     const preferredFrameUrl = this.readRuntimeString(step, 'preferredFrameUrl');
     const targetHints = [
@@ -250,7 +277,7 @@ export class BrowserActionExecutor {
     };
   }
 
-  private mapStepRole(step: RpaStepDefinition): BrowserSnapshotElement['role'] {
+  private mapStepRole(step: PageStepDefinition): BrowserSnapshotElement['role'] {
     switch (step.type) {
       case 'click':
         return 'button';
@@ -268,16 +295,23 @@ export class BrowserActionExecutor {
   }
 
   private resolveEffectiveAction(
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     element: BrowserSnapshotElement | undefined,
     value: any,
-  ): RpaStepDefinition['type'] {
+  ): PageStepDefinition['type'] {
     if (!element) {
       return step.type;
     }
 
     if (step.type === 'select') {
       if (element.role === 'select') {
+        return 'select';
+      }
+
+      if (
+        ['checkbox', 'radio'].includes(element.role)
+        && this.shouldRetainSelectForChoiceRole(value)
+      ) {
         return 'select';
       }
 
@@ -330,7 +364,24 @@ export class BrowserActionExecutor {
     return !['false', '0', 'off', 'no', '否', '未选', 'unchecked', 'none', 'null', 'undefined'].includes(normalized);
   }
 
-  private resolvePreferredElementRole(step: RpaStepDefinition): BrowserSnapshotElement['role'] | undefined {
+  private shouldRetainSelectForChoiceRole(value: any) {
+    if (Array.isArray(value)) {
+      return value.length > 0;
+    }
+
+    if (value && typeof value === 'object') {
+      const candidate = String(value.value ?? value.label ?? value.name ?? '').trim();
+      return /[\n,，、;；]/.test(candidate);
+    }
+
+    if (typeof value !== 'string') {
+      return false;
+    }
+
+    return /[\n,，、;；]/.test(value);
+  }
+
+  private resolvePreferredElementRole(step: PageStepDefinition): BrowserSnapshotElement['role'] | undefined {
     const runtimeRole = this.readRuntimeString(step, 'repairedElementRole');
     if (typeof runtimeRole !== 'string') {
       return undefined;
@@ -356,14 +407,14 @@ export class BrowserActionExecutor {
       : undefined;
   }
 
-  private readRuntimeString(step: RpaStepDefinition, key: string) {
+  private readRuntimeString(step: PageStepDefinition, key: string) {
     const runtime = (step.options as Record<string, any> | undefined)?.__runtime;
     return typeof runtime?.[key] === 'string' ? runtime[key] : undefined;
   }
 
   private buildEvaluateContext(
     tab: BrowserTabRecord,
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     value: any,
   ) {
     return {
@@ -394,7 +445,7 @@ export class BrowserActionExecutor {
   }
 
   private normalizeEvaluateOutput(
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     value: any,
     currentExtractedValues: Record<string, any> = {},
   ) {
@@ -453,14 +504,63 @@ export class BrowserActionExecutor {
     return merged;
   }
 
+  private recordStepFailureEvidence(
+    tab: BrowserTabRecord,
+    step: PageStepDefinition,
+    element: BrowserSnapshotElement | undefined,
+    effectiveAction: string,
+    error: unknown,
+  ) {
+    if (!this.requiresElement(step.type)) {
+      return;
+    }
+    if (!tab.extractedValues || typeof tab.extractedValues !== 'object' || Array.isArray(tab.extractedValues)) {
+      tab.extractedValues = {};
+    }
+
+    const failures = (
+      tab.extractedValues.fieldFailures
+      && typeof tab.extractedValues.fieldFailures === 'object'
+      && !Array.isArray(tab.extractedValues.fieldFailures)
+    )
+      ? tab.extractedValues.fieldFailures as Record<string, any>
+      : {};
+    const fieldKey = String(step.fieldKey || element?.fieldKey || element?.label || element?.text || element?.ref || step.type).trim();
+    const message = String((error as any)?.message || error || '').trim();
+    failures[fieldKey] = {
+      fieldKey: String(step.fieldKey || element?.fieldKey || '').trim() || undefined,
+      stepType: step.type,
+      effectiveAction,
+      target: step.target || undefined,
+      selector: step.selector || element?.selector || undefined,
+      label: element?.label || step.target?.label || step.description || undefined,
+      text: element?.text || step.target?.value || undefined,
+      elementRef: element?.ref,
+      elementRole: element?.role,
+      failureType: this.classifyStepFailure(message),
+      reason: message || 'browser step failed',
+    };
+    tab.extractedValues.fieldFailures = failures;
+  }
+
+  private classifyStepFailure(message: string) {
+    if (/unable to build locator|locator .*missing|browser element .*required|无法.*定位|定位.*失败/i.test(message)) {
+      return 'locator_missing';
+    }
+    if (/timeout of \d+ms exceeded|timed out|timeout/i.test(message)) {
+      return 'probe_timeout';
+    }
+    return 'unknown';
+  }
+
   private buildStepResult(
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     index: number,
     snapshotId: string | undefined,
     element: BrowserSnapshotElement | undefined,
     value: any,
-    status: RpaExecutedStep['status'],
-  ): RpaExecutedStep {
+    status: PageFlowExecutedStep['status'],
+  ): PageFlowExecutedStep {
     return {
       index,
       type: step.type,
@@ -475,7 +575,7 @@ export class BrowserActionExecutor {
     };
   }
 
-  private requiresElement(type: RpaStepDefinition['type']) {
+  private requiresElement(type: PageStepDefinition['type']) {
     return type !== 'goto' && type !== 'wait' && type !== 'screenshot' && type !== 'evaluate';
   }
 }

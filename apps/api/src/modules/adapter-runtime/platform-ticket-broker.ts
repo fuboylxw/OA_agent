@@ -1,12 +1,12 @@
 import axios from 'axios';
-import type { RpaFlowDefinition } from '@uniflow/shared-types';
+import type { PageFlowDefinition } from '@uniflow/shared-types';
 
 export interface PlatformTicketRequest {
   connectorId: string;
   processCode: string;
   action: 'submit' | 'queryStatus';
   authConfig: Record<string, any>;
-  flow: RpaFlowDefinition;
+  flow: PageFlowDefinition;
 }
 
 export interface PlatformTicketResult {

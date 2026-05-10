@@ -8,7 +8,7 @@ describe('IntegrationRuntimeService', () => {
       id: 'connector-1',
       authType: 'cookie',
       authConfig: {},
-      bootstrapMode: 'rpa_only',
+      bootstrapMode: 'page_flow_only',
       runtimeManifest: {
         version: 1,
         capabilities: {

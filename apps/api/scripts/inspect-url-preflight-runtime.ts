@@ -1,12 +1,13 @@
-import path from 'node:path';
-import fs from 'node:fs';
-import https from 'node:https';
-import crypto from 'node:crypto';
+import * as path from 'node:path';
+import * as fs from 'node:fs';
+import * as https from 'node:https';
+import * as crypto from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 import { chromium } from 'playwright';
 import { sm2 } from 'sm-crypto';
-import { parseRpaFlowDefinitions, type RpaFlowDefinition } from '@uniflow/shared-types';
+import type { PageFlowDefinition } from '@uniflow/shared-types';
 import { BrowserTaskRuntime } from '../src/modules/browser-runtime/browser-task-runtime';
+import { loadPageFlowDefinition } from './shared-page-flow-loader';
 
 type BrowserCookie = {
   name: string;
@@ -18,6 +19,13 @@ type BrowserCookie = {
   httpOnly?: boolean;
   secure?: boolean;
   sameSite?: 'Strict' | 'Lax' | 'None';
+};
+
+type ScriptAttachment = {
+  fieldKey: string;
+  filename: string;
+  mimeType?: string;
+  content: Buffer;
 };
 
 function loadRootEnv() {
@@ -72,6 +80,103 @@ function getArg(name: string, fallback?: string) {
     return process.argv[index + 1];
   }
   return fallback;
+}
+
+function isTruthy(value: string | undefined) {
+  return /^(1|true|yes|y|on)$/i.test(String(value || '').trim());
+}
+
+function readJsonFile(filePath: string) {
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
+function asRecord(value: unknown) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, any>
+    : {};
+}
+
+function loadPayload() {
+  const payloadFileArg = String(getArg('--payload-file', '') || '').trim();
+  const formDataJsonArg = String(getArg('--form-data-json', '') || '').trim();
+  const attachmentsJsonArg = String(getArg('--attachments-json', '') || '').trim();
+  const uploadFileArg = String(getArg('--upload-file', '') || '').trim();
+  const attachmentFieldKeyArg = String(getArg('--attachment-field-key', '') || '').trim();
+  const attachmentMimeTypeArg = String(getArg('--attachment-mime-type', '') || '').trim();
+  const attachmentFilenameArg = String(getArg('--attachment-filename', '') || '').trim();
+
+  let formData: Record<string, any> = {};
+  let attachments: ScriptAttachment[] = [];
+
+  if (payloadFileArg) {
+    const payload = asRecord(readJsonFile(path.resolve(process.cwd(), payloadFileArg)));
+    formData = asRecord(payload.formData);
+    attachments = normalizeAttachmentSpecs(payload.attachments);
+  } else {
+    formData = formDataJsonArg
+      ? asRecord(JSON.parse(formDataJsonArg))
+      : {};
+    attachments = attachmentsJsonArg
+      ? normalizeAttachmentSpecs(JSON.parse(attachmentsJsonArg))
+      : [];
+  }
+
+  if (uploadFileArg) {
+    if (!attachmentFieldKeyArg) {
+      throw new Error('When --upload-file is provided, --attachment-field-key is also required');
+    }
+    const uploadPath = path.resolve(process.cwd(), uploadFileArg);
+    attachments.push({
+      fieldKey: attachmentFieldKeyArg,
+      filename: attachmentFilenameArg || path.basename(uploadPath),
+      mimeType: attachmentMimeTypeArg || 'application/octet-stream',
+      content: fs.readFileSync(uploadPath),
+    });
+  }
+
+  return {
+    formData,
+    attachments,
+    payloadSource: payloadFileArg
+      ? `file:${payloadFileArg}`
+      : formDataJsonArg || attachmentsJsonArg || uploadFileArg
+        ? 'inline_args'
+        : 'empty',
+  };
+}
+
+function normalizeAttachmentSpecs(rawValue: unknown): ScriptAttachment[] {
+  if (!Array.isArray(rawValue)) {
+    return [];
+  }
+
+  return rawValue.flatMap((item) => {
+    const spec = asRecord(item);
+    const fieldKey = String(spec.fieldKey || '').trim();
+    if (!fieldKey) {
+      return [];
+    }
+
+    const filePath = String(spec.path || spec.filePath || '').trim();
+    const base64Content = String(spec.contentBase64 || '').trim();
+    if (!filePath && !base64Content) {
+      return [];
+    }
+
+    const resolvedPath = filePath ? path.resolve(process.cwd(), filePath) : '';
+    const content = filePath
+      ? fs.readFileSync(resolvedPath)
+      : Buffer.from(base64Content, 'base64');
+    const filename = String(spec.filename || '').trim()
+      || (resolvedPath ? path.basename(resolvedPath) : `${fieldKey}.bin`);
+
+    return [{
+      fieldKey,
+      filename,
+      mimeType: String(spec.mimeType || '').trim() || undefined,
+      content,
+    }];
+  });
 }
 
 function extractSm2PrivateKeyHex(rawKey: string) {
@@ -201,42 +306,7 @@ async function captureSsoUrl(page: any, portalUrl: string, oaInfoUrl?: string) {
   return bridgePromise;
 }
 
-async function loadFlow(prisma: PrismaClient, connectorId: string, processCode: string) {
-  const template = await prisma.processTemplate.findFirst({
-    where: {
-      connectorId,
-      processCode,
-      status: 'published',
-    },
-    select: {
-      id: true,
-      processCode: true,
-      processName: true,
-      uiHints: true,
-    },
-    orderBy: [
-      { version: 'desc' },
-      { updatedAt: 'desc' },
-    ],
-  });
-
-  if (!template) {
-    throw new Error(`No published template found for ${processCode}`);
-  }
-
-  const uiHints = (template.uiHints as Record<string, any> | null) || {};
-  const flow = parseRpaFlowDefinitions(uiHints.rpaDefinition ? [uiHints.rpaDefinition] : [])[0];
-  if (!flow) {
-    throw new Error(`Template ${template.id} does not contain a valid rpaDefinition`);
-  }
-
-  return {
-    templateId: template.id,
-    flow,
-  };
-}
-
-function resolveTargetTourl(flow: RpaFlowDefinition) {
+function resolveTargetTourl(flow: PageFlowDefinition) {
   const explicit = String(flow.platform?.portalSsoBridge?.targetPathTemplate || '').trim();
   if (explicit) {
     return explicit;
@@ -294,12 +364,21 @@ async function main() {
   const connectorId = String(getArg('--connector-id', '') || '').trim();
   const processCode = String(getArg('--process-code', '') || '').trim();
   const processName = String(getArg('--process-name', '') || '').trim();
+  const bootstrapJobId = String(getArg('--bootstrap-job-id', '') || '').trim();
+  const artifactKey = String(getArg('--artifact-key', '') || '').trim();
   const account = String(getArg('--account', 'cloudcam') || 'cloudcam').trim();
-  const uploadFile = String(getArg('--upload-file', '') || '').trim();
+  const shouldReplaySubmit = isTruthy(getArg('--replay-submit', ''));
+  const payload = loadPayload();
   const prisma = new PrismaClient();
 
   try {
-    const loaded = await loadFlow(prisma, connectorId, processCode);
+    const loaded = await loadPageFlowDefinition(prisma, {
+      connectorId,
+      processCode,
+      processName,
+      bootstrapJobId,
+      artifactKey,
+    });
     const flow = loaded.flow;
     const portalUrl = String(
       getArg('--portal-url', String(flow.platform?.portalSsoBridge?.portalUrl || flow.platform?.entryUrl || '')) || '',
@@ -316,24 +395,8 @@ async function main() {
     });
 
     const runtime = new BrowserTaskRuntime();
-    const formData: Record<string, any> = {
-      field_1: '后勤管理处拟招引校内服务保障类项目涉及房屋、场地租金评估材料：事业单位法人证书1份，产权承诺书1份，承诺函5份，申报表1份',
-      field_3: ['党委公章', '学校公章'],
-    };
-    if (uploadFile) {
-      formData.field_2 = uploadFile;
-    }
-
-    const attachments = uploadFile
-      ? [
-          {
-            fieldKey: 'field_2',
-            filename: path.basename(uploadFile),
-            mimeType: 'application/pdf',
-            content: fs.readFileSync(uploadFile),
-          },
-        ]
-      : [];
+    const formData = payload.formData;
+    const attachments = payload.attachments;
 
     const preflight = flow.runtime?.preflight;
     if (!preflight?.steps?.length) {
@@ -374,11 +437,86 @@ async function main() {
     fs.mkdirSync(outputDir, { recursive: true });
     const outputPath = path.join(outputDir, `inspect-url-preflight-runtime-${Date.now()}.json`);
     const extractedValues = result.extractedValues || {};
+    let replaySubmitResult: Record<string, any> | null = null;
+
+    if (shouldReplaySubmit) {
+      const { UrlNetworkSubmitService } = await import('../src/modules/delivery-runtime/url-network-submit.service');
+      const submitService = new UrlNetworkSubmitService({
+        run: async () => ({
+          success: result.success,
+          errorMessage: result.errorMessage,
+          extractedValues,
+          executedSteps: result.executedSteps,
+          snapshots: result.snapshots,
+          sessionId: result.sessionId,
+          provider: result.provider,
+          requestedProvider: result.requestedProvider,
+        }),
+      } as any);
+
+      const replay = await submitService.execute({
+        action: 'submit',
+        connectorId: connectorId || 'debug-connector',
+        processCode: loaded.processCode,
+        processName: processName || loaded.processName || flow.processName,
+        payload: {
+          formData,
+          attachments,
+        },
+        context: {
+          path: 'url',
+          action: 'submit',
+          authConfig: {
+            platformConfig: {
+              storageState: authState.storageState,
+              cookieOrigin: authState.finalUrl,
+            },
+          },
+          ticket: {
+            jumpUrl: authState.finalUrl,
+            headers: {},
+          },
+          runtime: flow.runtime || {},
+          navigation: {
+            entryUrl: String(flow.platform?.entryUrl || '') || undefined,
+            jumpUrlTemplate: String(flow.platform?.jumpUrlTemplate || '') || undefined,
+            portalUrl,
+          },
+          pageFlow: {
+            processCode: loaded.processCode,
+            processName: processName || loaded.processName || flow.processName,
+            definition: flow,
+            executionModes: {
+              submit: ['url'],
+              queryStatus: [],
+            },
+          },
+        } as any,
+      });
+
+      replaySubmitResult = {
+        summary: replay.summary,
+        artifactRefs: replay.artifactRefs,
+        submitResult: replay.submitResult
+          ? {
+              success: replay.submitResult.success,
+              submissionId: replay.submitResult.submissionId,
+              errorMessage: replay.submitResult.errorMessage,
+              metadata: replay.submitResult.metadata,
+            }
+          : undefined,
+      };
+    }
+
     const output = {
+      source: loaded.source,
       templateId: loaded.templateId,
+      artifactId: loaded.artifactId,
+      artifactKey: loaded.artifactKey,
+      bootstrapJobId: loaded.bootstrapJobId,
       connectorId,
-      processCode,
-      processName: processName || flow.processName,
+      processCode: loaded.processCode,
+      processName: processName || loaded.processName || flow.processName,
       account,
       portalUrl,
       oaInfoUrl,
@@ -389,6 +527,7 @@ async function main() {
         finalUrl: authState.finalUrl,
         title: authState.title,
       },
+      payloadSource: payload.payloadSource,
       formData,
       attachments: attachments.map((item) => ({
         fieldKey: item.fieldKey,
@@ -406,6 +545,7 @@ async function main() {
           url: snapshot.url,
         })),
       },
+      replaySubmitResult,
     };
     fs.writeFileSync(outputPath, JSON.stringify(output, null, 2));
 
@@ -413,12 +553,14 @@ async function main() {
       outputPath,
       success: result.success,
       errorMessage: result.errorMessage,
+      payloadSource: payload.payloadSource,
       filledFields: extractedValues.filledFields || {},
       attachmentFieldMap: extractedValues.attachmentFieldMap || {},
       resolvedFieldBindings: extractedValues.resolvedFieldBindings || [],
       resolvedFieldMappings: extractedValues.resolvedFieldMappings || [],
       submitCapture: extractedValues.submitCapture || extractedValues.saveDraft || null,
       submitFields: extractedValues.submitFields || extractedValues.saveDraftFields || null,
+      replaySubmitResult,
     }, null, 2));
   } finally {
     await prisma.$disconnect();

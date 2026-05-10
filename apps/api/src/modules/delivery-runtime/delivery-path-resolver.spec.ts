@@ -11,7 +11,7 @@ describe('delivery-path-resolver', () => {
       executionModes: {
         submit: ['api', 'rpa'],
       },
-      rpaDefinition: {
+      pageFlowDefinition: {
         processCode: 'leave_apply',
         processName: 'Leave Apply',
         platform: {
@@ -73,7 +73,7 @@ describe('delivery-path-resolver', () => {
 
   it('includes url when only networkSubmit is configured under runtime', () => {
     const paths = resolveAvailablePaths({
-      rpaDefinition: {
+      pageFlowDefinition: {
         processCode: 'leave_apply_url_network',
         processName: 'Leave Apply URL Network',
         accessMode: 'direct_link',
@@ -118,7 +118,7 @@ describe('delivery-path-resolver', () => {
       executionModes: {
         submit: ['rpa'],
       },
-      rpaDefinition: {
+      pageFlowDefinition: {
         processCode: 'manifest_first_flow',
         processName: 'Legacy Flow',
         actions: {

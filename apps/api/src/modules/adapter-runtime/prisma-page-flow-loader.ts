@@ -3,23 +3,23 @@ import {
   getProcessRuntimePaths,
   resolveProcessRuntimeManifest,
   type DeliveryPath,
-  type RpaFlowDefinition,
+  type PageFlowDefinition,
 } from '@uniflow/shared-types';
 
-export interface LoadedRpaFlow {
+export interface LoadedPageFlow {
   processCode: string;
   processName: string;
   executionModes: {
     submit: DeliveryPath[];
     queryStatus: DeliveryPath[];
   };
-  rpaDefinition: RpaFlowDefinition;
+  definition: PageFlowDefinition;
 }
 
-export class PrismaRpaFlowLoader {
+export class PrismaPageFlowLoader {
   constructor(private readonly prisma: PrismaService) {}
 
-  async loadFlows(connectorId: string): Promise<LoadedRpaFlow[]> {
+  async loadFlows(connectorId: string): Promise<LoadedPageFlow[]> {
     const templates = await this.prisma.processTemplate.findMany({
       where: {
         connectorId,
@@ -33,7 +33,7 @@ export class PrismaRpaFlowLoader {
       orderBy: { createdAt: 'asc' },
     });
 
-    const flows: LoadedRpaFlow[] = [];
+    const flows: LoadedPageFlow[] = [];
 
     for (const template of templates) {
       const uiHints = (template.uiHints as Record<string, any> | null) || {};
@@ -49,7 +49,7 @@ export class PrismaRpaFlowLoader {
           submit: getProcessRuntimePaths(uiHints, 'submit'),
           queryStatus: getProcessRuntimePaths(uiHints, 'queryStatus'),
         },
-        rpaDefinition: definition,
+        definition: definition,
       });
     }
 

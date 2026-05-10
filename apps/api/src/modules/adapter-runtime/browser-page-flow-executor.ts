@@ -1,14 +1,14 @@
-import type { RpaActionDefinition, RpaFlowDefinition } from '@uniflow/shared-types';
+import type { PageActionDefinition, PageFlowDefinition } from '@uniflow/shared-types';
 import { BrowserTaskRuntime } from '../browser-runtime/browser-task-runtime';
-import { confirmRpaSubmitIntelligently } from '../delivery-runtime/rpa-submit-confirmation.util';
-import type { RpaExecutionInput, RpaExecutionResult, RpaExecutor } from './rpa-executor';
+import { confirmPageFlowSubmitIntelligently } from '../delivery-runtime/page-flow-submit-confirmation.util';
+import type { PageFlowExecutionInput, PageFlowExecutionResult, PageFlowExecutor } from './page-flow-executor';
 
-export class BrowserRpaExecutor implements RpaExecutor {
+export class BrowserPageFlowExecutor implements PageFlowExecutor {
   constructor(
     private readonly browserTaskRuntime = new BrowserTaskRuntime(),
   ) {}
 
-  async execute(input: RpaExecutionInput): Promise<RpaExecutionResult> {
+  async execute(input: PageFlowExecutionInput): Promise<PageFlowExecutionResult> {
     const actionDefinition = this.getActionDefinition(input.flow, input.action);
     const taskResult = await this.browserTaskRuntime.run({
       action: input.action,
@@ -34,6 +34,7 @@ export class BrowserRpaExecutor implements RpaExecutor {
         status: input.action === 'queryStatus' ? 'error' : undefined,
         message: taskResult.errorMessage || `${input.flow.processName} failed in browser runtime`,
         executedSteps: taskResult.executedSteps,
+        extractedValues: taskResult.extractedValues,
         jumpUrl: input.ticket.jumpUrl,
         ticketIssued: !!input.ticket.ticket,
         ticketMetadata: input.ticket.metadata,
@@ -47,7 +48,7 @@ export class BrowserRpaExecutor implements RpaExecutor {
     if (input.action === 'submit') {
       const message = this.resolveMessage(actionDefinition, taskResult.extractedValues)
         || `${input.flow.processName} submitted through browser runtime`;
-      const confirmation = await confirmRpaSubmitIntelligently({
+      const confirmation = await confirmPageFlowSubmitIntelligently({
         actionDefinition,
         extractedValues: taskResult.extractedValues,
         finalSnapshot: taskResult.finalSnapshot,
@@ -62,6 +63,7 @@ export class BrowserRpaExecutor implements RpaExecutor {
         status,
         message: confirmation.confirmed ? message : (confirmation.failureReason || message),
         executedSteps: taskResult.executedSteps,
+        extractedValues: taskResult.extractedValues,
         jumpUrl: input.ticket.jumpUrl,
         ticketIssued: !!input.ticket.ticket,
         ticketMetadata: input.ticket.metadata,
@@ -87,6 +89,7 @@ export class BrowserRpaExecutor implements RpaExecutor {
         comment: `Browser session ${taskResult.sessionId} executed for ${input.payload.submissionId || 'unknown submission'}`,
       }],
       executedSteps: taskResult.executedSteps,
+      extractedValues: taskResult.extractedValues,
       jumpUrl: input.ticket.jumpUrl,
       ticketIssued: !!input.ticket.ticket,
       ticketMetadata: input.ticket.metadata,
@@ -97,7 +100,7 @@ export class BrowserRpaExecutor implements RpaExecutor {
     };
   }
 
-  private getActionDefinition(flow: RpaFlowDefinition, action: 'submit' | 'queryStatus'): RpaActionDefinition | undefined {
+  private getActionDefinition(flow: PageFlowDefinition, action: 'submit' | 'queryStatus'): PageActionDefinition | undefined {
     if (action === 'submit') {
       return flow.actions?.submit;
     }
@@ -105,7 +108,7 @@ export class BrowserRpaExecutor implements RpaExecutor {
   }
 
   private resolveSubmissionId(
-    actionDefinition: RpaActionDefinition | undefined,
+    actionDefinition: PageActionDefinition | undefined,
     processCode: string,
     payload: Record<string, any>,
     extractedValues: Record<string, any>,
@@ -123,7 +126,7 @@ export class BrowserRpaExecutor implements RpaExecutor {
   }
 
   private resolveStatus(
-    actionDefinition: RpaActionDefinition | undefined,
+    actionDefinition: PageActionDefinition | undefined,
     submissionId: string | undefined,
     extractedValues: Record<string, any>,
   ) {
@@ -138,7 +141,7 @@ export class BrowserRpaExecutor implements RpaExecutor {
   }
 
   private resolveMessage(
-    actionDefinition: RpaActionDefinition | undefined,
+    actionDefinition: PageActionDefinition | undefined,
     extractedValues: Record<string, any>,
   ) {
     return this.coerceString(

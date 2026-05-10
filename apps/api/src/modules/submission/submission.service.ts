@@ -13,13 +13,14 @@ import { AuditService } from '../audit/audit.service';
 import { RuleService } from '../rule/rule.service';
 import { PermissionService } from '../permission/permission.service';
 import { ProcessLibraryService } from '../process-library/process-library.service';
+import { ProcessToolRegistryService } from '../process-library/process-tool-registry.service';
 import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
 import { ChatSessionProcessService } from '../common/chat-session-process.service';
 import { AttachmentBindingService } from '../attachment/attachment-binding.service';
 import { AttachmentService } from '../attachment/attachment.service';
 import { normalizeAttachmentRef } from '../attachment/attachment.utils';
 import { DeliveryOrchestratorService } from '../delivery-runtime/delivery-orchestrator.service';
-import { normalizeExternalSubmissionId } from '../delivery-runtime/rpa-submit-confirmation.util';
+import { normalizeExternalSubmissionId } from '../delivery-runtime/page-flow-submit-confirmation.util';
 import {
   buildConversationRestoreState,
   buildChatRetentionWindow,
@@ -110,6 +111,7 @@ export class SubmissionService {
     private readonly ruleService: RuleService,
     private readonly permissionService: PermissionService,
     private readonly processLibraryService: ProcessLibraryService,
+    private readonly processToolRegistryService: ProcessToolRegistryService,
     private readonly adapterRuntimeService: AdapterRuntimeService,
     private readonly deliveryOrchestrator: DeliveryOrchestratorService,
     private readonly chatSessionProcessService: ChatSessionProcessService,
@@ -317,6 +319,7 @@ export class SubmissionService {
           status: true,
           tenantId: true,
           userId: true,
+          templateId: true,
           formData: true,
           template: {
             select: {
@@ -336,6 +339,7 @@ export class SubmissionService {
         schema: originalSubmission.template?.schema as any,
       });
       const execution = await this.deliveryOrchestrator.submit({
+        templateId: originalSubmission.templateId,
         connectorId,
         processCode,
         processName,
@@ -352,6 +356,12 @@ export class SubmissionService {
         connectorId,
         processCode,
       });
+      if (result.success) {
+        await this.processToolRegistryService.learnCallableProjectionFromExecution({
+          templateId: originalSubmission.templateId,
+          execution,
+        }).catch(() => undefined);
+      }
       const completionKind = this.resolveCompletionKind(result);
       const nextSubmissionStatus = result.success
         ? (completionKind === 'draft' ? 'draft_saved' : 'submitted')

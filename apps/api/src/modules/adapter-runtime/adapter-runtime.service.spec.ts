@@ -5,6 +5,15 @@ describe('AdapterRuntimeService', () => {
     bootstrapJob: {
       findFirst: jest.fn(),
     },
+    connector: {
+      findUnique: jest.fn(),
+    },
+    processTemplate: {
+      findMany: jest.fn(),
+    },
+    mCPTool: {
+      count: jest.fn(),
+    },
   };
   const delegatedCredentialService = {
     resolveExecutionAuthConfig: jest.fn(),
@@ -22,6 +31,24 @@ describe('AdapterRuntimeService', () => {
     jest.clearAllMocks();
     delete process.env.TEST_RUNTIME_SECRET;
     authBindingService.resolveExecutionAuthConfig.mockResolvedValue(null);
+    delegatedCredentialService.resolveExecutionAuthConfig.mockResolvedValue(null);
+    oaBackendLoginService.resolveExecutionAuthConfig.mockResolvedValue(null);
+    prisma.connector.findUnique.mockResolvedValue({
+      id: 'connector-1',
+      baseUrl: 'https://oa.example.com',
+      authType: 'apikey',
+      authConfig: {
+        token: 'connector-token',
+      },
+      oaType: 'openapi',
+      oaVendor: 'generic',
+      oaVersion: 'v1',
+      healthCheckUrl: null,
+      capability: null,
+      secretRef: null,
+    });
+    prisma.processTemplate.findMany.mockResolvedValue([]);
+    prisma.mCPTool.count.mockResolvedValue(0);
     service = new AdapterRuntimeService(
       prisma as any,
       delegatedCredentialService as any,
@@ -218,5 +245,134 @@ describe('AdapterRuntimeService', () => {
         },
       },
     });
+  });
+
+  it('prefers template-backed api endpoints before legacy MCP tools', async () => {
+    prisma.processTemplate.findMany.mockResolvedValue([
+      {
+        processCode: 'leave_request',
+        processName: '请假申请',
+        uiHints: {
+          runtimeManifest: {
+            version: 1,
+            capabilities: {
+              submit: ['api'],
+              queryStatus: ['api'],
+            },
+            definition: {
+              processCode: 'leave_request',
+              processName: '请假申请',
+              metadata: {
+                manualApi: {
+                  tools: [
+                    {
+                      toolName: 'leave_submit',
+                      category: 'submit',
+                      apiEndpoint: '/api/leave/submit',
+                      httpMethod: 'POST',
+                    },
+                    {
+                      toolName: 'leave_query',
+                      category: 'query',
+                      apiEndpoint: '/api/leave/status',
+                      httpMethod: 'GET',
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    ]);
+
+    const adapter = await service.createApiAdapterForConnector(
+      'connector-1',
+      [{ flowCode: 'leave_request', flowName: '请假申请' }],
+      { tenantId: 'tenant-1', userId: 'user-1' },
+      'template-1',
+    );
+
+    expect(prisma.processTemplate.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        id: 'template-1',
+        connectorId: 'connector-1',
+        status: 'published',
+      }),
+    }));
+    expect(prisma.mCPTool.count).not.toHaveBeenCalled();
+    expect(adapter).not.toBeNull();
+    const discover = await adapter!.discover();
+    expect(discover).toEqual(expect.objectContaining({
+      discoveredFlows: expect.arrayContaining([
+        expect.objectContaining({
+          flowCode: 'leave_request',
+          submitUrl: '/api/leave/submit',
+          queryUrl: '/api/leave/status',
+        }),
+      ]),
+    }));
+  });
+
+  it('supports inline api endpoints before a template has been published', async () => {
+    const adapter = await service.createApiAdapterForConnector(
+      'connector-1',
+      [{ flowCode: 'contract_apply', flowName: '合同审批' }],
+      { tenantId: 'tenant-1', userId: 'user-1' },
+      undefined,
+      {
+        runtimeManifest: {
+          version: 1,
+          capabilities: {
+            submit: ['api'],
+            queryStatus: ['api'],
+          },
+          definition: {
+            processCode: 'contract_apply',
+            processName: '合同审批',
+            metadata: {
+              manualApi: {
+                tools: [
+                  {
+                    toolName: 'contract_submit',
+                    category: 'submit',
+                    apiEndpoint: '/api/contract/submit',
+                    httpMethod: 'POST',
+                    responseMapping: {
+                      success: 'success',
+                      data: 'data',
+                      id: 'data.id',
+                    },
+                  },
+                  {
+                    toolName: 'contract_query',
+                    category: 'query',
+                    apiEndpoint: '/api/contract/status',
+                    httpMethod: 'GET',
+                    responseMapping: {
+                      status: 'data.status',
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    );
+
+    expect(prisma.processTemplate.findMany).not.toHaveBeenCalled();
+    expect(prisma.mCPTool.count).not.toHaveBeenCalled();
+    expect(adapter).not.toBeNull();
+    const discover = await adapter!.discover();
+    expect(discover).toEqual(expect.objectContaining({
+      discoveredFlows: expect.arrayContaining([
+        expect.objectContaining({
+          flowCode: 'contract_apply',
+          submitUrl: '/api/contract/submit',
+          queryUrl: '/api/contract/status',
+        }),
+      ]),
+    }));
   });
 });

@@ -17,6 +17,18 @@ type BrowserCookie = {
   sameSite?: 'Strict' | 'Lax' | 'None';
 };
 
+type PageInfo = {
+  url?: string;
+  title?: string;
+  bodyPreview?: string;
+  htmlPreview?: string;
+  links?: Array<{
+    text: string;
+    href: string;
+    onclick: string;
+  }>;
+};
+
 const PAGE_SCAN_SCRIPT = String.raw`
 (() => {
   const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
@@ -255,7 +267,7 @@ async function main() {
     await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => undefined);
     await page.waitForTimeout(4000);
 
-    const pageInfo = await page.evaluate(PAGE_SCAN_SCRIPT);
+    const pageInfo = await page.evaluate(PAGE_SCAN_SCRIPT) as PageInfo;
 
     const request = page.request;
     const endpoints = {

@@ -10,6 +10,16 @@ jest.mock('@uniflow/agent-kernel', () => ({
   recordRuntimeDiagnostic: jest.fn(),
 }));
 
+jest.mock('axios', () => ({
+  post: jest.fn(),
+  get: jest.fn(),
+}));
+
+import axios from 'axios';
+import {
+  BOOTSTRAP_PUBLISH_TRANSACTION_MAX_WAIT_MS,
+  BOOTSTRAP_PUBLISH_TRANSACTION_TIMEOUT_MS,
+} from '@uniflow/shared-types';
 import { BootstrapProcessor } from './bootstrap.processor';
 
 describe('BootstrapProcessor RPA publishing', () => {
@@ -205,14 +215,289 @@ describe('BootstrapProcessor RPA publishing', () => {
     };
   }
 
+  function createApiProcess() {
+    return {
+      processCode: 'contract_apply',
+      processName: '合同审批',
+      category: 'general',
+      description: '合同审批流程',
+      endpoints: [
+        {
+          name: '提交合同审批',
+          method: 'POST',
+          path: '/api/contract/submit',
+          description: '提交合同审批',
+          category: 'submit',
+          parameters: [
+            {
+              name: 'title',
+              type: 'string',
+              required: true,
+              description: '合同标题',
+              in: 'body',
+            },
+          ],
+          responseMapping: {
+            success: 'success',
+            data: 'data',
+            id: 'data.id',
+            message: 'message',
+          },
+          bodyTemplate: {
+            title: '{{title}}',
+          },
+        },
+        {
+          name: '查询合同审批状态',
+          method: 'GET',
+          path: '/api/contract/status/{submissionId}',
+          description: '查询状态',
+          category: 'query',
+          parameters: [
+            {
+              name: 'submissionId',
+              type: 'string',
+              required: true,
+              description: '流程实例 ID',
+              in: 'path',
+            },
+          ],
+          responseMapping: {
+            status: 'data.status',
+            data: 'data',
+            message: 'message',
+          },
+        },
+      ],
+    };
+  }
+
+  it('passes the bootstrap initiator userId into inline runtime validation payloads', async () => {
+    const processor = new BootstrapProcessor({} as any);
+    (axios.post as any).mockResolvedValue({
+      data: { status: 'passed' },
+    });
+
+    await (processor as any).runInlineRuntimeProbeValidation(
+      {
+        id: 'job-1',
+        tenantId: 'tenant-1',
+        createdByUserId: 'user-1',
+        name: 'OA',
+        identityScope: 'both',
+        oaUrl: 'https://oa.example.com',
+        authConfig: {},
+      },
+      {
+        processCode: 'leave_request',
+        processName: '请假申请',
+      },
+      createDirectLinkDefinition(),
+    );
+
+    expect(axios.post).toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/bootstrap/internal/runtime-validate'),
+      expect.objectContaining({
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+      }),
+      expect.any(Object),
+    );
+  });
+
+  it('keeps structured runtime probe failure reasons when the internal validation endpoint responds with http error', async () => {
+    const processor = new BootstrapProcessor({} as any);
+    (axios.post as any).mockRejectedValue({
+      message: 'Request failed with status code 500',
+      response: {
+        status: 500,
+        data: {
+          status: 'failed',
+          overall: 'failed',
+          reason: '系统自动试跑失败：Synthetic runtime failure',
+          failureType: 'server_error',
+          endpointChecks: [
+            {
+              endpointName: '请假申请 submit',
+              category: 'submit',
+              method: 'RPA',
+              path: 'inline://leave_request/submit',
+              status: 'failed',
+              checkedWith: 'system_submit_probe',
+              reachable: false,
+              usable: false,
+              reason: 'Synthetic runtime failure',
+            },
+          ],
+        },
+      },
+    });
+
+    const result = await (processor as any).runInlineRuntimeProbeValidation(
+      {
+        id: 'job-1',
+        tenantId: 'tenant-1',
+        createdByUserId: 'user-1',
+        name: 'OA',
+        identityScope: 'both',
+        oaUrl: 'https://oa.example.com',
+        authConfig: {},
+      },
+      {
+        processCode: 'leave_request',
+        processName: '请假申请',
+      },
+      createDirectLinkDefinition(),
+    );
+
+    expect(result).toEqual(expect.objectContaining({
+      status: 'failed',
+      overall: 'failed',
+      reason: '系统自动试跑失败：Synthetic runtime failure',
+      failureType: 'server_error',
+    }));
+  });
+
+  it('classifies inline runtime probe timeout and locator failures without collapsing to unknown', async () => {
+    const processor = new BootstrapProcessor({} as any);
+    (axios.post as any).mockRejectedValueOnce(new Error('timeout of 300000ms exceeded'));
+    (axios.post as any).mockRejectedValueOnce(new Error('Unable to build locator for browser element adhoc-field_1'));
+
+    const timeoutResult = await (processor as any).runInlineRuntimeProbeValidation(
+      {
+        id: 'job-1',
+        tenantId: 'tenant-1',
+        createdByUserId: 'user-1',
+        name: 'OA',
+        identityScope: 'both',
+        oaUrl: 'https://oa.example.com',
+        authConfig: {},
+      },
+      {
+        processCode: 'generic_request',
+        processName: 'Generic Request',
+      },
+      createDirectLinkDefinition(),
+    );
+
+    const locatorResult = await (processor as any).runInlineRuntimeProbeValidation(
+      {
+        id: 'job-1',
+        tenantId: 'tenant-1',
+        createdByUserId: 'user-1',
+        name: 'OA',
+        identityScope: 'both',
+        oaUrl: 'https://oa.example.com',
+        authConfig: {},
+      },
+      {
+        processCode: 'generic_request',
+        processName: 'Generic Request',
+      },
+      createDirectLinkDefinition(),
+    );
+
+    expect(timeoutResult).toEqual(expect.objectContaining({
+      overall: 'failed',
+      failureType: 'probe_timeout',
+      repairable: true,
+    }));
+    expect(timeoutResult.endpointChecks[0]).toEqual(expect.objectContaining({
+      method: 'URL',
+      failureType: 'probe_timeout',
+    }));
+    expect(locatorResult).toEqual(expect.objectContaining({
+      overall: 'failed',
+      failureType: 'locator_missing',
+      repairable: true,
+    }));
+    expect(locatorResult.endpointChecks[0]).toEqual(expect.objectContaining({
+      method: 'URL',
+      failureType: 'locator_missing',
+    }));
+  });
+
+  it('provisions an inactive connector when every runtime validation result is blocked by auth readiness', async () => {
+    const tx = {
+      connector: {
+        upsert: jest.fn().mockResolvedValue({ id: 'connector-auth-pending' }),
+      },
+      connectorSecretRef: {
+        upsert: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const prisma = {
+      $transaction: jest.fn(async (callback: any) => callback(tx)),
+    };
+    const processor = new BootstrapProcessor(prisma as any);
+
+    const connectorId = await (processor as any).provisionAuthPendingConnectorIfNeeded({
+      bootstrapJob: {
+        id: 'job-auth-pending',
+        tenantId: 'tenant-1',
+        name: '西安工程大学 OA',
+        identityScope: 'both',
+        oaUrl: 'https://oa2023.xpu.edu.cn/',
+        authConfig: {
+          authType: 'cookie',
+        },
+        sources: [{
+          sourceType: 'page_source_raw',
+          sourceContent: JSON.stringify({
+            flows: [createDirectLinkDefinition()],
+          }),
+        }],
+      },
+      processes: [{
+        processCode: 'leave_request',
+        processName: '请假申请',
+        category: 'rpa',
+        description: '请假申请',
+        endpoints: [{
+          name: 'submit',
+          method: 'RPA',
+          path: 'url://leave_request/submit',
+          description: 'submit',
+          category: 'submit',
+          parameters: [],
+          responseMapping: {},
+        }],
+      }],
+      validationSummary: {
+        validationResults: [{
+          processCode: 'leave_request',
+          overall: 'partial',
+          failureType: 'auth_failed',
+          reason: '缺少登录态',
+        }],
+        passedProcesses: [],
+        passedCount: 0,
+        partialCount: 1,
+        failedCount: 0,
+      },
+    });
+
+    expect(connectorId).toBe('connector-auth-pending');
+    expect(tx.connector.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({
+        status: 'inactive',
+        oclLevel: 'OCL0',
+      }),
+      update: expect.objectContaining({
+        status: 'inactive',
+        oclLevel: 'OCL0',
+      }),
+    }));
+  });
+
   it('extracts and merges RPA definitions from bootstrap sources', () => {
     const { prisma } = createTxMocks();
     const processor = new BootstrapProcessor(prisma as any);
 
-    const definitions = (processor as any).getRpaDefinitions({
+    const definitions = (processor as any).getPageFlowDefinitions({
       sources: [
         {
-          sourceType: 'manual_rpa',
+          sourceType: 'manual_page_flow',
           sourceContent: JSON.stringify({
             flows: [createRpaDefinition()],
           }),
@@ -234,15 +519,287 @@ describe('BootstrapProcessor RPA publishing', () => {
     });
   });
 
+  it('prefers runtime probe results for api validation before legacy endpoint guessing', async () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+    const process = createApiProcess();
+
+    (processor as any).runInlineApiRuntimeProbeValidation = jest.fn().mockResolvedValue({
+      status: 'passed',
+      overall: 'passed',
+      reason: '系统已自动实测通过，并成功到达保存待发/草稿态（业务编号：API-DRAFT-1）。',
+      execution: {
+        submitResult: {
+          success: true,
+          submissionId: 'API-DRAFT-1',
+        },
+        packet: {
+          success: true,
+        },
+      },
+      queryResult: {
+        statusResult: {
+          status: 'draft_saved',
+        },
+        packet: {
+          success: true,
+        },
+      },
+      endpointChecks: [
+        {
+          endpointName: '合同审批 submit',
+          category: 'submit',
+          method: 'POST',
+          path: '/api/contract/submit',
+          status: 'passed',
+          checkedWith: 'system_submit_probe',
+          reachable: true,
+          usable: true,
+        },
+      ],
+    });
+    (processor as any).runDiagnosticValidation = jest.fn();
+
+    const result = await (processor as any).validateApiProcessRuntimeFirst(
+      { tenantId: 'tenant-1' },
+      'https://oa.example.com',
+      process,
+      { authType: 'bearer', token: 't' },
+      undefined,
+    );
+
+    expect((processor as any).runInlineApiRuntimeProbeValidation).toHaveBeenCalledWith(
+      { tenantId: 'tenant-1' },
+      process,
+      'https://oa.example.com',
+    );
+    expect((processor as any).runDiagnosticValidation).not.toHaveBeenCalled();
+    expect(result).toEqual(expect.objectContaining({
+      processCode: 'contract_apply',
+      overall: 'passed',
+      reason: expect.stringContaining('自动实测通过'),
+      submit: expect.objectContaining({
+        success: true,
+        submissionId: 'API-DRAFT-1',
+      }),
+      query: expect.objectContaining({
+        status: 'draft_saved',
+      }),
+    }));
+  });
+
+  it('keeps runtime failure authoritative while reusing diagnostic validation only for api diagnostics', async () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+    const process = createApiProcess();
+
+    (processor as any).runInlineApiRuntimeProbeValidation = jest.fn().mockResolvedValue({
+      status: 'failed',
+      overall: 'failed',
+      failureType: 'param_error',
+      repairable: true,
+      reason: '系统自动试跑失败：接口返回 500',
+      endpointChecks: [
+        {
+          endpointName: '合同审批 submit',
+          category: 'submit',
+          method: 'POST',
+          path: '/api/contract/submit',
+          status: 'failed',
+          checkedWith: 'system_submit_probe',
+          reachable: true,
+          usable: false,
+          reason: 'HTTP 500',
+        },
+      ],
+    });
+    (processor as any).runDiagnosticValidation = jest.fn().mockResolvedValue({
+      processCode: 'contract_apply',
+      overall: 'partial',
+      failureType: 'param_error',
+      repairable: true,
+      reason: 'Parameter structure mismatch',
+      endpointChecks: [],
+    });
+
+    const result = await (processor as any).validateApiProcessRuntimeFirst(
+      { tenantId: 'tenant-1' },
+      'https://oa.example.com',
+      process,
+      { authType: 'bearer', token: 't' },
+      undefined,
+    );
+
+    expect((processor as any).runDiagnosticValidation).toHaveBeenCalled();
+    expect(result).toEqual(expect.objectContaining({
+      processCode: 'contract_apply',
+      overall: 'failed',
+      failureType: 'param_error',
+      repairable: true,
+      reason: expect.stringContaining('系统自动试跑失败'),
+    }));
+  });
+
+  it('keeps runtime probe infrastructure failures authoritative even when diagnostic validation would pass', async () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+    const process = createApiProcess();
+
+    (processor as any).runInlineApiRuntimeProbeValidation = jest
+      .fn()
+      .mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:3001'));
+    (processor as any).runDiagnosticValidation = jest.fn().mockResolvedValue({
+      processCode: 'contract_apply',
+      overall: 'passed',
+      repairable: false,
+      endpointChecks: [],
+      reason: 'Diagnostic validation passed',
+    });
+
+    const result = await (processor as any).validateApiProcessRuntimeFirst(
+      { tenantId: 'tenant-1' },
+      'https://oa.example.com',
+      process,
+      { authType: 'bearer', token: 't' },
+      undefined,
+    );
+
+    expect((processor as any).runDiagnosticValidation).toHaveBeenCalled();
+    expect(result).toEqual(expect.objectContaining({
+      processCode: 'contract_apply',
+      overall: 'failed',
+      failureType: 'network_unreachable',
+      repairable: false,
+      reason: expect.stringContaining('Runtime probe unavailable'),
+    }));
+  });
+
+  it('does not inherit legacy repairability when the runtime probe itself is unavailable', async () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+    const process = createApiProcess();
+
+    (processor as any).runInlineApiRuntimeProbeValidation = jest
+      .fn()
+      .mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:3001'));
+    (processor as any).runDiagnosticValidation = jest.fn().mockResolvedValue({
+      processCode: 'contract_apply',
+      overall: 'partial',
+      failureType: 'param_error',
+      repairable: true,
+      endpointChecks: [],
+      reason: 'Diagnostic validation thinks parameters are repairable',
+    });
+
+    const result = await (processor as any).validateApiProcessRuntimeFirst(
+      { tenantId: 'tenant-1' },
+      'https://oa.example.com',
+      process,
+      { authType: 'bearer', token: 't' },
+      undefined,
+    );
+
+    expect(result).toEqual(expect.objectContaining({
+      processCode: 'contract_apply',
+      overall: 'failed',
+      failureType: 'network_unreachable',
+      repairable: false,
+      reason: expect.stringContaining('Runtime probe unavailable'),
+    }));
+  });
+
+  it('prefers explicit runtime probe failure types over reason-text guessing', async () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+    const process = createApiProcess();
+
+    (processor as any).runInlineApiRuntimeProbeValidation = jest.fn().mockResolvedValue({
+      status: 'blocked',
+      overall: 'partial',
+      failureType: 'param_error',
+      repairable: true,
+      reason: 'preflight blocked',
+      endpointChecks: [],
+    });
+    (processor as any).runDiagnosticValidation = jest.fn();
+
+    const result = await (processor as any).validateApiProcessRuntimeFirst(
+      { tenantId: 'tenant-1' },
+      'https://oa.example.com',
+      process,
+      { authType: 'bearer', token: 't' },
+      undefined,
+    );
+
+    expect((processor as any).runDiagnosticValidation).not.toHaveBeenCalled();
+    expect(result).toEqual(expect.objectContaining({
+      processCode: 'contract_apply',
+      overall: 'partial',
+      failureType: 'param_error',
+      repairable: true,
+      reason: 'preflight blocked',
+    }));
+  });
+
+  it('only attempts auto repair when validation explicitly marks the result as repairable', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    expect((processor as any).shouldAttemptAutoRepair({
+      processCode: 'contract_apply',
+      overall: 'failed',
+      failureType: 'param_error',
+      repairable: false,
+    })).toBe(false);
+
+    expect((processor as any).shouldAttemptAutoRepair({
+      processCode: 'contract_apply',
+      overall: 'partial',
+      failureType: 'param_error',
+      repairable: true,
+    })).toBe(true);
+  });
+
+  it('only adopts repairs that improve the validation overall tier', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    expect((processor as any).shouldAdoptRepair(
+      {
+        processCode: 'contract_apply',
+        overall: 'failed',
+      },
+      {
+        processCode: 'contract_apply',
+        overall: 'partial',
+        submit: { responseStructureValid: false },
+        paramStructure: { confidence: 0.1 },
+      },
+    )).toBe(true);
+
+    expect((processor as any).shouldAdoptRepair(
+      {
+        processCode: 'contract_apply',
+        overall: 'partial',
+      },
+      {
+        processCode: 'contract_apply',
+        overall: 'partial',
+        submit: { responseStructureValid: true },
+        paramStructure: { confidence: 1 },
+      },
+    )).toBe(false);
+  });
+
   it('maps platform executor mode into runtime when the uploaded flow omits it', () => {
     const { prisma } = createTxMocks();
     const processor = new BootstrapProcessor(prisma as any);
 
-    const definitions = (processor as any).getRpaDefinitions({
+    const definitions = (processor as any).getPageFlowDefinitions({
       authConfig: { accessMode: 'direct_link' },
       sources: [
         {
-          sourceType: 'manual_rpa',
+          sourceType: 'manual_page_flow',
           sourceContent: JSON.stringify({
             flows: [createRpaDefinition()],
           }),
@@ -258,15 +815,403 @@ describe('BootstrapProcessor RPA publishing', () => {
 
     expect(definitions[0].platform).not.toHaveProperty('executorMode');
     expect(definitions[0].runtime).toMatchObject({
-      executorMode: 'browser',
+      executorMode: 'http',
     });
+  });
+
+  it('prefers structured raw page sources over compiled bundle sources when both exist', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    const definitions = (processor as any).getPageFlowDefinitions({
+      authConfig: { accessMode: 'direct_link' },
+      sources: [
+        {
+          sourceType: 'page_source_raw',
+          sourceContent: JSON.stringify({
+            flows: [{
+              ...createDirectLinkDefinition(),
+              processCode: 'raw_leave_request',
+              processName: 'Raw Leave Request',
+            }],
+          }),
+          metadata: {
+            platformConfig: {
+              executorMode: 'http',
+            },
+          },
+        },
+        {
+          sourceType: 'manual_page_flow',
+          sourceContent: JSON.stringify({
+            flows: [{
+              ...createDirectLinkDefinition(),
+              processCode: 'compiled_leave_request',
+              processName: 'Compiled Leave Request',
+            }],
+          }),
+          metadata: {
+            platformConfig: {
+              executorMode: 'browser',
+            },
+          },
+        },
+      ],
+    });
+
+    expect(definitions).toHaveLength(1);
+    expect(definitions[0]).toEqual(expect.objectContaining({
+      processCode: 'raw_leave_request',
+      processName: 'Raw Leave Request',
+    }));
+    expect(definitions[0].runtime).toEqual(expect.objectContaining({
+      executorMode: 'http',
+    }));
+  });
+
+  it('normalizes raw direct-link json definitions from source context without relying on compat bundles', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    const definitions = (processor as any).getPageFlowDefinitions({
+      authConfig: { accessMode: 'direct_link' },
+      oaUrl: 'https://oa.example.com',
+      sources: [
+        {
+          sourceType: 'page_source_raw',
+          sourceContent: JSON.stringify({
+            flows: [{
+              processCode: 'expense_submit',
+              processName: 'Expense Submit',
+              actions: {
+                submit: {
+                  steps: [
+                    { type: 'goto', value: 'https://oa.example.com/workflow/new?templateId=expense_submit' },
+                    { type: 'click', target: { kind: 'text', value: '保存待发' } },
+                  ],
+                },
+              },
+              fields: [
+                {
+                  key: 'reason',
+                  label: '事由',
+                  type: 'textarea',
+                  required: true,
+                },
+              ],
+            }],
+          }),
+          metadata: {
+            accessMode: 'direct_link',
+            platformConfig: {
+              businessBaseUrl: 'https://oa.example.com',
+              executorMode: 'http',
+            },
+          },
+        },
+      ],
+    });
+
+    expect(definitions).toHaveLength(1);
+    expect(definitions[0]).toEqual(expect.objectContaining({
+      accessMode: 'direct_link',
+      sourceType: 'direct_link',
+      actions: undefined,
+      platform: expect.objectContaining({
+        businessBaseUrl: 'https://oa.example.com',
+        targetBaseUrl: 'https://oa.example.com',
+        jumpUrlTemplate: 'https://oa.example.com/workflow/new?templateId=expense_submit',
+      }),
+      runtime: expect.objectContaining({
+        executorMode: 'http',
+        preflight: expect.objectContaining({
+          steps: expect.arrayContaining([
+            expect.objectContaining({ type: 'goto', value: 'https://oa.example.com/workflow/new?templateId=expense_submit' }),
+            expect.objectContaining({ builtin: 'capture_form_submit' }),
+          ]),
+        }),
+        networkSubmit: expect.objectContaining({
+          url: '{{preflight.submitCapture.action}}',
+          completionKind: 'draft',
+        }),
+      }),
+    }));
+  });
+
+  it('parses structured text guides directly from raw page sources when no compiled bundle exists', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    const definitions = (processor as any).getPageFlowDefinitions({
+      authConfig: { accessMode: 'direct_link' },
+      oaUrl: 'https://oa.example.com',
+      sources: [
+        {
+          sourceType: 'page_source_raw',
+          sourceContent: [
+            '# 系统基本信息',
+            '系统网址: https://oa.example.com',
+            '入口链接: https://portal.example.com/workbench',
+            '## 流程: 请假申请',
+            '描述: 请假流程',
+            '用户办理时需要补充的信息:',
+            '- 请假原因 | 必填 | 说明: 请填写请假原因 | 示例: 家中有事',
+            '办理步骤:',
+            '- 访问 https://oa.example.com/leave/new',
+            '- 输入 请假原因',
+            '- 点击 保存待发',
+          ].join('\n'),
+          metadata: {
+            platformConfig: {
+              executorMode: 'http',
+            },
+          },
+        },
+      ],
+    });
+
+    expect(definitions).toHaveLength(1);
+    expect(definitions[0]).toEqual(expect.objectContaining({
+      processName: '请假申请',
+      fields: expect.arrayContaining([
+        expect.objectContaining({
+          label: '请假原因',
+          type: 'text',
+        }),
+      ]),
+      runtime: expect.objectContaining({
+        executorMode: 'http',
+      }),
+    }));
+    expect(definitions[0].processCode).toMatch(/^leave_request|^flow_/);
+  });
+
+  it('prefers structured guide sources over raw and compiled bundle sources', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    const definitions = (processor as any).getPageFlowDefinitions({
+      authConfig: { accessMode: 'direct_link' },
+      sources: [
+        {
+          sourceType: 'page_source_structured',
+          sourceContent: JSON.stringify({
+            platformConfig: {
+              entryUrl: 'https://portal.example.com/workbench',
+            },
+            flows: [{
+              processCode: 'structured_leave_request',
+              processName: 'Structured Leave Request',
+              description: 'Structured guide flow',
+              fields: [
+                {
+                  label: '请假事由',
+                  type: 'textarea',
+                  required: true,
+                  example: '因病请假',
+                },
+              ],
+              steps: [
+                '访问 https://portal.example.com/workbench',
+                '访问 https://portal.example.com/leave/new',
+                '输入 请假事由',
+                '点击 保存待发',
+              ],
+            }],
+          }),
+          metadata: {
+            platformConfig: {
+              executorMode: 'http',
+            },
+          },
+        },
+        {
+          sourceType: 'page_source_raw',
+          sourceContent: JSON.stringify({
+            flows: [{
+              ...createDirectLinkDefinition(),
+              processCode: 'raw_leave_request',
+              processName: 'Raw Leave Request',
+            }],
+          }),
+          metadata: {
+            platformConfig: {
+              executorMode: 'browser',
+            },
+          },
+        },
+        {
+          sourceType: 'manual_page_flow',
+          sourceContent: JSON.stringify({
+            flows: [{
+              ...createDirectLinkDefinition(),
+              processCode: 'compiled_leave_request',
+              processName: 'Compiled Leave Request',
+            }],
+          }),
+        },
+      ],
+    });
+
+    expect(definitions).toHaveLength(1);
+    expect(definitions[0]).toEqual(expect.objectContaining({
+      processCode: 'structured_leave_request',
+      processName: 'Structured Leave Request',
+    }));
+  });
+
+  it('prefers the source with stronger submit capability over raw-source priority alone', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    const definitions = (processor as any).getPageFlowDefinitions({
+      authConfig: { accessMode: 'direct_link' },
+      oaUrl: 'https://oa.example.com',
+      sources: [
+        {
+          sourceType: 'page_source_raw',
+          sourceContent: [
+            '# 系统基本信息',
+            '系统网址: https://oa.example.com',
+            '## 流程: 请假申请',
+            '办理步骤:',
+            '- 访问 https://oa.example.com/leave/new',
+            '- 输入 请假原因',
+            '- 点击 保存待发',
+          ].join('\n'),
+          metadata: {
+            platformConfig: {
+              executorMode: 'http',
+            },
+          },
+        },
+        {
+          sourceType: 'manual_page_flow',
+          sourceContent: JSON.stringify({
+            flows: [{
+              ...createDirectLinkDefinition(),
+              processCode: 'compiled_leave_request',
+              processName: 'Compiled Leave Request',
+              runtime: {
+                executorMode: 'http',
+                preflight: {
+                  steps: [
+                    { type: 'goto', value: 'https://oa.example.com/leave/new' },
+                    { type: 'evaluate', builtin: 'capture_form_submit' },
+                  ],
+                },
+                networkSubmit: {
+                  url: 'https://oa.example.com/api/leave/submit',
+                  method: 'POST',
+                  bodyMode: 'form',
+                  body: {
+                    reason: '{{reason}}',
+                  },
+                },
+                networkStatus: {
+                  url: 'https://oa.example.com/api/leave/status',
+                  method: 'GET',
+                },
+              },
+            }],
+          }),
+          metadata: {},
+        },
+      ],
+    });
+
+    expect(definitions).toHaveLength(1);
+    expect(definitions[0]).toEqual(expect.objectContaining({
+      processCode: 'compiled_leave_request',
+      processName: 'Compiled Leave Request',
+    }));
+  });
+
+  it('prefers runtime flow definition artifacts over source parsing results', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    const definitions = (processor as any).getPageFlowDefinitions({
+      authConfig: { accessMode: 'direct_link' },
+      artifacts: [
+        {
+          id: 'artifact-1',
+          bootstrapJobId: 'job-1',
+          roundNo: 0,
+          artifactType: 'flow_definition',
+          artifactKey: 'flow_definition:artifact_leave_request',
+          producerAgent: 'modeling_agent',
+          status: 'active',
+          createdAt: new Date('2026-04-26T01:00:00.000Z'),
+          updatedAt: new Date('2026-04-26T01:00:00.000Z'),
+          content: {
+            processCode: 'artifact_leave_request',
+            processName: 'Artifact Leave Request',
+            sourceType: 'page_source_structured',
+            definition: {
+              ...createDirectLinkDefinition(),
+              processCode: 'artifact_leave_request',
+              processName: 'Artifact Leave Request',
+            },
+          },
+        },
+      ],
+      sources: [
+        {
+          sourceType: 'page_source_raw',
+          sourceContent: JSON.stringify({
+            flows: [{
+              ...createDirectLinkDefinition(),
+              processCode: 'raw_leave_request',
+              processName: 'Raw Leave Request',
+            }],
+          }),
+          metadata: {
+            platformConfig: {
+              executorMode: 'http',
+            },
+          },
+        },
+      ],
+    });
+
+    expect(definitions).toHaveLength(1);
+    expect(definitions[0]).toEqual(expect.objectContaining({
+      processCode: 'artifact_leave_request',
+      processName: 'Artifact Leave Request',
+    }));
+  });
+
+  it('treats runtime-compilable raw page sources as page_flow_only even when no compat bundle exists', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+
+    const mode = (processor as any).getBootstrapMode({
+      sources: [
+        {
+          sourceType: 'page_source_raw',
+          sourceContent: [
+            '# 全局',
+            '系统网址: https://oa.example.com',
+            '## 流程: 请假申请',
+            '流程编码: leave_request',
+            '办理步骤:',
+            '- 访问 https://oa.example.com/leave/new',
+            '- 输入 请假原因',
+            '- 点击 保存待发',
+          ].join('\n'),
+        },
+      ],
+    });
+
+    expect(mode).toBe('page_flow_only');
   });
 
   it('builds synthetic RPA submit and status endpoints from definitions', () => {
     const { prisma } = createTxMocks();
     const processor = new BootstrapProcessor(prisma as any);
 
-    const processes = (processor as any).buildProcessesFromRpaDefinitions([createRpaDefinition()]);
+    const processes = (processor as any).buildProcessesFromPageFlowDefinitions([createRpaDefinition()]);
 
     expect(processes).toHaveLength(1);
     expect(processes[0].endpoints).toEqual(
@@ -281,12 +1226,12 @@ describe('BootstrapProcessor RPA publishing', () => {
     const { prisma } = createTxMocks();
     const processor = new BootstrapProcessor(prisma as any);
 
-    const processes = (processor as any).buildProcessesFromRpaDefinitions([createDirectLinkDefinition()]);
+    const processes = (processor as any).buildProcessesFromPageFlowDefinitions([createDirectLinkDefinition()]);
 
     expect(processes).toHaveLength(1);
     expect(processes[0].endpoints).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ method: 'RPA', category: 'submit', path: 'url://leave_request/submit' }),
+        expect.objectContaining({ method: 'URL', category: 'submit', path: 'url://leave_request/submit' }),
       ]),
     );
   });
@@ -295,11 +1240,11 @@ describe('BootstrapProcessor RPA publishing', () => {
     const { prisma } = createTxMocks();
     const processor = new BootstrapProcessor(prisma as any);
 
-    const definitions = (processor as any).getRpaDefinitions({
+    const definitions = (processor as any).getPageFlowDefinitions({
       authConfig: { accessMode: 'direct_link' },
       sources: [
         {
-          sourceType: 'manual_rpa',
+          sourceType: 'manual_page_flow',
           sourceContent: JSON.stringify({
             flows: [{
               processCode: 'leave_request_capture_only',
@@ -352,11 +1297,11 @@ describe('BootstrapProcessor RPA publishing', () => {
       },
     });
 
-    const processes = (processor as any).buildProcessesFromRpaDefinitions(definitions);
+    const processes = (processor as any).buildProcessesFromPageFlowDefinitions(definitions);
     expect(processes).toHaveLength(1);
     expect(processes[0].endpoints).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ method: 'RPA', category: 'submit', path: 'url://leave_request_capture_only/submit' }),
+        expect.objectContaining({ method: 'URL', category: 'submit', path: 'url://leave_request_capture_only/submit' }),
       ]),
     );
   });
@@ -365,7 +1310,7 @@ describe('BootstrapProcessor RPA publishing', () => {
     const { prisma } = createTxMocks();
     const processor = new BootstrapProcessor(prisma as any);
 
-    const processes = (processor as any).buildProcessesFromRpaDefinitions([{
+    const processes = (processor as any).buildProcessesFromPageFlowDefinitions([{
       processCode: 'leave_request_browser_only',
       processName: '请假申请',
       accessMode: 'direct_link',
@@ -399,7 +1344,7 @@ describe('BootstrapProcessor RPA publishing', () => {
       },
       sources: [
         {
-          sourceType: 'manual_rpa',
+          sourceType: 'manual_page_flow',
           sourceContent: JSON.stringify({
             flows: [{
               ...createRpaDefinition(),
@@ -432,7 +1377,7 @@ describe('BootstrapProcessor RPA publishing', () => {
       },
       sources: [
         {
-          sourceType: 'manual_rpa',
+          sourceType: 'manual_page_flow',
           sourceContent: JSON.stringify({
             flows: [{
               ...createRpaDefinition(),
@@ -564,10 +1509,10 @@ describe('BootstrapProcessor RPA publishing', () => {
         name: 'Expense Connector',
         oaUrl: 'https://portal.example.com',
         openApiUrl: null,
-        authConfig: { bootstrapMode: 'rpa_only' },
+        authConfig: { bootstrapMode: 'page_flow_only' },
         sources: [
           {
-            sourceType: 'manual_rpa',
+            sourceType: 'manual_page_flow',
             sourceContent: JSON.stringify({ flows: [createRpaDefinition()] }),
             metadata: {},
           },
@@ -619,6 +1564,13 @@ describe('BootstrapProcessor RPA publishing', () => {
       create: expect.objectContaining({ oaType: 'form-page' }),
       update: expect.objectContaining({ oaType: 'form-page' }),
     }));
+    expect(prisma.$transaction).toHaveBeenCalledWith(
+      expect.any(Function),
+      expect.objectContaining({
+        maxWait: BOOTSTRAP_PUBLISH_TRANSACTION_MAX_WAIT_MS,
+        timeout: BOOTSTRAP_PUBLISH_TRANSACTION_TIMEOUT_MS,
+      }),
+    );
 
     expect(tx.mCPTool.upsert).not.toHaveBeenCalled();
     expect(processTemplateCreate).toHaveBeenCalledWith(expect.objectContaining({
@@ -636,7 +1588,7 @@ describe('BootstrapProcessor RPA publishing', () => {
             submit: ['rpa'],
             queryStatus: ['rpa'],
           },
-          rpaDefinition: expect.objectContaining({ processCode: 'expense_submit' }),
+          pageFlowDefinition: expect.objectContaining({ processCode: 'expense_submit' }),
           validationResult: expect.objectContaining({
             status: 'passed',
             checkedMode: 'bootstrap_validation',
@@ -660,7 +1612,7 @@ describe('BootstrapProcessor RPA publishing', () => {
         authConfig: { bootstrapMode: 'hybrid' },
         sources: [
           {
-            sourceType: 'manual_rpa',
+            sourceType: 'manual_page_flow',
             sourceContent: JSON.stringify({ flows: [createRpaDefinition()] }),
             metadata: {},
           },
@@ -747,10 +1699,10 @@ describe('BootstrapProcessor RPA publishing', () => {
         name: 'XPU OA',
         oaUrl: 'https://oa2023.xpu.edu.cn',
         openApiUrl: null,
-        authConfig: { accessMode: 'direct_link', bootstrapMode: 'rpa_only' },
+        authConfig: { accessMode: 'direct_link', bootstrapMode: 'page_flow_only' },
         sources: [
           {
-            sourceType: 'manual_rpa',
+            sourceType: 'manual_page_flow',
             sourceContent: JSON.stringify({ flows: [createDirectLinkDefinition()] }),
             metadata: {},
           },
@@ -813,7 +1765,7 @@ describe('BootstrapProcessor RPA publishing', () => {
             status: 'passed',
             checkedMode: 'bootstrap_validation',
           }),
-          rpaDefinition: expect.objectContaining({
+          pageFlowDefinition: expect.objectContaining({
             processCode: 'leave_request',
             runtime: expect.objectContaining({
               networkSubmit: expect.objectContaining({
@@ -837,10 +1789,10 @@ describe('BootstrapProcessor RPA publishing', () => {
         name: 'Seal OA',
         oaUrl: 'https://oa.example.com',
         openApiUrl: null,
-        authConfig: { accessMode: 'direct_link', bootstrapMode: 'rpa_only' },
+        authConfig: { accessMode: 'direct_link', bootstrapMode: 'page_flow_only' },
         sources: [
           {
-            sourceType: 'manual_rpa',
+            sourceType: 'manual_page_flow',
             sourceContent: JSON.stringify({ flows: [createDirectLinkChoiceDefinition()] }),
             metadata: {},
           },
@@ -937,10 +1889,10 @@ describe('BootstrapProcessor RPA publishing', () => {
           name: 'XPU OA',
           oaUrl: 'https://oa2023.xpu.edu.cn',
           openApiUrl: null,
-          authConfig: { accessMode: 'direct_link', bootstrapMode: 'rpa_only' },
+          authConfig: { accessMode: 'direct_link', bootstrapMode: 'page_flow_only' },
           sources: [
             {
-              sourceType: 'manual_rpa',
+              sourceType: 'manual_page_flow',
               sourceContent: JSON.stringify({ flows: [createDirectLinkDefinition()] }),
               metadata: {},
             },
@@ -1002,7 +1954,7 @@ describe('BootstrapProcessor RPA publishing', () => {
       create: expect.objectContaining({
         authConfig: expect.objectContaining({
           accessMode: 'direct_link',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           authType: 'cookie',
           platformConfig: expect.objectContaining({
             entryUrl: 'https://sz.xpu.edu.cn/',
@@ -1058,7 +2010,7 @@ describe('BootstrapProcessor RPA publishing', () => {
           openApiUrl: null,
           authConfig: {
             accessMode: 'direct_link',
-            bootstrapMode: 'rpa_only',
+            bootstrapMode: 'page_flow_only',
             platformConfig: {
               oaBackendLogin: {
                 enabled: true,
@@ -1069,7 +2021,7 @@ describe('BootstrapProcessor RPA publishing', () => {
           },
           sources: [
             {
-              sourceType: 'manual_rpa',
+              sourceType: 'manual_page_flow',
               sourceContent: JSON.stringify({ flows: [createDirectLinkDefinition()] }),
               metadata: {},
             },
@@ -1145,7 +2097,7 @@ describe('BootstrapProcessor RPA publishing', () => {
         openApiUrl: null,
         authConfig: {
           authType: 'oauth2',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           accessToken: 'bootstrap-access-token',
           delegatedAuth: {
             enabled: true,
@@ -1161,7 +2113,7 @@ describe('BootstrapProcessor RPA publishing', () => {
         },
         sources: [
           {
-            sourceType: 'manual_rpa',
+            sourceType: 'manual_page_flow',
             sourceContent: JSON.stringify({ flows: [createRpaDefinition()] }),
             metadata: {},
           },
@@ -1203,7 +2155,7 @@ describe('BootstrapProcessor RPA publishing', () => {
       create: expect.objectContaining({
         authConfig: {
           authType: 'oauth2',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           delegatedAuth: {
             enabled: true,
             mode: 'mock',
@@ -1219,7 +2171,7 @@ describe('BootstrapProcessor RPA publishing', () => {
       update: expect.objectContaining({
         authConfig: {
           authType: 'oauth2',
-          bootstrapMode: 'rpa_only',
+          bootstrapMode: 'page_flow_only',
           delegatedAuth: {
             enabled: true,
             mode: 'mock',
@@ -1306,6 +2258,225 @@ describe('BootstrapProcessor RPA publishing', () => {
         status: 'FAILED',
         lastError: 'No business processes were identified from the provided API document',
       }),
+    }));
+  });
+
+  it('fails bootstrap when the pre-publish runtime gate is unavailable instead of falling back to legacy publishing', async () => {
+    const bootstrapOrchestrator = {
+      initializeContext: jest.fn().mockResolvedValue(undefined),
+      runRuntimeValidationRound: jest.fn().mockRejectedValue(new Error('critic unavailable')),
+      recordRuntimeOutcome: jest.fn().mockResolvedValue(undefined),
+    };
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        create: jest.fn().mockResolvedValue({ id: 'report-1' }),
+      },
+    };
+    const processor = new BootstrapProcessor(prisma as any, bootstrapOrchestrator as any);
+    const jobRecord = {
+      id: 'job-runtime-gate',
+      tenantId: 'tenant-1',
+      status: 'CREATED',
+      queueJobId: null,
+      sources: [],
+      authConfig: {},
+    };
+    const parsedProcesses = [createApiProcess()];
+
+    (processor as any).loadBootstrapJob = jest.fn().mockResolvedValue(jobRecord);
+    (processor as any).shouldSkipQueuedExecution = jest.fn().mockReturnValue({ skip: false });
+    (processor as any).startJobHeartbeat = jest.fn().mockReturnValue(() => undefined);
+    (processor as any).touchJobHeartbeat = jest.fn().mockResolvedValue(undefined);
+    (processor as any).transitionState = jest.fn().mockResolvedValue(undefined);
+    (processor as any).runDiscovery = jest.fn().mockResolvedValue(null);
+    (processor as any).runParsing = jest.fn().mockResolvedValue(parsedProcesses);
+    (processor as any).isPageFlowOnlyBootstrap = jest.fn().mockReturnValue(true);
+    (processor as any).buildPageFlowValidationSummary = jest.fn().mockResolvedValue({
+      validationResults: [{
+        processCode: 'contract_apply',
+        overall: 'passed',
+        repairable: false,
+      }],
+      passedProcesses: parsedProcesses,
+      passedCount: 1,
+      partialCount: 0,
+      failedCount: 0,
+    });
+    (processor as any).runNormalization = jest.fn().mockResolvedValue(undefined);
+    (processor as any).runCompiling = jest.fn().mockResolvedValue(undefined);
+    (processor as any).appendReportEvidence = jest.fn().mockResolvedValue(undefined);
+    (processor as any).buildBootstrapFlowModels = jest.fn().mockReturnValue([]);
+
+    await expect(processor.handleBootstrap({
+      data: {
+        jobId: 'job-runtime-gate',
+      },
+    } as any)).rejects.toThrow('Bootstrap runtime gate failed for job-runtime-gate: critic unavailable');
+
+    expect(bootstrapOrchestrator.runRuntimeValidationRound).toHaveBeenCalled();
+    expect((processor as any).runCompiling).not.toHaveBeenCalled();
+    expect(bootstrapOrchestrator.recordRuntimeOutcome).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-runtime-gate',
+      finalStatus: 'FAILED',
+      reason: 'Bootstrap runtime gate failed for job-runtime-gate: critic unavailable',
+    }));
+  });
+
+  it('fails bootstrap early when runtime initialization context cannot be created', async () => {
+    const bootstrapOrchestrator = {
+      initializeContext: jest.fn().mockRejectedValue(new Error('artifact storage unavailable')),
+      runRuntimeValidationRound: jest.fn(),
+      recordRuntimeOutcome: jest.fn().mockResolvedValue(undefined),
+    };
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const processor = new BootstrapProcessor(prisma as any, bootstrapOrchestrator as any);
+    const jobRecord = {
+      id: 'job-runtime-init',
+      tenantId: 'tenant-1',
+      status: 'CREATED',
+      queueJobId: null,
+      sources: [],
+      authConfig: {},
+    };
+
+    (processor as any).loadBootstrapJob = jest.fn().mockResolvedValue(jobRecord);
+    (processor as any).shouldSkipQueuedExecution = jest.fn().mockReturnValue({ skip: false });
+    (processor as any).startJobHeartbeat = jest.fn().mockReturnValue(() => undefined);
+    (processor as any).touchJobHeartbeat = jest.fn().mockResolvedValue(undefined);
+    (processor as any).transitionState = jest.fn().mockResolvedValue(undefined);
+    (processor as any).runDiscovery = jest.fn().mockResolvedValue(null);
+
+    await expect(processor.handleBootstrap({
+      data: {
+        jobId: 'job-runtime-init',
+      },
+    } as any)).rejects.toThrow('Bootstrap runtime initialization failed for job-runtime-init: artifact storage unavailable');
+
+    expect((processor as any).runDiscovery).not.toHaveBeenCalled();
+    expect(bootstrapOrchestrator.runRuntimeValidationRound).not.toHaveBeenCalled();
+    expect(bootstrapOrchestrator.recordRuntimeOutcome).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-runtime-init',
+      finalStatus: 'FAILED',
+      reason: 'Bootstrap runtime initialization failed for job-runtime-init: artifact storage unavailable',
+    }));
+  });
+
+  it('persists incremental page-flow validation progress while validating flows', async () => {
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const artifactService = {
+      createArtifact: jest.fn().mockResolvedValue({}),
+    };
+    const processor = new BootstrapProcessor(prisma as any, undefined, artifactService as any);
+    const processes = [
+      {
+        processCode: 'field_submit',
+        processName: '字段提交',
+        endpoints: [],
+      },
+    ];
+    const bootstrapJob = {
+      id: 'job-progress-1',
+      artifacts: [],
+    };
+    const definition = {
+      processCode: 'field_submit',
+      processName: '字段提交',
+      fields: [
+        { key: 'mainText', label: '主文本', type: 'text', required: true },
+      ],
+      runtime: {
+        preflight: { steps: [{ type: 'goto', value: 'https://oa.example.com/form' }] },
+        networkSubmit: { url: 'https://oa.example.com/api/saveDraft', method: 'POST' },
+      },
+    };
+    const flowModel = {
+      processCode: 'field_submit',
+      processName: '字段提交',
+      fieldSemantics: [
+        {
+          fieldKey: 'mainText',
+          label: '主文本',
+          role: 'applicant_input',
+          controlType: 'text',
+          required: true,
+          multiple: false,
+          stage: 'launch',
+          contractStatus: 'semantic_only',
+          sourceEvidenceRefs: ['主文本'],
+        },
+      ],
+      verificationState: {
+        completenessScore: 0.5,
+      },
+    };
+
+    (processor as any).buildBootstrapFlowModels = jest.fn().mockReturnValue([flowModel]);
+    (processor as any).getPageFlowDefinitions = jest.fn().mockReturnValue([definition]);
+    (processor as any).inferPageFlowKind = jest.fn().mockReturnValue('url');
+    (processor as any).runInlineRuntimeProbeValidation = jest.fn().mockResolvedValue({
+      overall: 'passed',
+      reason: '系统已自动实测通过',
+      runtimeFieldContracts: [
+        {
+          fieldKey: 'mainText',
+          label: '主文本',
+          selector: '#mainText',
+          evidence: ['dom_binding'],
+          source: 'request_capture',
+        },
+      ],
+      declaredFieldCoverage: [
+        {
+          fieldKey: 'mainText',
+          label: '主文本',
+          required: true,
+          generated: true,
+          filled: true,
+          evidence: ['generated_form_value', 'runtime_filled_field'],
+        },
+      ],
+      endpointChecks: [],
+    });
+
+    await (processor as any).buildPageFlowValidationSummary(bootstrapJob, processes, 'report-1');
+
+    expect(prisma.bootstrapJob.update).toHaveBeenCalled();
+    expect(prisma.bootstrapReport.update).toHaveBeenCalled();
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-progress-1',
+      artifactType: 'verification_report',
+      artifactKey: 'verification_report:page_flow_progress:field_submit',
+    }));
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-progress-1',
+      artifactType: 'flow_probe_task',
+      artifactKey: 'flow_probe_task:field_submit',
+    }));
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-progress-1',
+      artifactType: 'field_probe',
+      artifactKey: 'field_probe:field_submit:mainText',
+    }));
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-progress-1',
+      artifactType: 'field_probe',
+      artifactKey: 'field_probe:field_submit:mainText:runtime_result',
+      status: 'verified',
     }));
   });
 });

@@ -3,7 +3,7 @@ import type {
   BrowserPageSnapshot,
   BrowserSnapshotElement,
   BrowserSnapshotElementRole,
-  RpaStepDefinition,
+  PageStepDefinition,
 } from '@uniflow/shared-types';
 import { ImageTargetMatcher } from '../browser-runtime/image-target-matcher';
 
@@ -18,7 +18,7 @@ export interface ResolvedVisionTarget {
 export class VisionTargetResolver {
   private readonly imageTargetMatcher = new ImageTargetMatcher();
 
-  resolve(step: RpaStepDefinition, snapshot?: BrowserPageSnapshot): ResolvedVisionTarget {
+  resolve(step: PageStepDefinition, snapshot?: BrowserPageSnapshot): ResolvedVisionTarget {
     const elements = snapshot?.interactiveElements || [];
     if (elements.length === 0) {
       return {
@@ -223,7 +223,7 @@ export class VisionTargetResolver {
     return best;
   }
 
-  private preferredRoles(step: RpaStepDefinition): BrowserSnapshotElementRole[] {
+  private preferredRoles(step: PageStepDefinition): BrowserSnapshotElementRole[] {
     switch (step.type) {
       case 'click':
         return ['button', 'link', 'checkbox', 'radio'];

@@ -9,10 +9,16 @@ coverage
 .logs/
 apps/*/.logs/
 .corepack/
+.claude/
+.codex
+.codex-*
+.redis-data/
 .idea/
 .npm-cache/
 .pnpm-store/
 .pnpm-store-fresh/
+D:/
+D:\\pythonProject\\OA_agent\\.pnpm-store\\v3/
 .run/
 .tmp/
 /.npmrc
@@ -20,6 +26,8 @@ scripts/__pycache__/
 scripts/write_thesis_chapter1_docx.py
 apps/api/tmp/
 apps/api/uploads/
+uploads/
+apps/web/.next-dev/
 test-reports/*.txt
 .env*.local
 .DS_Store

@@ -33,6 +33,10 @@ model Tenant {
   permissionPolicies    PermissionPolicy[]
   chatSessions          ChatSession[]
   mcpTools              MCPTool[]
+  toolRegistries        ToolRegistry[]
+  toolVersions          ToolVersion[]
+  verificationLedgers   VerificationLedger[]
+  invocationJournals    InvocationJournal[]
   apiUploadJobs         ApiUploadJob[]
   parseJobs             ParseJob[]
   connectorSecretRefs   ConnectorSecretRef[]
@@ -82,6 +86,7 @@ model User {
 model BootstrapJob {
   id              String    @id @default(uuid())
   tenantId        String
+  createdByUserId String?
   connectorId     String?   // 发布后关联的连接器，删除连接器时置空
   name            String?
   identityScope   String    @default("both")
@@ -117,12 +122,56 @@ model BootstrapJob {
   replayCases   ReplayCase[]
   driftEvents   DriftEvent[]
   parseJobs     ParseJob[]
+  artifacts     BootstrapArtifact[]
+  taskRuns      BootstrapTaskRun[]
 
   @@index([tenantId, status])
   @@index([connectorId])
+  @@index([createdByUserId])
   @@index([queueJobId])
   @@index([status, lastHeartbeatAt])
   @@map("bootstrap_jobs")
+}
+
+model BootstrapArtifact {
+  id            String   @id @default(uuid())
+  bootstrapJobId String
+  roundNo       Int      @default(0)
+  artifactType  String
+  artifactKey   String
+  producerAgent String
+  status        String   @default("active")
+  confidence    Float?
+  content       Json
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  bootstrapJob BootstrapJob @relation(fields: [bootstrapJobId], references: [id], onDelete: Cascade)
+
+  @@index([bootstrapJobId, roundNo, artifactType])
+  @@index([bootstrapJobId, artifactKey])
+  @@map("bootstrap_artifacts")
+}
+
+model BootstrapTaskRun {
+  id            String   @id @default(uuid())
+  bootstrapJobId String
+  roundNo       Int      @default(0)
+  taskType      String
+  assignedAgent String
+  status        String   @default("pending")
+  inputRefs     Json?
+  outputRefs    Json?
+  budget        Json?
+  errorMessage  String?  @db.Text
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  bootstrapJob BootstrapJob @relation(fields: [bootstrapJobId], references: [id], onDelete: Cascade)
+
+  @@index([bootstrapJobId, roundNo, taskType])
+  @@index([bootstrapJobId, status])
+  @@map("bootstrap_task_runs")
 }
 
 model BootstrapSource {
@@ -373,6 +422,10 @@ model Connector {
   webhookInboxes    WebhookInbox[]
   processTemplates  ProcessTemplate[]
   mcpTools          MCPTool[]
+  toolRegistries    ToolRegistry[]
+  toolVersions      ToolVersion[]
+  verificationLedgers VerificationLedger[]
+  invocationJournals InvocationJournal[]
   apiUploadJobs     ApiUploadJob[]
   syncLogs          SyncLog[]
   bootstrapJobs     BootstrapJob[]
@@ -617,6 +670,10 @@ model ProcessTemplate {
   supersededBy  ProcessTemplate[] @relation("ProcessTemplateSupersedes")
   drafts        ProcessDraft[]
   submissions   Submission[]
+  toolRegistries ToolRegistry[]
+  toolVersions   ToolVersion[]
+  verificationLedgers VerificationLedger[]
+  invocationJournals InvocationJournal[]
 
   @@unique([connectorId, processCode, version])
   @@index([tenantId, status])
@@ -937,6 +994,127 @@ model MCPTool {
   @@index([category])
   @@index([connectorId, category, enabled])
   @@map("mcp_tools")
+}
+
+model ToolRegistry {
+  id                String   @id @default(uuid())
+  tenantId          String
+  connectorId       String
+  processTemplateId String?
+  processCode       String?
+  toolKind          String   // api, process
+  toolName          String
+  displayName       String
+  description       String?  @db.Text
+  schema            Json
+  status            String   @default("active") // active, archived, disabled
+  activeVersionId   String?
+  latestVersionNo   Int      @default(0)
+  sourceType        String?  // manual, bootstrap, api_parse
+  metadata          Json?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  tenant          Tenant               @relation(fields: [tenantId], references: [id])
+  connector       Connector            @relation(fields: [connectorId], references: [id], onDelete: Cascade)
+  processTemplate ProcessTemplate?     @relation(fields: [processTemplateId], references: [id], onDelete: SetNull)
+  activeVersion   ToolVersion?         @relation("ActiveToolVersion", fields: [activeVersionId], references: [id], onDelete: SetNull)
+  versions        ToolVersion[]        @relation("RegistryVersions")
+  verifications   VerificationLedger[]
+  invocations     InvocationJournal[]
+
+  @@unique([connectorId, toolName])
+  @@index([tenantId, toolKind, status])
+  @@index([connectorId, processCode])
+  @@index([processTemplateId])
+  @@map("tool_registries")
+}
+
+model ToolVersion {
+  id                String   @id @default(uuid())
+  tenantId          String
+  connectorId       String
+  registryId        String
+  processTemplateId String?
+  versionNo         Int
+  status            String   @default("draft") // draft, active, archived, superseded
+  runtimeBundle     Json
+  runtimeHash       String
+  validationState   Json?
+  metadata          Json?
+  publishedAt       DateTime?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  tenant          Tenant            @relation(fields: [tenantId], references: [id])
+  connector       Connector         @relation(fields: [connectorId], references: [id], onDelete: Cascade)
+  registry        ToolRegistry      @relation("RegistryVersions", fields: [registryId], references: [id], onDelete: Cascade)
+  processTemplate ProcessTemplate?  @relation(fields: [processTemplateId], references: [id], onDelete: SetNull)
+  activeForRegistry ToolRegistry[]  @relation("ActiveToolVersion")
+  verifications   VerificationLedger[]
+  invocations     InvocationJournal[]
+
+  @@unique([registryId, versionNo])
+  @@index([tenantId, status])
+  @@index([connectorId, processTemplateId])
+  @@map("tool_versions")
+}
+
+model VerificationLedger {
+  id                String   @id @default(uuid())
+  tenantId          String
+  connectorId       String
+  registryId        String
+  versionId         String?
+  processTemplateId String?
+  verificationType  String   // bootstrap_validation, system_preflight, system_submit_probe
+  status            String   // running, passed, failed, blocked, pending
+  summary           String?  @db.Text
+  details           Json?
+  checkedAt         DateTime?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  tenant          Tenant            @relation(fields: [tenantId], references: [id])
+  connector       Connector         @relation(fields: [connectorId], references: [id], onDelete: Cascade)
+  registry        ToolRegistry      @relation(fields: [registryId], references: [id], onDelete: Cascade)
+  version         ToolVersion?      @relation(fields: [versionId], references: [id], onDelete: SetNull)
+  processTemplate ProcessTemplate?  @relation(fields: [processTemplateId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, status, verificationType])
+  @@index([registryId, processTemplateId])
+  @@index([versionId])
+  @@map("verification_ledgers")
+}
+
+model InvocationJournal {
+  id                String   @id @default(uuid())
+  tenantId          String
+  connectorId       String
+  registryId        String
+  versionId         String?
+  processTemplateId String?
+  invocationSource  String   // submission, process_library_validation, admin_test
+  status            String   // pending, success, failed
+  inputPayload      Json?
+  outputPayload     Json?
+  errorMessage      String?  @db.Text
+  traceId           String?
+  invokedAt         DateTime @default(now())
+  completedAt       DateTime?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  tenant          Tenant            @relation(fields: [tenantId], references: [id])
+  connector       Connector         @relation(fields: [connectorId], references: [id], onDelete: Cascade)
+  registry        ToolRegistry      @relation(fields: [registryId], references: [id], onDelete: Cascade)
+  version         ToolVersion?      @relation(fields: [versionId], references: [id], onDelete: SetNull)
+  processTemplate ProcessTemplate?  @relation(fields: [processTemplateId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, invokedAt])
+  @@index([registryId, versionId])
+  @@index([traceId])
+  @@map("invocation_journals")
 }
 
 // ============================================================

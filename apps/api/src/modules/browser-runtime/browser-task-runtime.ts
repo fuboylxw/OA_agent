@@ -1,8 +1,8 @@
 import {
   resolveAssistantFieldPresentation,
-  type RpaActionDefinition,
-  type RpaFlowDefinition,
-  type RpaStepDefinition,
+  type PageActionDefinition,
+  type PageFlowDefinition,
+  type PageStepDefinition,
 } from '@uniflow/shared-types';
 import {
   BrowserStepRepairEngine,
@@ -51,7 +51,7 @@ export class BrowserTaskRuntime {
     const executedSteps: BrowserTaskRunResult['executedSteps'] = [];
     const recoveryAttempts: BrowserTaskRunResult['recoveryAttempts'] = [];
     const snapshots: BrowserTaskRunResult['snapshots'] = [];
-    const adaptiveStepPlans = new Map<string, RpaStepDefinition>();
+    const adaptiveStepPlans = new Map<string, PageStepDefinition>();
     let activeScope: AdaptiveExecutionScope | null = null;
     let currentSnapshot = undefined as BrowserTaskRunResult['finalSnapshot'];
     let success = true;
@@ -240,7 +240,7 @@ export class BrowserTaskRuntime {
   }
 
   private canSkipFailedTextNavigationStep(
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     snapshot: BrowserTaskRunResult['finalSnapshot'],
     request: BrowserTaskRequest,
   ) {
@@ -270,7 +270,7 @@ export class BrowserTaskRuntime {
     );
   }
 
-  private getActionDefinition(flow: RpaFlowDefinition, action: 'submit' | 'queryStatus'): RpaActionDefinition | undefined {
+  private getActionDefinition(flow: PageFlowDefinition, action: 'submit' | 'queryStatus'): PageActionDefinition | undefined {
     return action === 'submit'
       ? flow.actions?.submit
       : flow.actions?.queryStatus;
@@ -316,14 +316,14 @@ export class BrowserTaskRuntime {
     session: BrowserSessionRecord;
     tab: BrowserTabRecord;
     index: number;
-    step: RpaStepDefinition;
-    effectiveStep: RpaStepDefinition;
+    step: PageStepDefinition;
+    effectiveStep: PageStepDefinition;
     request: BrowserTaskRequest;
     initialSnapshot: BrowserTaskRunResult['finalSnapshot'];
     recoveryAttempts: BrowserTaskRunResult['recoveryAttempts'];
     executedSteps: BrowserTaskRunResult['executedSteps'];
     snapshots: BrowserTaskRunResult['snapshots'];
-    adaptiveStepPlans: Map<string, RpaStepDefinition>;
+    adaptiveStepPlans: Map<string, PageStepDefinition>;
     initialErrorMessage: string;
     maxRepairRounds: number;
   }) {
@@ -436,7 +436,7 @@ export class BrowserTaskRuntime {
     };
   }
 
-  private buildRepairSignature(step: RpaStepDefinition) {
+  private buildRepairSignature(step: PageStepDefinition) {
     return [
       step.type,
       step.selector || '',
@@ -447,8 +447,8 @@ export class BrowserTaskRuntime {
   }
 
   private async planExecutableStep(
-    step: RpaStepDefinition,
-    adaptiveStepPlans: Map<string, RpaStepDefinition>,
+    step: PageStepDefinition,
+    adaptiveStepPlans: Map<string, PageStepDefinition>,
     activeScope: AdaptiveExecutionScope | null,
     currentSnapshot: BrowserTaskRunResult['finalSnapshot'],
     request: BrowserTaskRequest,
@@ -486,8 +486,8 @@ export class BrowserTaskRuntime {
   }
 
   private applyAdaptiveStepPlan(
-    step: RpaStepDefinition,
-    adaptiveStepPlans: Map<string, RpaStepDefinition>,
+    step: PageStepDefinition,
+    adaptiveStepPlans: Map<string, PageStepDefinition>,
   ) {
     const planned = this.resolveAdaptiveStepPlan(step, adaptiveStepPlans);
     if (!planned) {
@@ -508,7 +508,7 @@ export class BrowserTaskRuntime {
   }
 
   private injectAdaptiveScope(
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     activeScope: AdaptiveExecutionScope | null,
   ) {
     if (!activeScope) {
@@ -531,8 +531,8 @@ export class BrowserTaskRuntime {
   }
 
   private resolveAdaptiveStepPlan(
-    step: RpaStepDefinition,
-    adaptiveStepPlans: Map<string, RpaStepDefinition>,
+    step: PageStepDefinition,
+    adaptiveStepPlans: Map<string, PageStepDefinition>,
   ) {
     for (const key of this.buildAdaptiveStepPlanKeys(step)) {
       const planned = adaptiveStepPlans.get(key);
@@ -545,10 +545,10 @@ export class BrowserTaskRuntime {
   }
 
   private registerAdaptiveStepPlan(
-    originalStep: RpaStepDefinition,
-    effectiveStep: RpaStepDefinition,
-    repairedStep: RpaStepDefinition,
-    adaptiveStepPlans: Map<string, RpaStepDefinition>,
+    originalStep: PageStepDefinition,
+    effectiveStep: PageStepDefinition,
+    repairedStep: PageStepDefinition,
+    adaptiveStepPlans: Map<string, PageStepDefinition>,
   ) {
     const keys = new Set([
       ...this.buildAdaptiveStepPlanKeys(originalStep),
@@ -684,7 +684,7 @@ export class BrowserTaskRuntime {
     return null;
   }
 
-  private buildAdaptiveStepPlanKeys(step: RpaStepDefinition) {
+  private buildAdaptiveStepPlanKeys(step: PageStepDefinition) {
     const keys = new Set<string>();
     const add = (prefix: string, value?: string | null) => {
       const normalized = this.normalizeAdaptiveStepKey(value);
@@ -708,11 +708,11 @@ export class BrowserTaskRuntime {
     return [...keys];
   }
 
-  private isScopeSensitiveStep(step: RpaStepDefinition) {
+  private isScopeSensitiveStep(step: PageStepDefinition) {
     return ['input', 'select', 'upload', 'extract', 'click'].includes(step.type);
   }
 
-  private readRuntimeHint(step: RpaStepDefinition, key: string) {
+  private readRuntimeHint(step: PageStepDefinition, key: string) {
     const runtime = (step.options as Record<string, any> | undefined)?.__runtime;
     return typeof runtime?.[key] === 'string' ? runtime[key] : undefined;
   }
@@ -740,8 +740,8 @@ export class BrowserTaskRuntime {
   }
 
   private hasMeaningfulRepair(
-    originalStep: RpaStepDefinition,
-    repairedStep: RpaStepDefinition,
+    originalStep: PageStepDefinition,
+    repairedStep: PageStepDefinition,
   ) {
     const originalTarget = `${originalStep.target?.kind || ''}:${originalStep.target?.value || ''}`;
     const repairedTarget = `${repairedStep.target?.kind || ''}:${repairedStep.target?.value || ''}`;
@@ -751,7 +751,7 @@ export class BrowserTaskRuntime {
   }
 
   private canRetryFailedStep(
-    step: RpaStepDefinition,
+    step: PageStepDefinition,
     snapshot: BrowserTaskRunResult['finalSnapshot'],
   ) {
     if (!snapshot) {

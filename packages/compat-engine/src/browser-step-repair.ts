@@ -2,8 +2,8 @@ import type {
   BrowserPageSnapshot,
   BrowserSnapshotElement,
   BrowserSnapshotElementRole,
-  RpaFieldBinding,
-  RpaStepDefinition,
+  PageFieldBinding,
+  PageStepDefinition,
 } from '@uniflow/shared-types';
 import { z } from 'zod';
 import type { InferenceLlmClient, InferenceTraceContext } from './system-inference';
@@ -30,12 +30,12 @@ interface RepairCandidate {
 }
 
 export interface BrowserStepRepairInput {
-  step: RpaStepDefinition;
+  step: PageStepDefinition;
   reason: string;
   snapshot?: BrowserPageSnapshot | null;
   processCode?: string | null;
   processName?: string | null;
-  fields?: Array<Pick<RpaFieldBinding, 'key' | 'label' | 'type'>> | null;
+  fields?: Array<Pick<PageFieldBinding, 'key' | 'label' | 'type'>> | null;
   formData?: Record<string, any> | null;
   preferredRegionId?: string | null;
   preferredFormId?: string | null;
@@ -46,7 +46,7 @@ export interface BrowserStepRepairInput {
 
 export interface BrowserStepRepairJudgement {
   canRepair: boolean;
-  repairedStep?: RpaStepDefinition;
+  repairedStep?: PageStepDefinition;
   matchedElementRef?: string;
   matchedSelector?: string;
   repairKind: StepRepairKind;
@@ -303,11 +303,101 @@ function collectExactRepairCandidates(input: BrowserStepRepairInput, limit = 12)
 }
 
 function collectRepairCandidates(input: BrowserStepRepairInput, limit = 12): RepairCandidate[] {
-  return collectExactRepairCandidates(input, limit);
+  const exactCandidates = collectExactRepairCandidates(input, limit);
+  if (exactCandidates.length > 0) {
+    return exactCandidates;
+  }
+
+  const snapshot = input.snapshot;
+  if (!snapshot?.interactiveElements?.length) {
+    return [];
+  }
+
+  const requestedField = buildRequestedFieldDescriptor(input);
+  const desiredValues = resolveDesiredValues(input).map(normalizeText).filter(Boolean);
+  const targetText = input.step.target?.kind === 'text'
+    ? normalizeText(input.step.target.value)
+    : '';
+  const descriptionText = normalizeText(input.step.description);
+
+  return snapshot.interactiveElements
+    .map((element) => {
+      const compatibleRoles = getCompatibleRoles(input.step.type);
+      if (!(compatibleRoles.has(element.role) || element.role === 'unknown')) {
+        return null;
+      }
+
+      const candidateField = describeFieldDescriptor({
+        key: element.fieldKey,
+        label: element.label || element.text,
+        type: element.role,
+        processCode: input.processCode,
+      });
+      const normalizedLabel = normalizeText(element.label);
+      const normalizedText = normalizeText(element.text);
+      const aliasPool = new Set<string>([
+        normalizedLabel,
+        normalizedText,
+        ...candidateField.aliases,
+      ].filter(Boolean));
+
+      let score = 0.16;
+      const reasons: string[] = [`元素角色 ${element.role || 'unknown'} 与步骤类型 ${input.step.type} 兼容`];
+
+      if (
+        requestedField
+        && requestedField.aliases.some((alias) => aliasPool.has(alias))
+      ) {
+        score += 0.22;
+        reasons.push('元素标签与请求字段别名存在弱匹配');
+      }
+
+      if (
+        targetText
+        && [...aliasPool].some((value) => value === targetText || value.includes(targetText) || targetText.includes(value))
+      ) {
+        score += 0.2;
+        reasons.push('元素文本与失败步骤目标文本存在弱匹配');
+      }
+
+      if (
+        descriptionText
+        && [...aliasPool].some((value) => value && descriptionText.includes(value))
+      ) {
+        score += 0.14;
+        reasons.push('元素文本与步骤描述存在弱匹配');
+      }
+
+      if (
+        desiredValues.length > 0
+        && desiredValues.some((value) => [...aliasPool].some((candidate) => candidate === value || candidate.includes(value) || value.includes(candidate)))
+      ) {
+        score += 0.28;
+        reasons.push('元素文本与用户期望值存在弱匹配');
+      }
+
+      if (element.disabled) {
+        score -= 0.18;
+        reasons.push('元素当前处于禁用态，降低候选优先级');
+      }
+
+      if (score <= 0.12) {
+        return null;
+      }
+
+      return {
+        element,
+        score: clamp(score, 0.12, 0.69),
+        reasons: dedupeStrings(reasons),
+      } satisfies RepairCandidate;
+    })
+    .filter(Boolean)
+    .sort((left, right) => right!.score - left!.score)
+    .slice(0, limit) as RepairCandidate[];
 }
 
 function scoreExactRepairCandidate(
-  step: RpaStepDefinition,
+  step: PageStepDefinition,
   element: BrowserSnapshotElement,
   snapshot: BrowserPageSnapshot | null,
   preferredRegionId?: string,
@@ -475,7 +565,7 @@ function buildRepairJudgementFromElement(
 function buildRepairedStep(
   input: BrowserStepRepairInput,
   element: BrowserSnapshotElement,
-): RpaStepDefinition {
+): PageStepDefinition {
   const step = input.step;
   const preferredFormId = resolveElementFormId(input.snapshot || null, element) || input.preferredFormId || undefined;
   const preferredFrameUrl = resolveElementFrameUrl(element) || input.preferredFrameUrl || undefined;
@@ -503,7 +593,7 @@ function buildRepairedStep(
   };
 }
 
-function inferRepairKind(step: RpaStepDefinition, element: BrowserSnapshotElement): StepRepairKind {
+function inferRepairKind(step: PageStepDefinition, element: BrowserSnapshotElement): StepRepairKind {
   if (step.selector && element.selector && normalizeText(step.selector) === normalizeText(element.selector)) {
     return 'rebind_element';
   }
@@ -593,7 +683,7 @@ function buildLlmEvidence(
   };
 }
 
-function isRepairableStep(step: RpaStepDefinition) {
+function isRepairableStep(step: PageStepDefinition) {
   return ['input', 'select', 'click', 'upload', 'extract', 'download'].includes(step.type);
 }
 
@@ -651,7 +741,7 @@ function normalizeCandidateValue(value: any): string[] {
   return dedupeStrings(segments.length > 0 ? segments : [normalized]);
 }
 
-function getCompatibleRoles(type: RpaStepDefinition['type']) {
+function getCompatibleRoles(type: PageStepDefinition['type']) {
   switch (type) {
     case 'input':
       return new Set<BrowserSnapshotElementRole>(['input', 'textarea']);

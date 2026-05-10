@@ -1,17 +1,17 @@
-import type { BrowserPageSnapshot, RpaFlowDefinition, RpaRuntimeDefinition } from '@uniflow/shared-types';
+import type { BrowserPageSnapshot, PageFlowDefinition, PageRuntimeDefinition } from '@uniflow/shared-types';
 import type {
-  RpaExecutedStep,
-  RpaExecutionAction,
-  RpaExecutionTicket,
-  RpaRecoveryAttempt,
-} from '../adapter-runtime/rpa-executor';
+  PageFlowExecutedStep,
+  PageFlowExecutionAction,
+  PageFlowExecutionTicket,
+  PageFlowRecoveryAttempt,
+} from '../adapter-runtime/page-flow-executor';
 
 export interface BrowserTaskRequest {
-  action: RpaExecutionAction;
-  flow: RpaFlowDefinition;
-  runtime: RpaRuntimeDefinition;
+  action: PageFlowExecutionAction;
+  flow: PageFlowDefinition;
+  runtime: PageRuntimeDefinition;
   payload: Record<string, any>;
-  ticket: RpaExecutionTicket;
+  ticket: PageFlowExecutionTicket;
 }
 
 export interface BrowserTaskWarning {
@@ -63,14 +63,21 @@ export interface BrowserPageCapture {
   interactiveElements: Array<Omit<BrowserPageSnapshot['interactiveElements'][number], 'ref'>>;
 }
 
+export interface BrowserFieldOutcome {
+  state: 'filled' | 'choice_selected' | 'upload_attached' | 'system_derived' | 'readonly' | 'unresolved';
+  reason?: string;
+  controlRole?: string;
+  controlType?: string;
+}
+
 export interface BrowserTabRecord {
   tabId: string;
   url: string;
   title: string;
-  action: RpaExecutionAction;
-  flow: RpaFlowDefinition;
+  action: PageFlowExecutionAction;
+  flow: PageFlowDefinition;
   payload: Record<string, any>;
-  ticket: RpaExecutionTicket;
+  ticket: PageFlowExecutionTicket;
   history: string[];
   formValues: Record<string, any>;
   uploads: Array<{ fieldKey?: string; filename: string }>;
@@ -105,8 +112,8 @@ export interface BrowserTaskRunResult {
   requestedProvider: string;
   snapshots: BrowserPageSnapshot[];
   finalSnapshot?: BrowserPageSnapshot;
-  executedSteps: RpaExecutedStep[];
-  recoveryAttempts: RpaRecoveryAttempt[];
+  executedSteps: PageFlowExecutedStep[];
+  recoveryAttempts: PageFlowRecoveryAttempt[];
   warnings: BrowserTaskWarning[];
   extractedValues: Record<string, any>;
 }
