@@ -194,7 +194,9 @@ export class AdapterRuntimeService {
     }
 
     if (apiAdapter && pageFlowAdapter) {
-      return new CapabilityRoutedAdapter(apiAdapter, pageFlowAdapter, pageFlows);
+      return new CapabilityRoutedAdapter(apiAdapter, pageFlowAdapter, pageFlows, {
+        preferPageFlowDiscovery: this.shouldPreferPageFlowDiscovery(connector.authConfig, pageFlows),
+      });
     }
 
     if (apiAdapter) {
@@ -523,6 +525,20 @@ export class AdapterRuntimeService {
     });
   }
 
+  private shouldPreferPageFlowDiscovery(authConfig: unknown, pageFlows: LoadedPageFlow[]) {
+    if (!pageFlows.length) {
+      return false;
+    }
+
+    const normalized = this.asRecord(authConfig);
+    const accessMode = this.normalizeString(normalized.accessMode)?.toLowerCase() || '';
+    const bootstrapMode = this.normalizeString(normalized.bootstrapMode)?.toLowerCase() || '';
+
+    return bootstrapMode === 'page_flow_only'
+      || accessMode === 'direct_link'
+      || accessMode === 'text_guide';
+  }
+
   async resolveAuthConfig(connector: {
     id?: string;
     authType: string;
@@ -642,7 +658,7 @@ export class AdapterRuntimeService {
       where: {
         connectorId,
         status: {
-          in: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
+          in: ['PUBLISHED'],
         },
       },
       orderBy: [

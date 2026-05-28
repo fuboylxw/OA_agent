@@ -3,12 +3,13 @@ import { Job } from 'bull';
 import { Injectable, Logger } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { Prisma } from '@prisma/client';
-import { AdapterFactory, type OAAdapter } from '@uniflow/oa-adapters';
+import { AdapterFactory, type DiscoverResult, type OAAdapter } from '@uniflow/oa-adapters';
 import { recordRuntimeDiagnostic } from '@uniflow/agent-kernel';
 import {
   buildFlowChangeSummary,
   buildStatusEventRemoteId,
   createDeterministicHash,
+  getProcessRuntimeDefinition,
   mergeDiscoveredFlowUiHints,
   normalizeProcessName,
   type FlowDiscoverySnapshot,
@@ -153,16 +154,13 @@ export class SyncProcessor {
     connectorId: string;
   }) {
     const syncedAt = new Date();
-    const adapter = await this.createAdapterForConnector(syncJob.connectorId);
-    const discovery = await adapter.discover();
-    const discoveredFlows = discovery.discoveredFlows.map((flow) => ({
-      ...flow,
-      flowName: normalizeProcessName({
-        processName: flow.flowName,
-        processCode: flow.flowCode,
+    const [connector, templates, remoteProcesses] = await Promise.all([
+      this.prisma.connector.findUnique({
+        where: { id: syncJob.connectorId },
+        include: {
+          secretRef: true,
+        },
       }),
-    }));
-    const [templates, remoteProcesses] = await Promise.all([
       this.prisma.processTemplate.findMany({
         where: {
           tenantId: syncJob.tenantId,
@@ -181,6 +179,19 @@ export class SyncProcessor {
       }),
     ]);
 
+    if (!connector) {
+      throw new Error(`Connector ${syncJob.connectorId} not found`);
+    }
+
+    const schemaDiscovery = await this.resolveSchemaDiscovery(connector, templates);
+    const discoveredFlows = schemaDiscovery.discovery.discoveredFlows.map((flow) => ({
+      ...flow,
+      flowName: normalizeProcessName({
+        processName: flow.flowName,
+        processCode: flow.flowCode,
+      }),
+    }));
+
     let processedTemplates = 0;
     let versionedTemplates = 0;
     const seenRemoteProcessIds = new Set<string>();
@@ -192,7 +203,12 @@ export class SyncProcessor {
     for (const flow of discoveredFlows) {
       const template = templatesByProcessCode.get(flow.flowCode)?.[0];
       const existingRemoteProcess = remoteProcessMap.get(flow.flowCode);
-      const sourceHash = this.computeSourceHash(flow);
+      const sourceHash = schemaDiscovery.mode === 'template'
+        ? String(template?.sourceHash || this.computeSourceHash(flow))
+        : this.computeSourceHash(flow);
+      const sourceVersion = schemaDiscovery.mode === 'template'
+        ? String(template?.sourceVersion || connector.oaVersion || 'template')
+        : (schemaDiscovery.discovery.oaVersion || 'live');
       const existingFlow = this.extractKnownFlow(existingRemoteProcess, template);
       const remoteProcess = await this.prisma.remoteProcess.upsert({
         where: {
@@ -208,7 +224,7 @@ export class SyncProcessor {
           remoteProcessCode: flow.flowCode,
           remoteProcessName: flow.flowName,
           processCategory: template?.processCategory || existingRemoteProcess?.processCategory,
-          sourceVersion: discovery.oaVersion || 'live',
+          sourceVersion,
           sourceHash,
           latestTemplateId: template?.id,
           status: 'active',
@@ -224,7 +240,7 @@ export class SyncProcessor {
           remoteProcessCode: flow.flowCode,
           remoteProcessName: flow.flowName,
           processCategory: template?.processCategory || existingRemoteProcess?.processCategory,
-          sourceVersion: discovery.oaVersion || 'live',
+          sourceVersion,
           sourceHash,
           latestTemplateId: template?.id,
           status: 'active',
@@ -254,7 +270,7 @@ export class SyncProcessor {
             status: 'draft',
             falLevel: template.falLevel,
             sourceHash,
-            sourceVersion: discovery.oaVersion || template.sourceVersion || String(template.version + 1),
+            sourceVersion: sourceVersion || template.sourceVersion || String(template.version + 1),
             reviewStatus: 'review',
             changeSummary: changeSummary as any,
             supersedesId: template.id,
@@ -270,7 +286,7 @@ export class SyncProcessor {
           where: { id: remoteProcess.id },
           data: {
             latestTemplateId: versionedTemplate.id,
-            sourceVersion: discovery.oaVersion || remoteProcess.sourceVersion,
+            sourceVersion: sourceVersion || remoteProcess.sourceVersion,
             lastDriftCheckAt: syncedAt,
           },
         });
@@ -283,7 +299,7 @@ export class SyncProcessor {
             remoteProcessId: remoteProcess.id,
             processName: flow.flowName || template.processName,
             sourceHash,
-            sourceVersion: discovery.oaVersion || template.sourceVersion,
+            sourceVersion: sourceVersion || template.sourceVersion,
             uiHints: mergeDiscoveredFlowUiHints(template.uiHints as Record<string, any> | null, flow),
             lastSyncedAt: syncedAt,
           },
@@ -320,12 +336,13 @@ export class SyncProcessor {
       reviewRequiredTemplates: versionedTemplates,
       deprecatedRemoteProcesses: deprecatedRemoteProcesses.count,
       cursorValue: new Date().toISOString(),
-      lastVersion: discovery.oaVersion || String(processedTemplates),
+      lastVersion: schemaDiscovery.discovery.oaVersion || String(processedTemplates),
       cursorMetadata: {
         processedTemplates,
         driftedTemplates: versionedTemplates,
         deprecatedRemoteProcesses: deprecatedRemoteProcesses.count,
-        oaVendor: discovery.oaVendor,
+        oaVendor: schemaDiscovery.discovery.oaVendor,
+        discoveryMode: schemaDiscovery.mode,
       },
     };
   }
@@ -549,6 +566,104 @@ export class SyncProcessor {
     return createDeterministicHash(input);
   }
 
+  private async resolveSchemaDiscovery(
+    connector: {
+      id: string;
+      oaVendor?: string | null;
+      oaVersion?: string | null;
+      authType: string;
+      authConfig: any;
+      oaType: string;
+      baseUrl: string;
+      secretRef?: { secretProvider: string; secretPath: string } | null;
+    },
+    templates: Array<any>,
+  ): Promise<{ mode: 'adapter' | 'template'; discovery: DiscoverResult }> {
+    if (this.shouldUseTemplateBackedSchemaDiscovery(connector, templates)) {
+      return {
+        mode: 'template',
+        discovery: this.buildTemplateBackedDiscoverResult(connector, templates),
+      };
+    }
+
+    const adapter = await this.createAdapterForConnector(connector.id);
+    return {
+      mode: 'adapter',
+      discovery: await adapter.discover(),
+    };
+  }
+
+  private shouldUseTemplateBackedSchemaDiscovery(
+    connector: {
+      authConfig: any;
+    },
+    templates: Array<any>,
+  ) {
+    if (!templates.length) {
+      return false;
+    }
+
+    const authConfig = this.asRecord(connector.authConfig);
+    const accessMode = String(authConfig.accessMode || '').trim().toLowerCase();
+    const bootstrapMode = String(authConfig.bootstrapMode || '').trim().toLowerCase();
+
+    return bootstrapMode === 'page_flow_only'
+      || accessMode === 'direct_link'
+      || accessMode === 'text_guide';
+  }
+
+  private buildTemplateBackedDiscoverResult(
+    connector: {
+      oaVendor?: string | null;
+      oaVersion?: string | null;
+      oaType: string;
+      authType: string;
+    },
+    templates: Array<any>,
+  ): DiscoverResult {
+    const latestTemplates = Array.from(this.groupTemplatesByProcessCode(templates).values())
+      .map((group) => group[0])
+      .filter(Boolean);
+
+    return {
+      oaVendor: connector.oaVendor || 'PageFlow',
+      oaVersion: connector.oaVersion || latestTemplates[0]?.sourceVersion || 'template',
+      oaType: connector.oaType as 'openapi' | 'form-page' | 'hybrid',
+      authType: connector.authType as 'oauth2' | 'basic' | 'apikey' | 'cookie',
+      discoveredFlows: latestTemplates.map((template) => this.extractTemplateDiscoveryFlow(template)),
+    };
+  }
+
+  private extractTemplateDiscoveryFlow(template: any) {
+    const uiHints = this.asRecord(template?.uiHints);
+    const discoveryHints = this.asRecord(this.asRecord(uiHints.discovery).flow);
+    const runtimeDefinition = this.asRecord(getProcessRuntimeDefinition(uiHints));
+    const platform = this.asRecord(runtimeDefinition.platform);
+    const entryUrl = this.firstNonEmptyString(
+      discoveryHints.entryUrl,
+      platform.entryUrl,
+      platform.jumpUrlTemplate,
+      platform.ticketBrokerUrl,
+    );
+    const submitUrl = this.firstNonEmptyString(
+      discoveryHints.submitUrl,
+    );
+    const queryUrl = this.firstNonEmptyString(
+      discoveryHints.queryUrl,
+    );
+
+    return {
+      flowCode: String(template?.processCode || ''),
+      flowName: normalizeProcessName({
+        processName: template?.processName,
+        processCode: template?.processCode,
+      }),
+      ...(entryUrl ? { entryUrl } : {}),
+      ...(submitUrl ? { submitUrl } : {}),
+      ...(queryUrl ? { queryUrl } : {}),
+    };
+  }
+
   private async createAdapterForConnector(connectorId: string): Promise<OAAdapter> {
     const connector = await this.prisma.connector.findUnique({
       where: { id: connectorId },
@@ -595,7 +710,7 @@ export class SyncProcessor {
       where: {
         connectorId,
         status: {
-          in: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
+          in: ['PUBLISHED'],
         },
       },
       orderBy: [
@@ -704,6 +819,25 @@ export class SyncProcessor {
     }
 
     return merged;
+  }
+
+  private asRecord(value: unknown): Record<string, any> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return {};
+    }
+
+    return value as Record<string, any>;
+  }
+
+  private firstNonEmptyString(...values: unknown[]) {
+    for (const value of values) {
+      const normalized = String(value || '').trim();
+      if (normalized) {
+        return normalized;
+      }
+    }
+
+    return '';
   }
 
   private buildReferenceItemId(datasetId: string, remoteItemId?: string, itemKey?: string) {

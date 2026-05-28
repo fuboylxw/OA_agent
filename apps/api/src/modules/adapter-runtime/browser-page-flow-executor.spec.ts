@@ -112,6 +112,65 @@ describe('BrowserPageFlowExecutor', () => {
     ]);
   });
 
+
+  it('propagates only explicit browser business readback evidence for queryStatus', async () => {
+    const runtime = {
+      run: jest.fn().mockResolvedValue({
+        success: true,
+        provider: 'playwright',
+        requestedProvider: 'playwright',
+        sessionId: 'session-status-readback',
+        executedSteps: [],
+        snapshots: [],
+        recoveryAttempts: [],
+        extractedValues: {
+          status: 'draft_saved',
+          businessRecordExists: true,
+          businessRecordId: 'BUSINESS-9001',
+          businessRecordIds: ['BUSINESS-9001'],
+          readbackEvidence: [
+            {
+              source: 'document.text',
+              recordId: 'BUSINESS-9001',
+              text: 'BUSINESS-9001',
+            },
+          ],
+        },
+      }),
+    };
+
+    const executor = new BrowserPageFlowExecutor(runtime as any);
+    const result = await executor.execute({
+      action: 'queryStatus',
+      flow: {
+        processCode: 'generic_apply',
+        processName: 'Generic Apply',
+        actions: {
+          queryStatus: {
+            steps: [],
+          },
+        },
+      } as any,
+      runtime: {
+        executorMode: 'browser',
+        browserProvider: 'playwright',
+      },
+      payload: {
+        submissionId: 'BUSINESS-9001',
+      },
+      ticket: {
+        jumpUrl: 'https://oa.example.com/query',
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.status).toBe('draft_saved');
+    expect(result.businessRecordExists).toBe(true);
+    expect(result.businessRecordId).toBe('BUSINESS-9001');
+    expect(result.submissionId).toBe('BUSINESS-9001');
+    expect(result.businessRecordIds).toEqual(['BUSINESS-9001']);
+  });
+
   it('does not fake submit success when no real submission evidence is available', async () => {
     const runtime = {
       run: jest.fn().mockResolvedValue({

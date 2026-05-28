@@ -1,0 +1,67 @@
+@startuml
+title 对话办理用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 85
+skinparam nodesep 50
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "用户" as User
+actor "统一认证平台" as OAuthProvider
+actor "外部系统" as ExternalSystem
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "对话办理" as UC_ChatWorkflow
+  usecase "识别办理意图" as UC_DetectIntent
+  usecase "匹配办理流程" as UC_MatchProcess
+  usecase "收集表单\n信息" as UC_CollectForm
+  usecase "生成确认\n信息" as UC_GenerateConfirmation
+  usecase "确认并提交\n申请" as UC_Submit
+  usecase "上传办理\n附件" as UC_UploadAttachment
+  usecase "完成委托\n授权" as UC_DelegatedAuth
+  usecase "查询办理\n进度" as UC_QueryStatus
+  usecase "恢复历史\n对话" as UC_RestoreChat
+
+  UC_ChatWorkflow -[hidden]-> UC_DetectIntent
+  UC_DetectIntent -[hidden]-> UC_MatchProcess
+  UC_MatchProcess -[hidden]-> UC_CollectForm
+  UC_CollectForm -[hidden]-> UC_GenerateConfirmation
+  UC_GenerateConfirmation -[hidden]-> UC_Submit
+  UC_CollectForm -[hidden]down-> UC_UploadAttachment
+  UC_UploadAttachment -[hidden]-> UC_DelegatedAuth
+  UC_ChatWorkflow -[hidden]down-> UC_RestoreChat
+  UC_Submit -[hidden]down-> UC_QueryStatus
+}
+
+User --> UC_ChatWorkflow
+
+UC_ChatWorkflow ..> UC_DetectIntent : <<include>>
+UC_ChatWorkflow ..> UC_MatchProcess : <<include>>
+UC_ChatWorkflow ..> UC_CollectForm : <<include>>
+UC_ChatWorkflow ..> UC_GenerateConfirmation : <<include>>
+UC_ChatWorkflow ..> UC_Submit : <<include>>
+
+UC_CollectForm ..> UC_UploadAttachment : <<extend>>
+UC_CollectForm ..> UC_DelegatedAuth : <<extend>>
+UC_ChatWorkflow ..> UC_QueryStatus : <<extend>>
+UC_ChatWorkflow ..> UC_RestoreChat : <<extend>>
+
+OAuthProvider --> UC_DelegatedAuth
+
+ExternalSystem --> UC_Submit
+ExternalSystem --> UC_QueryStatus
+
+@enduml

@@ -24,17 +24,30 @@ export class BootstrapArtifactService {
     content: Record<string, any>;
   }) {
     try {
-      return await this.prisma.bootstrapArtifact.create({
-        data: {
-          bootstrapJobId: input.bootstrapJobId,
-          roundNo: input.roundNo ?? 0,
-          artifactType: input.artifactType,
-          artifactKey: input.artifactKey,
-          producerAgent: input.producerAgent,
-          status: input.status || 'active',
-          confidence: input.confidence,
-          content: this.sharedTools.redactSensitiveData(input.content) as any,
-        },
+      return await this.prisma.$transaction(async (tx) => {
+        await tx.bootstrapArtifact.updateMany({
+          where: {
+            bootstrapJobId: input.bootstrapJobId,
+            artifactKey: input.artifactKey,
+            status: 'active',
+          },
+          data: {
+            status: 'archived',
+          },
+        });
+
+        return tx.bootstrapArtifact.create({
+          data: {
+            bootstrapJobId: input.bootstrapJobId,
+            roundNo: input.roundNo ?? 0,
+            artifactType: input.artifactType,
+            artifactKey: input.artifactKey,
+            producerAgent: input.producerAgent,
+            status: input.status || 'active',
+            confidence: input.confidence,
+            content: this.sharedTools.redactSensitiveData(input.content) as any,
+          },
+        });
       });
     } catch (error) {
       if (this.isMissingBootstrapArtifactsTableError(error)) {

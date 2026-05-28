@@ -7,6 +7,9 @@ import {
 
 export class LocalPageFlowExecutor implements PageFlowExecutor {
   async execute(input: PageFlowExecutionInput): Promise<PageFlowExecutionResult> {
+    input.runtimeObserver?.stage(`local_page_flow_${input.action}_started`, {
+      stepCount: this.getActionDefinition(input.flow, input.action)?.steps?.length || 0,
+    });
     const actionDefinition = this.getActionDefinition(input.flow, input.action);
     const executedSteps = (actionDefinition?.steps || []).map((step, index) =>
       this.toExecutedStep(step, index, input.payload),

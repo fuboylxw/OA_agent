@@ -2,7 +2,9 @@ import * as path from 'path';
 import type { BrowserSnapshotElement, PageTargetDefinition } from '@uniflow/shared-types';
 import { BrowserUploadLocatorInferenceEngine } from '@uniflow/compat-engine';
 import type {
+  BrowserElementReadbackCapture,
   BrowserFieldOutcome,
+  BrowserObservedFieldState,
   BrowserPageCapture,
   BrowserSessionRecord,
   BrowserTabRecord,
@@ -23,7 +25,17 @@ interface PlaywrightLocatorScope {
 
 interface UploadLocatorMatch {
   locator: any;
+  scope?: any;
   requestFieldName?: string;
+  actualFieldKey?: string;
+  actualFieldLabel?: string;
+  actualFieldId?: string;
+  actualFieldName?: string;
+  actualFieldSelector?: string;
+  actualControlRole?: string;
+  actualControlType?: string;
+  actualComponentType?: string;
+  postSetInputFiles?: ((inputFiles: any[]) => Promise<void>) | undefined;
 }
 
 interface UploadLocatorCandidateMatch extends UploadLocatorMatch {
@@ -35,6 +47,10 @@ interface UploadLocatorCandidateMatch extends UploadLocatorMatch {
   directMeta?: string;
   nearbyText?: string;
   fileInputCountInScope?: number;
+}
+
+interface UploadTriggerMatch extends UploadLocatorMatch {
+  scopeDescription: string;
 }
 
 type LocatorIntent = 'generic' | 'editable' | 'selectable' | 'toggle';
@@ -165,6 +181,32 @@ const CAPTURE_PAGE_SCRIPT = String.raw`
       }
       return text.length > 180 ? text.slice(0, 180) : text;
     };
+
+    const tag = node.tagName.toLowerCase();
+    const role = String(node.getAttribute('role') || '').toLowerCase();
+    const inputType = tag === 'input'
+      ? String(node.getAttribute('type') || node.type || '').toLowerCase()
+      : '';
+    const isActionElement = tag === 'button'
+      || tag === 'a'
+      || role === 'button'
+      || role === 'link'
+      || (tag === 'input' && ['button', 'submit', 'reset'].includes(inputType));
+    if (isActionElement) {
+      const directText = normalizeLabel(
+        ('value' in node && typeof node.value === 'string' ? node.value : '')
+        || node.getAttribute('aria-label')
+        || node.getAttribute('title')
+        || Array.from(node.childNodes || [])
+          .filter((child) => child && child.nodeType === Node.TEXT_NODE)
+          .map((child) => child.textContent || '')
+          .join(' ')
+        || node.textContent,
+      );
+      if (directText) {
+        return directText;
+      }
+    }
 
     const explicit = node.id
       ? document.querySelector('label[for="' + node.id + '"]')
@@ -407,6 +449,575 @@ const CAPTURE_PAGE_SCRIPT = String.raw`
 })()
 `;
 
+const OBSERVED_FIELD_CONTROL_LOCATOR_SCRIPT = String.raw`
+const hints = Array.isArray(input?.hints) ? input.hints : [];
+const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+const compact = (value) => normalize(value)
+  .toLowerCase()
+  .replace(/[:：*＊()（）]/g, '')
+  .replace(/请勾选|请选择|请填写/g, '')
+  .replace(/日期|时间/g, '');
+const isElementNode = (node) => Boolean(node)
+  && typeof node === 'object'
+  && Number(node.nodeType) === 1
+  && typeof node.tagName === 'string';
+const isVisible = (node) => {
+  if (!isElementNode(node)) {
+    return false;
+  }
+  const style = window.getComputedStyle(node);
+  if (
+    style.display === 'none'
+    || style.visibility === 'hidden'
+    || style.visibility === 'collapse'
+    || style.opacity === '0'
+  ) {
+    return false;
+  }
+  const rect = node.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+};
+const cssEscape = (value) => {
+  const raw = String(value || '');
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(raw);
+  }
+  return raw.replace(/[^A-Za-z0-9_-]/g, '\\$&');
+};
+const cssPath = (node) => {
+  if (!isElementNode(node)) {
+    return '';
+  }
+  if (node.id) {
+    return '#' + cssEscape(node.id);
+  }
+  const parts = [];
+  let current = node;
+  while (current && parts.length < 7) {
+    let selector = String(current.tagName || '').toLowerCase();
+    const classes = String(current.getAttribute?.('class') || '')
+      .split(/\s+/g)
+      .filter((item) => /^[A-Za-z0-9_-]+$/.test(item))
+      .slice(0, 2);
+    if (classes.length > 0) {
+      selector += '.' + classes.map(cssEscape).join('.');
+    } else if (current.parentElement) {
+      const siblings = Array.from(current.parentElement.children).filter((item) => item.tagName === current.tagName);
+      selector += ':nth-of-type(' + (siblings.indexOf(current) + 1) + ')';
+    }
+    parts.unshift(selector);
+    current = current.parentElement;
+  }
+  return parts.join(' > ');
+};
+const hintSet = Array.from(new Set(hints.map((hint) => compact(hint)).filter(Boolean)));
+const matchesHint = (text) => {
+  const value = compact(text);
+  return Boolean(value) && hintSet.some((hint) => value === hint || value.includes(hint) || hint.includes(value));
+};
+const controlSelector = [
+  'input:not([type="hidden"])',
+  'textarea',
+  'select',
+  '[contenteditable="true"]',
+  '[role="textbox"]',
+  '[role="combobox"]',
+  '[role="listbox"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[aria-checked]',
+  '[aria-haspopup="listbox"]',
+  '[class*="field-content"]',
+  '[class*="input"]',
+  '[class*="text"]',
+  '[class*="select"]',
+  '[class*="picker"]',
+  '[class*="people"]',
+  '[class*="dept"]',
+  '[class*="date"]',
+  '[class*="radio"]',
+  '[class*="checkbox"]',
+].join(', ');
+const labelNodes = Array.from(document.querySelectorAll('label, span, div, td, th, pre, font, strong, b, p, li, dt, dd, section'))
+  .filter((node) => isVisible(node))
+  .filter((node) => {
+    const text = normalize(node.textContent);
+    return text && text.length <= 220 && matchesHint(text);
+  });
+const selectors = [];
+const weightedSelectors = [];
+for (const labelNode of labelNodes) {
+  const labelCell = labelNode.closest('td, th');
+  const row = labelNode.closest('tr');
+  const pushControl = (control, score) => {
+    if (!control || !isVisible(control)) {
+      return;
+    }
+    const selector = cssPath(control);
+    if (!selector) {
+      return;
+    }
+    selectors.push(selector);
+    weightedSelectors.push({ selector, score: Number(score || 0) });
+  };
+  if (labelCell?.nextElementSibling) {
+    const adjacentControls = Array.from(labelCell.nextElementSibling.querySelectorAll(controlSelector))
+      .filter((node) => isVisible(node));
+    for (const control of adjacentControls) {
+      pushControl(control, 1000);
+    }
+  }
+  if (labelCell?.nextElementSibling?.nextElementSibling) {
+    const nearbyControls = Array.from(labelCell.nextElementSibling.nextElementSibling.querySelectorAll(controlSelector))
+      .filter((node) => isVisible(node));
+    for (const control of nearbyControls) {
+      pushControl(control, 700);
+    }
+  }
+  if (row) {
+    const cells = Array.from(row.querySelectorAll('td, th'));
+    const labelIndex = labelCell ? cells.indexOf(labelCell) : -1;
+    for (let index = 0; index < cells.length; index += 1) {
+      if (index <= labelIndex) {
+        continue;
+      }
+      const distance = labelIndex >= 0 ? index - labelIndex : 9;
+      if (distance > 2) {
+        continue;
+      }
+      const cell = cells[index];
+      const rowControls = Array.from(cell.querySelectorAll(controlSelector))
+        .filter((node) => isVisible(node));
+      for (const control of rowControls) {
+        pushControl(control, 900 - (distance * 120));
+      }
+    }
+  }
+  const roots = [
+    labelNode.closest('tr'),
+    labelNode.closest('td, th'),
+    labelNode.parentElement,
+    labelNode.nextElementSibling,
+    labelNode.previousElementSibling,
+    document.body,
+  ].filter(Boolean);
+  for (const root of roots) {
+    const controls = Array.from(root.querySelectorAll(controlSelector))
+      .filter((node) => isVisible(node));
+    for (const control of controls) {
+      pushControl(control, root === row ? 200 : root === labelCell ? 300 : 100);
+    }
+  }
+}
+if (weightedSelectors.length > 0) {
+  weightedSelectors.sort((left, right) => right.score - left.score);
+  return weightedSelectors[0]?.selector || null;
+}
+return Array.from(new Set(selectors)).slice(0, 20)[0] || null;
+`;
+
+const OBSERVED_UPLOAD_TRIGGER_LOCATOR_SCRIPT = String.raw`
+const hints = Array.isArray(input?.hints) ? input.hints : [];
+const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+const compact = (value) => normalize(value)
+  .toLowerCase()
+  .replace(/[:：*＊()（）]/g, '')
+  .replace(/请上传|请添加|请填写|请勾选|请选择/g, '');
+const isElementNode = (node) => Boolean(node)
+  && typeof node === 'object'
+  && Number(node.nodeType) === 1
+  && typeof node.tagName === 'string';
+const isVisible = (node) => {
+  if (!isElementNode(node)) {
+    return false;
+  }
+  const style = window.getComputedStyle(node);
+  if (
+    style.display === 'none'
+    || style.visibility === 'hidden'
+    || style.visibility === 'collapse'
+    || style.opacity === '0'
+  ) {
+    return false;
+  }
+  const rect = node.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+};
+const cssEscape = (value) => {
+  const raw = String(value || '');
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(raw);
+  }
+  return raw.replace(/[^A-Za-z0-9_-]/g, '\\$&');
+};
+const cssPath = (node) => {
+  if (!isElementNode(node)) {
+    return '';
+  }
+  if (node.id) {
+    return '#' + cssEscape(node.id);
+  }
+  const parts = [];
+  let current = node;
+  while (current && parts.length < 7) {
+    let selector = String(current.tagName || '').toLowerCase();
+    const classes = String(current.getAttribute?.('class') || '')
+      .split(/\s+/g)
+      .filter((item) => /^[A-Za-z0-9_-]+$/.test(item))
+      .slice(0, 2);
+    if (classes.length > 0) {
+      selector += '.' + classes.map(cssEscape).join('.');
+    } else if (current.parentElement) {
+      const siblings = Array.from(current.parentElement.children).filter((item) => item.tagName === current.tagName);
+      selector += ':nth-of-type(' + (siblings.indexOf(current) + 1) + ')';
+    }
+    parts.unshift(selector);
+    current = current.parentElement;
+  }
+  return parts.join(' > ');
+};
+const hintSet = Array.from(new Set(hints.map((hint) => compact(hint)).filter(Boolean)));
+const matchesHint = (text) => {
+  const value = compact(text);
+  return Boolean(value) && hintSet.some((hint) => value === hint || value.includes(hint) || hint.includes(value));
+};
+const uploadishSelector = [
+  'input[type="file"]',
+  'button',
+  'a',
+  '[role="button"]',
+  '[class*="attach"]',
+  '[class*="upload"]',
+  '[class*="file"]',
+  '[class*="picker"]',
+  '[class*="field-content"]',
+  '[class*="field-content-wrapper"]',
+].join(', ');
+const labelNodes = Array.from(document.querySelectorAll('label, span, div, td, th, pre, font, strong, b, p, li, dt, dd, section'))
+  .filter((node) => isVisible(node))
+  .filter((node) => {
+    const text = normalize(node.textContent);
+    return text && text.length <= 240 && matchesHint(text);
+  });
+let best = null;
+const consider = (node, score) => {
+  if (!isElementNode(node) || !isVisible(node)) {
+    return;
+  }
+  const selector = cssPath(node);
+  if (!selector) {
+    return;
+  }
+  const tagName = String(node.tagName || '').toLowerCase();
+  const type = String(node.getAttribute?.('type') || '').toLowerCase();
+  const classBlob = [
+    node.getAttribute?.('class'),
+    node.getAttribute?.('id'),
+    node.getAttribute?.('name'),
+    node.getAttribute?.('title'),
+    node.getAttribute?.('aria-label'),
+    node.textContent,
+  ].filter(Boolean).join(' ').toLowerCase();
+  let total = Number(score || 0);
+  if (tagName === 'input' && type === 'file') total += 1500;
+  if (/attach|upload|file|附件|上传|文件|材料/.test(classBlob)) total += 900;
+  if (/picker/.test(classBlob)) total += 700;
+  if (/field-content/.test(classBlob)) total += 400;
+  if (tagName === 'button' || tagName === 'a' || node.getAttribute?.('role') === 'button') total += 200;
+  if (/download|delete|remove|下载|删除/.test(classBlob)) total -= 1200;
+  if (!best || total > best.score) {
+    best = { selector, score: total };
+  }
+};
+for (const labelNode of labelNodes) {
+  const row = labelNode.closest('tr');
+  const cell = labelNode.closest('td, th');
+  const roots = [
+    cell?.nextElementSibling,
+    row,
+    labelNode.parentElement,
+    labelNode.nextElementSibling,
+    labelNode.closest('section'),
+    labelNode.closest('td, th'),
+  ].filter(Boolean);
+  for (const root of roots) {
+    const controls = Array.from(root.querySelectorAll(uploadishSelector)).filter((node) => isVisible(node));
+    for (const control of controls) {
+      const rootScore = root === cell?.nextElementSibling ? 1100 : root === row ? 950 : 700;
+      consider(control, rootScore);
+    }
+  }
+}
+return best?.selector || null;
+`;
+
+const UPLOAD_DIALOG_PRIMARY_ACTION_LOCATOR_SCRIPT = String.raw`
+const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+const isElementNode = (node) => Boolean(node)
+  && typeof node === 'object'
+  && Number(node.nodeType) === 1
+  && typeof node.tagName === 'string';
+const isVisible = (node) => {
+  if (!isElementNode(node)) {
+    return false;
+  }
+  const style = window.getComputedStyle(node);
+  if (
+    style.display === 'none'
+    || style.visibility === 'hidden'
+    || style.visibility === 'collapse'
+    || style.opacity === '0'
+  ) {
+    return false;
+  }
+  const rect = node.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+};
+const isDisabled = (node) => Boolean(
+  node.getAttribute?.('disabled') !== null
+  || node.getAttribute?.('aria-disabled') === 'true'
+);
+const cssEscape = (value) => {
+  const raw = String(value || '');
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(raw);
+  }
+  return raw.replace(/[^A-Za-z0-9_-]/g, '\\$&');
+};
+const cssPath = (node) => {
+  if (!isElementNode(node)) {
+    return '';
+  }
+  if (node.id) {
+    return '#' + cssEscape(node.id);
+  }
+  const parts = [];
+  let current = node;
+  while (current && parts.length < 7) {
+    let selector = String(current.tagName || '').toLowerCase();
+    const classes = String(current.getAttribute?.('class') || '')
+      .split(/\s+/g)
+      .filter((item) => /^[A-Za-z0-9_-]+$/.test(item))
+      .slice(0, 2);
+    if (classes.length > 0) {
+      selector += '.' + classes.map(cssEscape).join('.');
+    } else if (current.parentElement) {
+      const siblings = Array.from(current.parentElement.children).filter((item) => item.tagName === current.tagName);
+      selector += ':nth-of-type(' + (siblings.indexOf(current) + 1) + ')';
+    }
+    parts.unshift(selector);
+    current = current.parentElement;
+  }
+  return parts.join(' > ');
+};
+const candidates = Array.from(document.querySelectorAll('button, a, input[type="button"], input[type="submit"], [role="button"], span, div'))
+  .filter((node) => isVisible(node) && !isDisabled(node));
+let best = null;
+for (const node of candidates) {
+  const blob = normalize([
+    node.textContent,
+    node.getAttribute?.('value'),
+    node.getAttribute?.('title'),
+    node.getAttribute?.('aria-label'),
+    node.getAttribute?.('class'),
+    node.getAttribute?.('id'),
+  ].filter(Boolean).join(' ')).toLowerCase();
+  if (!blob) {
+    continue;
+  }
+  let score = 0;
+  if (/确定|上传|保存|完成|继续|提交|ok|confirm|upload|save|done|submit|apply/.test(blob)) score += 1200;
+  if (/primary|emphasize|submit|ok|confirm/.test(blob)) score += 500;
+  if (/取消|关闭|返回|删除|移除|帮助|cancel|close|back|delete|remove|help/.test(blob)) score -= 1400;
+  if (String(node.tagName || '').toLowerCase() === 'button') score += 100;
+  if (!best || score > best.score) {
+    best = { selector: cssPath(node), score };
+  }
+}
+return best && best.score > 0 ? best.selector : null;
+`;
+
+const UPLOAD_DIALOG_SCOPE_SUMMARY_SCRIPT = String.raw`
+const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+const bodyText = normalize(document.body?.innerText || '');
+const title = normalize(document.title || '');
+const dialogText = normalize(
+  Array.from(document.querySelectorAll('dialog, [role="dialog"], .layui-layer, .ant-modal-root, .el-dialog'))
+    .map((node) => node.textContent || '')
+    .join(' '),
+);
+const combined = [title, bodyText, dialogText].filter(Boolean).join(' ').toLowerCase();
+return {
+  title,
+  bodyPreview: bodyText.slice(0, 600),
+  hasUploadSemantics: /上传|附件|文件|添加|确定|选择|upload|attach|file|confirm|select/i.test(combined),
+};
+`;
+
+const POPUP_VISIBLE_CHOICE_LOCATOR_SCRIPT = String.raw`
+const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+const compact = (value) => normalize(value)
+  .toLowerCase()
+  .replace(/[:：*＊()（）]/g, '')
+  .replace(/请勾选|请选择|请填写/g, '')
+  .replace(/日期|时间/g, '');
+const isElementNode = (node) => Boolean(node)
+  && typeof node === 'object'
+  && Number(node.nodeType) === 1
+  && typeof node.tagName === 'string';
+const isVisible = (node) => {
+  if (!isElementNode(node)) {
+    return false;
+  }
+  const style = window.getComputedStyle(node);
+  if (
+    style.display === 'none'
+    || style.visibility === 'hidden'
+    || style.visibility === 'collapse'
+    || style.opacity === '0'
+  ) {
+    return false;
+  }
+  const rect = node.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+};
+const isDisabled = (node) => Boolean(node?.disabled)
+  || String(node?.getAttribute?.('aria-disabled') || '').toLowerCase() === 'true';
+const textOf = (node) => normalize(node?.textContent || '');
+const cssEscape = (value) => {
+  const raw = String(value || '');
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(raw);
+  }
+  return raw.replace(/[^A-Za-z0-9_-]/g, '\\$&');
+};
+const cssPath = (node) => {
+  if (!isElementNode(node)) {
+    return null;
+  }
+  if (node.id) {
+    return '#' + cssEscape(node.id);
+  }
+  const parts = [];
+  let current = node;
+  while (current && parts.length < 8) {
+    let selector = String(current.tagName || '').toLowerCase();
+    const classes = String(current.getAttribute?.('class') || '')
+      .split(/\s+/g)
+      .filter((item) => /^[A-Za-z0-9_-]+$/.test(item))
+      .slice(0, 2);
+    if (classes.length > 0) {
+      selector += '.' + classes.map(cssEscape).join('.');
+      if (current.parentElement) {
+        const sameClassSiblings = Array.from(current.parentElement.children)
+          .filter((item) => item.tagName === current.tagName)
+          .filter((item) => {
+            const itemClasses = String(item.getAttribute?.('class') || '')
+              .split(/\s+/g)
+              .filter(Boolean)
+              .slice(0, 2)
+              .join(' ');
+            return itemClasses === classes.join(' ');
+          });
+        if (sameClassSiblings.length > 1) {
+          selector += ':nth-of-type(' + (sameClassSiblings.indexOf(current) + 1) + ')';
+        }
+      }
+    } else if (current.parentElement) {
+      const siblings = Array.from(current.parentElement.children).filter((item) => item.tagName === current.tagName);
+      selector += ':nth-of-type(' + (siblings.indexOf(current) + 1) + ')';
+    }
+    parts.unshift(selector);
+    current = current.parentElement;
+  }
+  return parts.join(' > ');
+};
+const repeatedItemInfo = (node) => {
+  if (!isElementNode(node)) {
+    return { repeated: false, popupLike: false, childCount: 0 };
+  }
+  const parent = node.parentElement;
+  if (!parent) {
+    return { repeated: false, popupLike: false, childCount: 0 };
+  }
+  const visibleChildren = Array.from(parent.children || []).filter((child) => isElementNode(child) && isVisible(child));
+  if (visibleChildren.length < 2 || visibleChildren.length > 20) {
+    return { repeated: false, popupLike: false, childCount: visibleChildren.length };
+  }
+  const sameTagSiblings = visibleChildren.filter((child) => String(child.tagName || '') === String(node.tagName || ''));
+  const shortTextSiblings = visibleChildren.filter((child) => {
+    const text = textOf(child);
+    return text.length > 0 && text.length <= 40;
+  });
+  const style = window.getComputedStyle(parent);
+  const popupLike = parent.parentElement === document.body
+    || ['absolute', 'fixed', 'sticky'].includes(style.position)
+    || Number.parseInt(style.zIndex || '0', 10) > 1;
+  return {
+    repeated: sameTagSiblings.length >= 2 && shortTextSiblings.length >= 2,
+    popupLike,
+    childCount: visibleChildren.length,
+  };
+};
+const resolveClickable = (node) => {
+  if (!isElementNode(node)) {
+    return null;
+  }
+  let current = node;
+  let depth = 0;
+  while (current && depth < 4) {
+    const repeated = repeatedItemInfo(current);
+    if (repeated.repeated && isVisible(current) && !isDisabled(current)) {
+      return current;
+    }
+    current = current.parentElement;
+    depth += 1;
+  }
+  return isVisible(node) && !isDisabled(node) ? node : null;
+};
+const values = Array.isArray(input?.values) ? input.values : [];
+const desiredSet = Array.from(new Set(values.map((value) => compact(value)).filter(Boolean)));
+if (desiredSet.length === 0) {
+  return null;
+}
+const candidates = Array.from(document.querySelectorAll('div, span, li, dd, dt, label, button, a, p'))
+  .filter((node) => isVisible(node) && !isDisabled(node))
+  .map((node) => ({
+    node,
+    text: textOf(node),
+    compactText: compact(textOf(node)),
+  }))
+  .filter((entry) => entry.text && entry.text.length <= 80);
+const selectors = [];
+for (const desired of desiredSet) {
+  const best = candidates
+    .filter((entry) => entry.compactText === desired)
+    .map((entry) => {
+      const clickable = resolveClickable(entry.node);
+      const repeated = repeatedItemInfo(clickable || entry.node);
+      let score = 100;
+      if (repeated.repeated) {
+        score += repeated.popupLike ? 120 : 40;
+      }
+      if ((clickable || entry.node).parentElement === document.body) {
+        score += 60;
+      }
+      return {
+        clickable,
+        score,
+      };
+    })
+    .filter((entry) => entry.clickable)
+    .sort((left, right) => right.score - left.score)[0];
+  const selector = best?.clickable ? cssPath(best.clickable) : null;
+  if (!selector) {
+    return null;
+  }
+  selectors.push(selector);
+}
+return selectors.length === desiredSet.length ? selectors : null;
+`;
+
 export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
   readonly provider = 'playwright';
   private readonly sessions = new Map<string, PlaywrightSessionState>();
@@ -469,9 +1080,10 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     await this.syncPageState(state, tab, timeoutMs);
   }
 
-  async navigate(session: BrowserSessionRecord, tab: BrowserTabRecord, url: string) {
+  async navigate(session: BrowserSessionRecord, tab: BrowserTabRecord, url: string, timeoutMs?: number) {
     const state = await this.ensureSession(session);
-    await state.page.goto(url, { waitUntil: 'domcontentloaded' });
+    const timeout = this.resolveOperationTimeoutMs(timeoutMs);
+    await state.page.goto(url, { waitUntil: 'domcontentloaded', timeout });
     await this.syncPageState(state, tab, undefined, true);
     tab.pageVersion += 1;
   }
@@ -482,10 +1094,12 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     element: BrowserSnapshotElement | undefined,
     value: any,
   ): Promise<BrowserFieldOutcome> {
-    const locator = await this.resolveLocator(session, element, 'editable');
+    const locator = await this.resolveLocatorForInput(session, element);
     const descriptor = await this.describeLocatorControl(locator);
+    const previousValue = await this.readLocatorValue(locator);
+    const fieldMetadata = await this.readLocatorFieldMetadata(locator);
     if (!this.descriptorSupportsIntent(descriptor, 'editable')) {
-      const fieldOutcome = this.buildNonEditableFieldOutcome(descriptor);
+      const fieldOutcome = this.buildNonEditableFieldOutcome(descriptor, element, previousValue, fieldMetadata);
       this.recordFieldOutcome(tab, element, fieldOutcome);
       return fieldOutcome;
     }
@@ -498,9 +1112,58 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
       state: 'filled',
       controlRole: descriptor?.role || undefined,
       controlType: descriptor?.type || descriptor?.tagName || undefined,
+      actualControlRole: fieldMetadata.actualControlRole || descriptor?.role || undefined,
+      actualControlType: fieldMetadata.actualComponentType || fieldMetadata.actualControlType || descriptor?.componentType || descriptor?.type || descriptor?.tagName || undefined,
+      actualComponentType: fieldMetadata.actualComponentType || undefined,
+      actualFieldKey: fieldMetadata.actualFieldKey || undefined,
+      actualFieldLabel: fieldMetadata.actualFieldLabel || undefined,
+      actualFieldId: fieldMetadata.actualFieldId || undefined,
+      actualFieldName: fieldMetadata.actualFieldName || undefined,
+      actualFieldSelector: fieldMetadata.actualFieldSelector || element?.selector || undefined,
+      ...this.buildFieldIdentityOutcome(element, previousValue),
     };
     this.recordFieldOutcome(tab, element, fieldOutcome);
     return fieldOutcome;
+  }
+
+  private async resolveLocatorForInput(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+  ) {
+    try {
+      return await this.resolveLocator(session, element, 'editable');
+    } catch (error: any) {
+      if (!this.isLocatorBuildFailure(error)) {
+        throw error;
+      }
+      const fallback = await this.resolveObservedFieldControlLocator(session, element);
+      if (fallback) {
+        return fallback;
+      }
+      throw error;
+    }
+  }
+
+  private async resolveLocatorForSelection(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+    intent: LocatorIntent,
+  ) {
+    try {
+      return await this.resolveLocator(session, element, intent);
+    } catch (error: any) {
+      if (!this.isLocatorBuildFailure(error)) {
+        throw error;
+      }
+      const fallback = await this.resolveObservedFieldControlLocator(session, element);
+      if (fallback) {
+        const supportsIntent = await this.locatorSupportsIntent(fallback, intent);
+        if (supportsIntent) {
+          return fallback;
+        }
+      }
+      throw error;
+    }
   }
 
   async select(
@@ -521,7 +1184,13 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
         if (element?.fieldKey) {
           tab.formValues[element.fieldKey] = value;
         }
-        const fieldOutcome: BrowserFieldOutcome = { state: 'choice_selected' };
+        const fieldOutcome: BrowserFieldOutcome = {
+          state: 'choice_selected',
+          actualControlRole: undefined,
+          actualControlType: undefined,
+          actualFieldSelector: element?.selector || undefined,
+          ...this.buildFieldIdentityOutcome(element),
+        };
         this.recordFieldOutcome(tab, element, fieldOutcome);
         return fieldOutcome;
       }
@@ -538,7 +1207,13 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
         if (element?.fieldKey) {
           tab.formValues[element.fieldKey] = value;
         }
-        const fieldOutcome: BrowserFieldOutcome = { state: 'choice_selected' };
+        const fieldOutcome: BrowserFieldOutcome = {
+          state: 'choice_selected',
+          actualControlRole: undefined,
+          actualControlType: undefined,
+          actualFieldSelector: element?.selector || undefined,
+          ...this.buildFieldIdentityOutcome(element),
+        };
         this.recordFieldOutcome(tab, element, fieldOutcome);
         return fieldOutcome;
       }
@@ -553,7 +1228,13 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
         if (element?.fieldKey) {
           tab.formValues[element.fieldKey] = value;
         }
-        const fieldOutcome: BrowserFieldOutcome = { state: 'choice_selected' };
+        const fieldOutcome: BrowserFieldOutcome = {
+          state: 'choice_selected',
+          actualControlRole: undefined,
+          actualControlType: undefined,
+          actualFieldSelector: element?.selector || undefined,
+          ...this.buildFieldIdentityOutcome(element),
+        };
         this.recordFieldOutcome(tab, element, fieldOutcome);
         return fieldOutcome;
       }
@@ -562,17 +1243,29 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     const intent = element?.role === 'checkbox' || element?.role === 'radio'
       ? 'toggle'
       : 'selectable';
-    const locator = await this.resolveLocator(session, element, intent);
+    const locator = await this.resolveLocatorForSelection(session, element, intent);
     if (desiredChoices.length > 0) {
       const selectedInsideResolvedContainer = await this.trySelectChoiceOptionsWithinResolvedContainer(
         locator,
         desiredChoices,
       );
       if (selectedInsideResolvedContainer) {
+        const fieldMetadata = await this.readLocatorFieldMetadata(locator);
         if (element?.fieldKey) {
           tab.formValues[element.fieldKey] = value;
         }
-        const fieldOutcome: BrowserFieldOutcome = { state: 'choice_selected' };
+        const fieldOutcome: BrowserFieldOutcome = {
+          state: 'choice_selected',
+          actualControlRole: fieldMetadata.actualControlRole || undefined,
+          actualControlType: fieldMetadata.actualComponentType || fieldMetadata.actualControlType || undefined,
+          actualComponentType: fieldMetadata.actualComponentType || undefined,
+          actualFieldKey: fieldMetadata.actualFieldKey || undefined,
+          actualFieldLabel: fieldMetadata.actualFieldLabel || undefined,
+          actualFieldId: fieldMetadata.actualFieldId || undefined,
+          actualFieldName: fieldMetadata.actualFieldName || undefined,
+          actualFieldSelector: fieldMetadata.actualFieldSelector || element?.selector || undefined,
+          ...this.buildFieldIdentityOutcome(element),
+        };
         this.recordFieldOutcome(tab, element, fieldOutcome);
         return fieldOutcome;
       }
@@ -580,16 +1273,26 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     if (intent === 'toggle') {
       await this.selectToggleWithFallback(locator, value);
     } else {
-      await this.selectOptionWithFallback(locator, String(value ?? ''));
+      await this.selectOptionWithFallback(session, element, locator, String(value ?? ''));
     }
     if (element?.fieldKey) {
       tab.formValues[element.fieldKey] = value;
     }
     const descriptor = await this.describeLocatorControl(locator);
+    const fieldMetadata = await this.readLocatorFieldMetadata(locator);
     const fieldOutcome: BrowserFieldOutcome = {
       state: 'choice_selected',
       controlRole: descriptor?.role || undefined,
       controlType: descriptor?.type || descriptor?.tagName || undefined,
+      actualControlRole: fieldMetadata.actualControlRole || descriptor?.role || undefined,
+      actualControlType: fieldMetadata.actualComponentType || fieldMetadata.actualControlType || descriptor?.componentType || descriptor?.type || descriptor?.tagName || undefined,
+      actualComponentType: fieldMetadata.actualComponentType || undefined,
+      actualFieldKey: fieldMetadata.actualFieldKey || undefined,
+      actualFieldLabel: fieldMetadata.actualFieldLabel || undefined,
+      actualFieldId: fieldMetadata.actualFieldId || undefined,
+      actualFieldName: fieldMetadata.actualFieldName || undefined,
+      actualFieldSelector: fieldMetadata.actualFieldSelector || element?.selector || undefined,
+      ...this.buildFieldIdentityOutcome(element),
     };
     this.recordFieldOutcome(tab, element, fieldOutcome);
     return fieldOutcome;
@@ -625,6 +1328,9 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     const locator = uploadTarget.locator;
     const inputFiles = this.normalizeInputFiles(value);
     await locator.setInputFiles(inputFiles);
+    if (uploadTarget.postSetInputFiles) {
+      await uploadTarget.postSetInputFiles(inputFiles);
+    }
     if (element?.fieldKey && uploadTarget.requestFieldName) {
       const attachmentFieldMap = (tab.extractedValues.attachmentFieldMap
         && typeof tab.extractedValues.attachmentFieldMap === 'object')
@@ -639,7 +1345,18 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
         filename: typeof file === 'string' ? path.basename(file) : file.name,
       });
     }
-    const fieldOutcome: BrowserFieldOutcome = { state: 'upload_attached' };
+    const fieldOutcome: BrowserFieldOutcome = {
+      state: 'upload_attached',
+      actualFieldKey: uploadTarget.actualFieldKey || element?.fieldKey || undefined,
+      actualFieldLabel: uploadTarget.actualFieldLabel || element?.label || element?.text || undefined,
+      actualFieldId: uploadTarget.actualFieldId || undefined,
+      actualFieldName: uploadTarget.actualFieldName || undefined,
+      actualFieldSelector: uploadTarget.actualFieldSelector || element?.selector || undefined,
+      actualControlRole: uploadTarget.actualControlRole || undefined,
+      actualControlType: uploadTarget.actualControlType || undefined,
+      actualComponentType: uploadTarget.actualComponentType || undefined,
+      ...this.buildFieldIdentityOutcome(element),
+    };
     this.recordFieldOutcome(tab, element, fieldOutcome);
     return fieldOutcome;
   }
@@ -649,18 +1366,69 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     const value = await locator.evaluate((node: Element) => {
       const tagName = node.tagName.toLowerCase();
       const readAttr = (name: string) => node.getAttribute(name) || '';
+      const normalize = (raw: unknown) => String(raw || '').replace(/\s+/g, ' ').trim();
+      const readSelectedText = (root: Element | null) => {
+        if (!root || typeof (root as any).querySelectorAll !== 'function') {
+          return '';
+        }
+        const selectedNodes = Array.from((root as any).querySelectorAll(
+          '[aria-selected="true"], [aria-checked="true"], [aria-checked="mixed"], option:checked, input[type="radio"]:checked, input[type="checkbox"]:checked, .is-selected, .selected, .checked, .is-checked, .active',
+        ));
+        const texts = selectedNodes
+          .map((candidate: any) => normalize(
+            candidate?.textContent
+            || candidate?.getAttribute?.('aria-label')
+            || candidate?.getAttribute?.('title')
+            || candidate?.value
+            || '',
+          ))
+          .filter(Boolean);
+        return Array.from(new Set(texts)).join(', ');
+      };
 
       if (tagName === 'meta') {
         return readAttr('content');
       }
 
-      if (tagName === 'input' || tagName === 'textarea' || tagName === 'select') {
-        const htmlNode = node as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+      if (tagName === 'input') {
+        const htmlNode = node as HTMLInputElement;
+        const type = String(htmlNode.type || readAttr('type') || '').toLowerCase();
+        if (type === 'checkbox' || type === 'radio') {
+          return htmlNode.checked
+            ? (htmlNode.value || readAttr('value') || 'checked')
+            : '';
+        }
         return htmlNode.value
           || readAttr('value')
           || readAttr('content')
           || node.textContent
           || '';
+      }
+
+      if (tagName === 'select') {
+        const htmlNode = node as HTMLSelectElement;
+        return Array.from(htmlNode.selectedOptions || [])
+          .map((option) => option.textContent || option.value || '')
+          .filter(Boolean)
+          .join(', ')
+          || htmlNode.value
+          || readAttr('value')
+          || node.textContent
+          || '';
+      }
+
+      if (tagName === 'textarea') {
+        const htmlNode = node as HTMLTextAreaElement;
+        return htmlNode.value
+          || readAttr('value')
+          || readAttr('content')
+          || node.textContent
+          || '';
+      }
+
+      const selectedText = readSelectedText(node);
+      if (selectedText) {
+        return selectedText;
       }
 
       return readAttr('value')
@@ -674,6 +1442,77 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
       tab.extractedValues[element.fieldKey] = value;
     }
     return value;
+  }
+
+  async observeFieldState(
+    session: BrowserSessionRecord,
+    _tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+  ): Promise<BrowserObservedFieldState | undefined> {
+    const locator = await this.resolveLocatorForReadback(session, element);
+    if (!locator || typeof locator.evaluate !== 'function') {
+      return undefined;
+    }
+
+    const observed = await this.observeLocatorFieldState(locator).catch(() => undefined);
+    if (!observed) {
+      return undefined;
+    }
+
+    return {
+      kind: ['value', 'choice', 'toggle', 'hidden_value', 'text', 'unknown'].includes(String(observed.kind || ''))
+        ? observed.kind as BrowserObservedFieldState['kind']
+        : 'unknown',
+      value: String(observed.value || '').trim(),
+      values: Array.isArray(observed.values)
+        ? observed.values.map((item) => String(item || '').trim()).filter(Boolean)
+        : [],
+      checked: typeof observed.checked === 'boolean' ? observed.checked : undefined,
+      ariaChecked: typeof observed.ariaChecked === 'string'
+        ? observed.ariaChecked
+        : null,
+      selectedTexts: Array.isArray(observed.selectedTexts)
+        ? observed.selectedTexts.map((item) => String(item || '').trim()).filter(Boolean)
+        : [],
+      selectedValues: Array.isArray(observed.selectedValues)
+        ? observed.selectedValues.map((item) => String(item || '').trim()).filter(Boolean)
+        : [],
+      hiddenValues: Array.isArray(observed.hiddenValues)
+        ? observed.hiddenValues.map((item) => String(item || '').trim()).filter(Boolean)
+        : [],
+      // protocol hints are derived in the caller from field outcome metadata
+    };
+  }
+
+  async captureElementScreenshot(
+    session: BrowserSessionRecord,
+    tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+  ): Promise<BrowserElementReadbackCapture | undefined> {
+    const locator = await this.resolveLocatorForReadback(session, element).catch(() => undefined);
+    if (!locator || typeof locator.screenshot !== 'function') {
+      return undefined;
+    }
+
+    const outputDir = path.join(process.cwd(), 'tmp', 'browser-runtime', 'field-readback-ocr');
+    await require('fs').promises.mkdir(outputDir, { recursive: true });
+    const screenshotCount = Number(tab.artifacts.readbackScreenshotCount || 0) + 1;
+    tab.artifacts.readbackScreenshotCount = screenshotCount;
+    const filePath = path.join(
+      outputDir,
+      `${session.sessionId}-${tab.pageVersion}-field-readback-${screenshotCount}.png`,
+    );
+
+    if (typeof locator.scrollIntoViewIfNeeded === 'function') {
+      await locator.scrollIntoViewIfNeeded().catch(() => undefined);
+    }
+    await locator.screenshot({ path: filePath });
+    tab.artifacts.lastReadbackElementScreenshot = filePath;
+    return {
+      imagePath: filePath,
+      targetSelector: element?.selector || undefined,
+      targetLabel: element?.label || element?.text || undefined,
+    };
   }
 
   async evaluate(
@@ -813,6 +1652,14 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     return /Execution context was destroyed|Cannot find context with specified id|Target closed|Frame was detached/i.test(message);
   }
 
+  private resolveOperationTimeoutMs(timeoutMs: number | undefined) {
+    const numeric = Number(timeoutMs);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return Math.max(1000, Math.min(Math.round(numeric), 120000));
+    }
+    return 30000;
+  }
+
   private async waitForPageTimeout(page: any, timeoutMs: number) {
     if (typeof page?.waitForTimeout === 'function') {
       await page.waitForTimeout(timeoutMs).catch(() => undefined);
@@ -899,27 +1746,632 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     return normalized;
   }
 
-  private async selectOptionWithFallback(locator: any, rawValue: string) {
+  private async selectOptionWithFallback(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+    locator: any,
+    rawValue: string,
+  ) {
     const desiredValue = rawValue.trim();
+    const descriptor = await this.describeLocatorControl(locator);
+    const desiredChoices = this.normalizeChoiceValues(desiredValue);
+
+    if (this.hasDescribedTagName(descriptor) && descriptor.tagName !== 'select') {
+      const isCustomSelectable = this.isCustomSelectableDescriptor(descriptor);
+
+      if (desiredChoices.length > 0) {
+        const selectedByClick = await this.selectChoiceByClickFallback(
+          session,
+          element,
+          locator,
+          desiredChoices,
+        );
+        if (selectedByClick) {
+          return;
+        }
+      }
+
+      if (isCustomSelectable || desiredChoices.length > 0) {
+        throw new Error('Locator is not a native <select> element and no matching selectable option could be resolved');
+      }
+    }
+
+    await this.selectNativeOptionWithFallback(locator, desiredValue);
+  }
+
+  private async selectNativeOptionWithFallback(locator: any, rawValue: string, allowDomValueSet = false) {
+    const desiredValue = rawValue.trim();
+    const descriptor = await this.describeLocatorControl(locator);
+    if (allowDomValueSet && descriptor?.tagName === 'select' && descriptor.visible === false) {
+      const hiddenMatchedOption = await this.findSelectOptionByEvaluation(locator, desiredValue);
+      if (hiddenMatchedOption) {
+        const changed = await this.setNativeSelectValueThroughDom(locator, hiddenMatchedOption.value);
+        if (changed) {
+          return true;
+        }
+      }
+      const changed = await this.setNativeSelectValueThroughDom(locator, desiredValue);
+      if (changed) {
+        return true;
+      }
+      return false;
+    }
+
     try {
       await locator.selectOption(desiredValue);
-      return;
+      return true;
     } catch (error) {
-      const options = await locator.evaluate((node: HTMLSelectElement) =>
-        Array.from(node.options || []).map((option) => ({
-          value: option.value || '',
-          label: option.label || '',
-          text: option.textContent || '',
-        })),
-      ).catch(() => [] as Array<{ value: string; label: string; text: string }>);
-
-      const matchedOption = this.findMatchingSelectOption(options, desiredValue);
+      const matchedOption = await this.findSelectOptionByEvaluation(locator, desiredValue);
       if (!matchedOption) {
+        if (allowDomValueSet) {
+          const changed = await this.setNativeSelectValueThroughDom(locator, desiredValue);
+          if (changed) {
+            return true;
+          }
+        }
         throw error;
       }
 
-      await locator.selectOption(matchedOption.value);
+      try {
+        await locator.selectOption(matchedOption.value);
+        return true;
+      } catch (matchedError) {
+        if (!allowDomValueSet) {
+          throw matchedError;
+        }
+        const changed = await this.setNativeSelectValueThroughDom(locator, matchedOption.value);
+        if (changed) {
+          return true;
+        }
+        throw matchedError;
+      }
     }
+  }
+
+  private hasDescribedTagName(descriptor: LocatorControlDescriptor | null): descriptor is LocatorControlDescriptor {
+    return Boolean(descriptor && typeof descriptor.tagName === 'string' && descriptor.tagName.trim());
+  }
+
+  private async findSelectOptionByEvaluation(
+    locator: any,
+    desiredValue: string,
+  ) {
+    const options = await locator.evaluate((node: HTMLSelectElement) =>
+      Array.from(node.options || []).map((option) => ({
+        value: option.value || '',
+        label: option.label || '',
+        text: option.textContent || '',
+      })),
+    ).catch(() => [] as Array<{ value: string; label: string; text: string }>);
+    return this.findMatchingSelectOption(options, desiredValue);
+  }
+
+  private async setNativeSelectValueThroughDom(locator: any, rawValue: string) {
+    if (!locator || typeof locator.evaluate !== 'function') {
+      return false;
+    }
+
+    return locator.evaluate((node: HTMLSelectElement, value: string) => {
+      if (!node || String(node.tagName || '').toLowerCase() !== 'select') {
+        return false;
+      }
+
+      const options = Array.from(node.options || []);
+      const option = options.find((item) => item.value === value);
+      if (!option) {
+        return false;
+      }
+
+      node.value = option.value;
+      option.selected = true;
+      node.dispatchEvent(new Event('input', { bubbles: true }));
+      node.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }, rawValue).catch(() => false);
+  }
+
+  private isCustomSelectableDescriptor(descriptor: LocatorControlDescriptor | null) {
+    if (!descriptor || descriptor.visible === false || descriptor.disabled) {
+      return false;
+    }
+
+    if (descriptor.tagName === 'select') {
+      return false;
+    }
+
+    const classBlob = String(descriptor.className || '').toLowerCase();
+    const componentBlob = String(descriptor.componentType || '').toLowerCase();
+    const isEntityPicker = this.isEntityPickerDescriptor(descriptor);
+    return (
+      descriptor.role === 'combobox'
+      || descriptor.role === 'listbox'
+      || descriptor.ariaHaspopup === 'listbox'
+      || classBlob.includes('select')
+      || classBlob.includes('option')
+      || componentBlob.includes('select')
+      || componentBlob.includes('option')
+      || (!isEntityPicker && (
+        classBlob.includes('picker')
+        || componentBlob.includes('picker')
+      ))
+    );
+  }
+
+  private isEntityPickerDescriptor(descriptor: LocatorControlDescriptor | null) {
+    if (!descriptor) {
+      return false;
+    }
+
+    const blob = [
+      descriptor.className,
+      descriptor.componentType,
+      descriptor.role,
+      descriptor.ariaHaspopup,
+    ].filter(Boolean).join(' ').toLowerCase();
+    return /selectpeople|selectdept|people|person|member|user|dept|department|org|organization|tree/.test(blob);
+  }
+
+  private async findNativeSelectDescendant(locator: any) {
+    if (!locator || typeof locator.locator !== 'function') {
+      return null;
+    }
+
+    const candidate = locator.locator('select').first?.() || locator.locator('select');
+    if (!candidate || typeof candidate.count !== 'function') {
+      return null;
+    }
+
+    const count = await candidate.count().catch(() => 0);
+    return count > 0 ? candidate : null;
+  }
+
+  private async selectChoiceByClickFallback(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+    locator: any,
+    desiredChoices: string[],
+  ) {
+    if (desiredChoices.length === 0) {
+      return false;
+    }
+
+    for (const desiredChoice of desiredChoices) {
+      const activationLocator = await this.findSelectableActivationLocator(locator);
+      await this.clickLocatorWithFallback(activationLocator || locator).catch(() => undefined);
+      await this.waitForChoiceCandidates(session);
+      const singleChoice = [desiredChoice];
+      if (await this.tryClickPopupChoiceOptions(session, element, singleChoice)) {
+        continue;
+      }
+      if (await this.trySelectChoiceOptionsWithinResolvedContainer(locator, singleChoice)) {
+        continue;
+      }
+      const nestedSelect = await this.findNativeSelectDescendant(locator);
+      if (nestedSelect) {
+        const selectedHiddenSelect = await this.selectNativeOptionWithFallback(
+          nestedSelect,
+          desiredChoice,
+          true,
+        ).catch(() => false);
+        if (selectedHiddenSelect) {
+          continue;
+        }
+      }
+      if (await this.tryClickVisibleChoiceOptions(session, element, singleChoice)) {
+        continue;
+      }
+      if (await this.trySelectChoiceOptionsNearAnchor(session, element, singleChoice)) {
+        continue;
+      }
+      if (await this.trySelectChoiceOptionsByValue(session, element, singleChoice)) {
+        continue;
+      }
+      return false;
+    }
+
+    return true;
+  }
+
+  private async tryClickPopupChoiceOptions(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+    desiredChoices: string[],
+  ) {
+    if (desiredChoices.length === 0) {
+      return false;
+    }
+
+    const state = await this.ensureSession(session);
+    const scopes = element
+      ? this.rankLocatorScopes(this.getLocatorScopes(state), element)
+      : this.getLocatorScopes(state);
+
+    for (const entry of scopes) {
+      if (typeof entry.scope?.evaluate !== 'function' || typeof entry.scope?.locator !== 'function') {
+        continue;
+      }
+
+      const selectors = await this.evaluateScopeScript<string[] | null>(
+        entry.scope,
+        POPUP_VISIBLE_CHOICE_LOCATOR_SCRIPT,
+        { values: desiredChoices },
+      ).catch(() => null);
+
+      if (!Array.isArray(selectors) || selectors.length !== desiredChoices.length) {
+        continue;
+      }
+
+      let clicked = 0;
+      for (const selector of selectors) {
+        const target = entry.scope.locator(selector).first();
+        const count = await target.count().catch(() => 0);
+        if (!count) {
+          clicked = -1;
+          break;
+        }
+        await this.clickLocatorWithFallback(target);
+        clicked += 1;
+      }
+
+      if (clicked === desiredChoices.length) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async findSelectableActivationLocator(locator: any) {
+    if (!locator || typeof locator.locator !== 'function') {
+      return null;
+    }
+
+    const selectorCandidates = [
+      'input[type="text"], textarea, [role="combobox"], [aria-haspopup="listbox"]',
+      '[class*="select__browse"], [class*="select__icon"], [class*="picker"], [class*="browse"]',
+      '[class*="select__text"], [class*="select__box"], .field-content, .field-content-wrapper',
+    ];
+
+    for (const selector of selectorCandidates) {
+      const candidate = locator.locator(selector).first();
+      const count = await candidate.count().catch(() => 0);
+      if (count > 0) {
+        return candidate;
+      }
+    }
+
+    return null;
+  }
+
+  private async waitForChoiceCandidates(
+    session: BrowserSessionRecord,
+    timeoutMs = 750,
+  ) {
+    if (timeoutMs <= 0) {
+      return;
+    }
+
+    const state = await this.ensureSession(session);
+    if (typeof state.page?.waitForTimeout === 'function') {
+      await state.page.waitForTimeout(timeoutMs).catch(() => undefined);
+      return;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, timeoutMs));
+  }
+
+  private async tryClickVisibleChoiceOptions(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+    desiredChoices: string[],
+  ) {
+    if (desiredChoices.length === 0) {
+      return false;
+    }
+
+    const state = await this.ensureSession(session);
+    const scopes = element
+      ? this.rankLocatorScopes(this.getLocatorScopes(state), element)
+      : this.getLocatorScopes(state);
+
+    for (const entry of scopes) {
+      if (typeof entry.scope?.evaluate !== 'function' || typeof entry.scope?.locator !== 'function') {
+        continue;
+      }
+
+      const selectors = await entry.scope.evaluate(({ values, candidateMode }: any) => {
+        const normalize = (value: string | null | undefined) => String(value || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const compact = (value: string | null | undefined) => normalize(value)
+          .toLowerCase()
+          .replace(/[:：*＊()（）]/g, '')
+          .replace(/请勾选|请选择|请填写/g, '')
+          .replace(/日期|时间/g, '');
+        const isElementNode = (node: any) => Boolean(node)
+          && typeof node === 'object'
+          && Number(node.nodeType) === 1
+          && typeof node.tagName === 'string';
+        const tagNameOf = (node: any) => isElementNode(node)
+          ? String(node.tagName || '').toLowerCase()
+          : '';
+        const classTokensOf = (node: any) => {
+          if (!isElementNode(node)) {
+            return [] as string[];
+          }
+          const className = typeof node.className === 'string'
+            ? node.className
+            : (typeof node.getAttribute === 'function' ? String(node.getAttribute('class') || '') : '');
+          return String(className || '')
+            .split(/\s+/g)
+            .map((token) => token.trim().toLowerCase())
+            .filter(Boolean);
+        };
+        const isVisible = (node: any) => {
+          if (!isElementNode(node)) {
+            return false;
+          }
+          const style = window.getComputedStyle(node);
+          if (
+            style.display === 'none'
+            || style.visibility === 'hidden'
+            || style.visibility === 'collapse'
+            || style.opacity === '0'
+          ) {
+            return false;
+          }
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+        const isDisabled = (node: any) => Boolean(node?.disabled)
+          || String(node?.getAttribute?.('aria-disabled') || '').toLowerCase() === 'true'
+          || classTokensOf(node).some((token) => token.includes('disabled'));
+        const textOf = (node: any) => normalize(node?.textContent);
+        const repeatedItemInfo = (node: any) => {
+          if (!isElementNode(node)) {
+            return { repeated: false, childCount: 0, popupLike: false };
+          }
+          const parent = node.parentElement;
+          if (!parent) {
+            return { repeated: false, childCount: 0, popupLike: false };
+          }
+          const visibleChildren = Array.from(parent.children || [])
+            .filter((child) => isElementNode(child) && isVisible(child));
+          if (visibleChildren.length < 2 || visibleChildren.length > 20) {
+            return { repeated: false, childCount: visibleChildren.length, popupLike: false };
+          }
+          const sameTagSiblings = visibleChildren.filter((child: any) => String(child?.tagName || '') === String(node?.tagName || ''));
+          const shortTextSiblings = visibleChildren.filter((child: any) => textOf(child).length > 0 && textOf(child).length <= 40);
+          const style = window.getComputedStyle(parent);
+          const popupLike = parent.parentElement === document.body
+            || ['absolute', 'fixed', 'sticky'].includes(style.position)
+            || Number.parseInt(style.zIndex || '0', 10) > 1;
+          return {
+            repeated: sameTagSiblings.length >= 2 && shortTextSiblings.length >= 2,
+            childCount: visibleChildren.length,
+            popupLike,
+          };
+        };
+        const matchesDesired = (text: string | null | undefined, desired: string) => {
+          const value = compact(text);
+          return Boolean(value) && (value === desired || value.includes(desired) || desired.includes(value));
+        };
+        const cssEscape = (value: string) => value.replace(/([ !"#$%&'()*+,./:;<=>?@[\\\]^`{|}~])/g, '\\$1');
+        const cssPath = (node: any) => {
+          if (!isElementNode(node)) {
+            return undefined;
+          }
+          if (node.id) {
+            return `#${cssEscape(node.id)}`;
+          }
+          const parts: string[] = [];
+          let current: Element | null = node;
+          while (current && parts.length < 7) {
+            let selector = current.tagName.toLowerCase();
+            const safeClasses = classTokensOf(current)
+              .filter((token) => /^[a-z0-9_-]+$/i.test(token))
+              .slice(0, 2);
+            if (safeClasses.length > 0) {
+              selector += '.' + safeClasses.map((token) => cssEscape(token)).join('.');
+            } else if (current.parentElement) {
+              const siblings = Array.from(current.parentElement.children)
+                .filter((item) => item.tagName === current!.tagName);
+              selector += `:nth-of-type(${siblings.indexOf(current) + 1})`;
+            }
+            parts.unshift(selector);
+            current = current.parentElement;
+          }
+          return parts.join(' > ');
+        };
+        const isOptionLike = (node: any) => {
+          if (!isElementNode(node)) {
+            return false;
+          }
+          const tag = tagNameOf(node);
+          const role = String(node.getAttribute?.('role') || '').toLowerCase();
+          if (['option', 'menuitem', 'radio', 'checkbox', 'button'].includes(role)) {
+            return true;
+          }
+          if (['option', 'li', 'dd', 'dt', 'button', 'a', 'label'].includes(tag)) {
+            return true;
+          }
+          if (String(node.getAttribute?.('aria-selected') || '').trim()) {
+            return true;
+          }
+          if (String(node.getAttribute?.('aria-checked') || '').trim()) {
+            return true;
+          }
+          const classes = classTokensOf(node);
+          const repeated = repeatedItemInfo(node);
+          return classes.some((token) =>
+            token.includes('option')
+            || token.includes('menu')
+            || token.includes('dropdown')
+            || token.includes('select')
+            || token.includes('picker')
+            || token.includes('radio')
+            || token.includes('checkbox')
+          ) || repeated.repeated;
+        };
+        const resolveClickable = (node: any) => {
+          if (!isElementNode(node)) {
+            return null;
+          }
+
+          let current: any = node;
+          let depth = 0;
+          while (current && depth < 5) {
+            if (isOptionLike(current) && isVisible(current) && !isDisabled(current)) {
+              return current;
+            }
+            current = current.parentElement;
+            depth += 1;
+          }
+
+          current = node;
+          depth = 0;
+          while (current && depth < 4) {
+            const repeated = repeatedItemInfo(current);
+            if (repeated.repeated && isVisible(current) && !isDisabled(current)) {
+              return current;
+            }
+            current = current.parentElement;
+            depth += 1;
+          }
+
+          const nested = node.querySelector?.(
+            '[role="option"], [role="menuitem"], [role="radio"], [role="checkbox"], [aria-selected], [aria-checked], button, a, label, li, dd, dt, [class*="option"], [class*="menu"], [class*="dropdown"], [class*="select"], [class*="picker"], [class*="radio"], [class*="checkbox"]',
+          );
+          if (isElementNode(nested) && isVisible(nested) && !isDisabled(nested)) {
+            return nested;
+          }
+
+          return isVisible(node) && !isDisabled(node) ? node : null;
+        };
+        const scoreCandidate = (node: any, desired: string) => {
+          const text = textOf(node);
+          const compactText = compact(text);
+          if (!compactText || !matchesDesired(text, desired)) {
+            return -1;
+          }
+
+          let score = compactText === desired ? 100 : 60;
+          if (isOptionLike(node)) {
+            score += 40;
+          }
+          const clickable = resolveClickable(node);
+          if (clickable && clickable !== node && isOptionLike(clickable)) {
+            score += 25;
+          }
+          const repeated = repeatedItemInfo(clickable || node);
+          if (repeated.repeated) {
+            score += repeated.popupLike ? 120 : 45;
+          }
+          const textLength = text.length;
+          if (textLength <= 40) score += 20;
+          else if (textLength <= 100) score += 8;
+          else score -= Math.min(50, textLength - 100);
+
+          const rect = typeof node.getBoundingClientRect === 'function'
+            ? node.getBoundingClientRect()
+            : null;
+          if (rect) {
+            const area = rect.width * rect.height;
+            if (area > 0 && area <= 120000) {
+              score += 6;
+            } else if (area > 500000) {
+              score -= 40;
+            }
+          }
+
+          return score;
+        };
+
+        const desiredSet: string[] = Array.from(new Set((values || []).map((value: string) => compact(value)).filter(Boolean)));
+        if (candidateMode !== 'visible_choice' || desiredSet.length === 0) {
+          return null;
+        }
+
+        const query = [
+          '[role="option"]',
+          '[role="menuitem"]',
+          '[role="radio"]',
+          '[role="checkbox"]',
+          '[aria-selected]',
+          '[aria-checked]',
+          '[class*="option"]',
+          '[class*="menu"]',
+          '[class*="dropdown"]',
+          '[class*="select"]',
+          '[class*="picker"]',
+          '[class*="radio"]',
+          '[class*="checkbox"]',
+          'option',
+          'li',
+          'dd',
+          'dt',
+          'label',
+          'button',
+          'a',
+          'span',
+          'div',
+          'td',
+          'th',
+          'p',
+        ].join(', ');
+        const candidates = Array.from(document.querySelectorAll(query))
+          .filter((node) => isVisible(node) && !isDisabled(node))
+          .map((node) => ({
+            node,
+            text: textOf(node),
+          }))
+          .filter((entry) => entry.text && entry.text.length <= 240);
+
+        const selectors: string[] = [];
+        for (const desired of desiredSet) {
+          const best = candidates
+            .map((entry) => ({
+              node: entry.node,
+              clickable: resolveClickable(entry.node),
+              score: scoreCandidate(entry.node, desired),
+            }))
+            .filter((entry) => entry.score >= 0 && entry.clickable)
+            .sort((left, right) => right.score - left.score)[0];
+          const selector = best?.clickable ? cssPath(best.clickable) : null;
+          if (!selector) {
+            return null;
+          }
+          selectors.push(selector);
+        }
+
+        return selectors.length === desiredSet.length ? selectors : null;
+      }, {
+        values: desiredChoices,
+        candidateMode: 'visible_choice',
+      }).catch(() => null);
+
+      if (!Array.isArray(selectors) || selectors.length !== desiredChoices.length) {
+        continue;
+      }
+
+      let clicked = 0;
+      for (const selector of selectors) {
+        const target = entry.scope.locator(selector).first();
+        const count = await target.count().catch(() => 0);
+        if (!count) {
+          clicked = -1;
+          break;
+        }
+        await this.clickLocatorWithFallback(target);
+        clicked += 1;
+      }
+
+      if (clicked === desiredChoices.length) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   private async clickLocatorWithFallback(locator: any) {
@@ -1172,9 +2624,13 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
   }
 
   private findMatchingSelectOption(
-    options: Array<{ value: string; label: string; text: string }>,
+    options: Array<{ value: string; label: string; text: string }> | any,
     desiredValue: string,
   ) {
+    if (!Array.isArray(options) || options.length === 0) {
+      return null;
+    }
+
     const normalizedDesired = this.normalizeSelectOptionValue(desiredValue);
     if (!normalizedDesired) {
       return null;
@@ -2119,6 +3575,7 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     const state = await this.ensureSession(session);
     const scopes = this.rankLocatorScopes(this.getLocatorScopes(state), element);
     const prefersTextLocator = element.targetHints?.some((hint) => hint.kind === 'text') && element.text;
+    const inferenceHints = this.collectLocatorInferenceHints(element);
     if (element.selector) {
       const matched = await this.findFirstScopedLocator(
         scopes,
@@ -2142,8 +3599,8 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     }
 
     if (intent !== 'generic') {
-      const inferredByFieldKey = element.fieldKey
-        ? await this.findInferredControlLocator(scopes, intent, [element.fieldKey])
+      const inferredByFieldKey = inferenceHints.length > 0
+        ? await this.findInferredControlLocator(scopes, intent, inferenceHints)
         : null;
       if (inferredByFieldKey) {
         return inferredByFieldKey;
@@ -2152,7 +3609,7 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
 
     if (prefersTextLocator) {
       if (intent !== 'generic') {
-        const inferred = await this.findInferredControlLocator(scopes, intent, [element.text!]);
+        const inferred = await this.findInferredControlLocator(scopes, intent, inferenceHints);
         if (inferred) {
           return inferred;
         }
@@ -2180,7 +3637,7 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
 
     if (element.label) {
       if (intent !== 'generic') {
-        const inferred = await this.findInferredControlLocator(scopes, intent, [element.label!]);
+        const inferred = await this.findInferredControlLocator(scopes, intent, inferenceHints);
         if (inferred) {
           return inferred;
         }
@@ -2198,7 +3655,7 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
 
     if (element.text) {
       if (intent !== 'generic') {
-        const inferred = await this.findInferredControlLocator(scopes, intent, [element.text!]);
+        const inferred = await this.findInferredControlLocator(scopes, intent, inferenceHints);
         if (inferred) {
           return inferred;
         }
@@ -2237,6 +3694,17 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     }
 
     throw new Error(`Unable to build locator for browser element ${element.ref}`);
+  }
+
+  private collectLocatorInferenceHints(element: BrowserSnapshotElement) {
+    return Array.from(new Set([
+      element.fieldKey,
+      element.label,
+      element.text,
+      ...((element.targetHints || []).flatMap((hint) => [hint.label, hint.value, hint.description])),
+    ]
+      .map((value) => this.normalizeLocatorText(value))
+      .filter(Boolean)));
   }
 
   private async describeLocatorControl(locator: any): Promise<LocatorControlDescriptor | null> {
@@ -2318,8 +3786,14 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     }
 
     const classBlob = String(descriptor.className || '').toLowerCase();
+    const componentBlob = String(descriptor.componentType || '').toLowerCase();
+    const entityPicker = this.isEntityPickerDescriptor(descriptor);
     const pseudoToggle = classBlob.includes('checkbox') || classBlob.includes('radio');
-    const pseudoSelect = classBlob.includes('select') || classBlob.includes('option') || classBlob.includes('picker');
+    const pseudoSelect = classBlob.includes('select')
+      || classBlob.includes('option')
+      || componentBlob.includes('select')
+      || componentBlob.includes('option')
+      || (!entityPicker && (classBlob.includes('picker') || componentBlob.includes('picker')));
 
     if (intent === 'editable') {
       return (
@@ -2366,7 +3840,12 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     return true;
   }
 
-  private buildNonEditableFieldOutcome(descriptor: LocatorControlDescriptor | null): BrowserFieldOutcome {
+  private buildNonEditableFieldOutcome(
+    descriptor: LocatorControlDescriptor | null,
+    element?: BrowserSnapshotElement,
+    previousValue?: string,
+    actualMetadata: Partial<BrowserFieldOutcome> = {},
+  ): BrowserFieldOutcome {
     const controlBlob = [
       descriptor?.role,
       descriptor?.type,
@@ -2387,6 +3866,33 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
         : 'resolved control is not directly editable',
       controlRole: descriptor?.role || undefined,
       controlType: descriptor?.componentType || descriptor?.type || descriptor?.tagName || undefined,
+      actualControlRole: actualMetadata.actualControlRole || descriptor?.role || undefined,
+      actualControlType: actualMetadata.actualComponentType || actualMetadata.actualControlType || descriptor?.componentType || descriptor?.type || descriptor?.tagName || undefined,
+      actualComponentType: actualMetadata.actualComponentType || undefined,
+      actualFieldKey: actualMetadata.actualFieldKey || undefined,
+      actualFieldLabel: actualMetadata.actualFieldLabel || undefined,
+      actualFieldId: actualMetadata.actualFieldId || undefined,
+      actualFieldName: actualMetadata.actualFieldName || undefined,
+      actualFieldSelector: actualMetadata.actualFieldSelector || element?.selector || undefined,
+      ...this.buildFieldIdentityOutcome(element, previousValue),
+    };
+  }
+
+  private buildFieldIdentityOutcome(
+    element: BrowserSnapshotElement | undefined,
+    previousValue?: string,
+  ): Partial<BrowserFieldOutcome> {
+    const selector = String(element?.selector || '').trim();
+    const fieldKey = String(element?.fieldKey || '').trim();
+    const fieldLabel = String(element?.label || element?.text || '').trim();
+    return {
+      ...(selector ? { selector } : {}),
+      ...(selector ? { fieldSelector: selector } : {}),
+      ...(fieldLabel ? { fieldLabel } : {}),
+      ...(fieldKey ? { requestFieldKey: fieldKey } : {}),
+      ...(selector ? { requestFieldSelector: selector } : {}),
+      ...(fieldLabel ? { requestFieldLabel: fieldLabel } : {}),
+      ...(typeof previousValue === 'string' ? { previousValue } : {}),
     };
   }
 
@@ -2427,6 +3933,348 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
       if (label) filledFields[label] = true;
       tab.extractedValues.filledFields = filledFields;
     }
+  }
+
+  private async readLocatorValue(locator: any) {
+    if (!locator || typeof locator.evaluate !== 'function') {
+      return undefined;
+    }
+
+    return locator.evaluate((node: any) => {
+      if (!node) {
+        return '';
+      }
+      const normalize = (raw: unknown) => String(raw || '').replace(/\s+/g, ' ').trim();
+      const readSelectedText = (root: any) => {
+        if (!root || typeof root.querySelectorAll !== 'function') {
+          return '';
+        }
+        const selectedNodes = Array.from(root.querySelectorAll(
+          '[aria-selected="true"], [aria-checked="true"], [aria-checked="mixed"], option:checked, input[type="radio"]:checked, input[type="checkbox"]:checked, .is-selected, .selected, .checked, .is-checked, .active',
+        ));
+        const texts = selectedNodes
+          .map((candidate: any) => normalize(
+            candidate?.textContent
+            || candidate?.getAttribute?.('aria-label')
+            || candidate?.getAttribute?.('title')
+            || candidate?.value
+            || '',
+          ))
+          .filter(Boolean);
+        return Array.from(new Set(texts)).join(', ');
+      };
+      const tagName = typeof node.tagName === 'string' ? String(node.tagName).toLowerCase() : '';
+      if (tagName === 'input') {
+        const type = String(node.type || node.getAttribute?.('type') || '').toLowerCase();
+        if (type === 'checkbox' || type === 'radio') {
+          return node.checked ? String(node.value || node.getAttribute?.('value') || 'checked') : '';
+        }
+      }
+      if (tagName === 'select') {
+        const selected = Array.from(node.selectedOptions || [])
+          .map((option: any) => option.textContent || option.value || '')
+          .filter(Boolean)
+          .join(', ');
+        if (selected) {
+          return selected;
+        }
+      }
+      if (typeof node.value === 'string') {
+        return node.value;
+      }
+      const selectedText = readSelectedText(node);
+      if (selectedText) {
+        return selectedText;
+      }
+      return normalize(node.textContent || '');
+    }).catch(() => undefined);
+  }
+
+  private async resolveLocatorForReadback(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+  ) {
+    try {
+      return await this.resolveLocator(session, element);
+    } catch (error: any) {
+      if (!this.isLocatorBuildFailure(error)) {
+        throw error;
+      }
+      return this.resolveObservedFieldControlLocator(session, element);
+    }
+  }
+
+  private async observeLocatorFieldState(locator: any): Promise<BrowserObservedFieldState> {
+    return locator.evaluate((node: any) => {
+      const normalize = (value: unknown) => String(value || '').replace(/\s+/g, ' ').trim();
+      const compact = (value: unknown) => normalize(value)
+        .toLowerCase()
+        .replace(/[\s\/\-_.:：,，;；()（）\[\]【】]+/g, '');
+      const unique = (values: unknown[]) => Array.from(new Set(
+        values
+          .map((item) => normalize(item))
+          .filter(Boolean),
+      ));
+      const isElementNode = (value: any) => Boolean(value)
+        && typeof value === 'object'
+        && Number(value.nodeType) === 1
+        && typeof value.tagName === 'string';
+      const textOf = (value: any) => normalize(value?.textContent);
+      const readAttr = (value: any, name: string) => normalize(value?.getAttribute?.(name));
+      const tagNameOf = (value: any) => isElementNode(value)
+        ? String(value.tagName || '').toLowerCase()
+        : '';
+      const classTokensOf = (value: any) => {
+        if (!isElementNode(value)) {
+          return [] as string[];
+        }
+        const className = typeof value.className === 'string'
+          ? value.className
+          : String(value.getAttribute?.('class') || '');
+        return String(className || '')
+          .split(/\s+/g)
+          .map((token) => token.trim().toLowerCase())
+          .filter(Boolean);
+      };
+      const isVisible = (value: any) => {
+        if (!isElementNode(value)) {
+          return false;
+        }
+        const style = window.getComputedStyle(value);
+        if (
+          style.display === 'none'
+          || style.visibility === 'hidden'
+          || style.visibility === 'collapse'
+          || style.opacity === '0'
+        ) {
+          return false;
+        }
+        const rect = value.getBoundingClientRect?.();
+        return Boolean(rect) && rect.width > 0 && rect.height > 0;
+      };
+      const pushNode = (bucket: any[], value: any) => {
+        if (!isElementNode(value) || bucket.includes(value)) {
+          return;
+        }
+        bucket.push(value);
+      };
+      const findRelatedNodes = (root: any) => {
+        const related: any[] = [];
+        pushNode(related, root);
+        if (!isElementNode(root)) {
+          return related;
+        }
+
+        const id = normalize(root.id);
+        const name = normalize(root.name || root.getAttribute?.('name'));
+        const relatedSelectors = [
+          id && !id.endsWith('_format') ? `#${id}_format` : '',
+          id.endsWith('_format') ? `#${id.slice(0, -7)}` : '',
+          name && !name.endsWith('_format') ? `[name="${name}_format"]` : '',
+          name.endsWith('_format') ? `[name="${name.slice(0, -7)}"]` : '',
+        ].filter(Boolean);
+        for (const selector of relatedSelectors) {
+          try {
+            pushNode(related, document.querySelector(selector));
+          } catch {}
+        }
+
+        const fieldContainer = root.closest?.('section, td, th, tr, form, .field, .cap-field, .cap4-formmain__td, .field-content-wrapper, .item, .row');
+        if (fieldContainer && isElementNode(fieldContainer)) {
+          pushNode(related, fieldContainer);
+          const descendants = Array.from(fieldContainer.querySelectorAll?.(
+            'input, select, textarea, [contenteditable="true"], [aria-selected], [aria-checked], [class*="selected"], [class*="checked"], [class*="value"], [class*="text"], [class*="content"]',
+          ) || []).slice(0, 24);
+          descendants.forEach((value) => pushNode(related, value));
+        }
+
+        return related;
+      };
+      const readNodeValues = (value: any) => {
+        const nodeValue: any = value;
+        const tagName = tagNameOf(nodeValue);
+        const type = readAttr(nodeValue, 'type').toLowerCase();
+        const directValues: string[] = [];
+        const hiddenValues: string[] = [];
+        const selectedTexts: string[] = [];
+        const selectedValues: string[] = [];
+        let checked: boolean | undefined;
+        let ariaChecked = readAttr(nodeValue, 'aria-checked') || undefined;
+
+        if (tagName === 'input') {
+          if (type === 'checkbox' || type === 'radio') {
+            checked = Boolean(nodeValue.checked);
+            if (checked) {
+              directValues.push(nodeValue.value || readAttr(nodeValue, 'value') || 'checked');
+            }
+          } else if (type === 'hidden') {
+            hiddenValues.push(nodeValue.value || readAttr(nodeValue, 'value'));
+          } else {
+            directValues.push(nodeValue.value || readAttr(nodeValue, 'value'));
+          }
+        } else if (tagName === 'textarea') {
+          directValues.push(nodeValue.value || readAttr(nodeValue, 'value') || nodeValue.textContent || '');
+        } else if (tagName === 'select') {
+          const options = Array.from(nodeValue.selectedOptions || []) as any[];
+          for (const option of options) {
+            selectedTexts.push(option.textContent || option.label || option.value || '');
+            selectedValues.push(option.value || option.textContent || '');
+          }
+          directValues.push(
+            options.map((option: any) => option.textContent || option.label || option.value || '').filter(Boolean).join(', ')
+            || nodeValue.value
+            || readAttr(nodeValue, 'value'),
+          );
+        } else if (nodeValue.isContentEditable) {
+          directValues.push(textOf(nodeValue));
+        }
+
+        const checkedDescendants = Array.from(nodeValue.querySelectorAll?.(
+          '[aria-selected="true"], [aria-checked="true"], [aria-checked="mixed"], option:checked, input[type="radio"]:checked, input[type="checkbox"]:checked, .is-selected, .selected, .checked, .is-checked, .active',
+        ) || []) as any[];
+        for (const candidate of checkedDescendants.slice(0, 32)) {
+          const candidateText = normalize(
+            candidate?.textContent
+            || candidate?.getAttribute?.('aria-label')
+            || candidate?.getAttribute?.('title')
+            || candidate?.value
+            || '',
+          );
+          if (candidateText) {
+            selectedTexts.push(candidateText);
+          }
+          const candidateValue = normalize(candidate?.value || candidate?.getAttribute?.('value'));
+          if (candidateValue) {
+            selectedValues.push(candidateValue);
+          }
+          if (checked === undefined && typeof candidate?.checked === 'boolean') {
+            checked = Boolean(candidate.checked);
+          }
+          if (!ariaChecked) {
+            ariaChecked = readAttr(candidate, 'aria-checked') || ariaChecked;
+          }
+        }
+
+        const displayNodes = Array.from(nodeValue.querySelectorAll?.(
+          '[class*="selected"], [class*="checked"], [class*="value"], [class*="text"], [class*="content"], [class*="choice"], [class*="picker"], [class*="select"]',
+        ) || []).slice(0, 24);
+        for (const candidate of displayNodes) {
+          const candidateText = textOf(candidate);
+          if (!candidateText) {
+            continue;
+          }
+          const candidateCompact = compact(candidateText);
+          if (!candidateCompact) {
+            continue;
+          }
+          directValues.push(candidateText);
+        }
+
+        const hiddenInputs = Array.from(nodeValue.querySelectorAll?.('input[type="hidden"]') || []).slice(0, 12);
+        for (const hiddenInput of hiddenInputs) {
+          hiddenValues.push((hiddenInput as HTMLInputElement).value || readAttr(hiddenInput, 'value'));
+        }
+
+        return {
+          directValues: unique(directValues),
+          hiddenValues: unique(hiddenValues),
+          selectedTexts: unique(selectedTexts),
+          selectedValues: unique(selectedValues),
+          checked,
+          ariaChecked: ariaChecked || null,
+        };
+      };
+
+      const relatedNodes = findRelatedNodes(node);
+      const visibleValues: string[] = [];
+      const hiddenValues: string[] = [];
+      const selectedTexts: string[] = [];
+      const selectedValues: string[] = [];
+      let checked: boolean | undefined;
+      let ariaChecked: string | null = null;
+      for (const relatedNode of relatedNodes) {
+        const observed = readNodeValues(relatedNode);
+        if (observed.directValues.length > 0) {
+          for (const value of observed.directValues) {
+            const candidate = normalize(value);
+            if (candidate) {
+              visibleValues.push(candidate);
+            }
+          }
+        }
+        if (observed.hiddenValues.length > 0) {
+          for (const value of observed.hiddenValues) {
+            const candidate = normalize(value);
+            if (candidate) {
+              hiddenValues.push(candidate);
+            }
+          }
+        }
+        if (observed.selectedTexts.length > 0) {
+          selectedTexts.push(...observed.selectedTexts);
+        }
+        if (observed.selectedValues.length > 0) {
+          selectedValues.push(...observed.selectedValues);
+        }
+        if (checked === undefined && typeof observed.checked === 'boolean') {
+          checked = observed.checked;
+        }
+        if (!ariaChecked && observed.ariaChecked) {
+          ariaChecked = observed.ariaChecked;
+        }
+      }
+
+      const visibleUnique = unique(visibleValues);
+      const hiddenUnique = unique(hiddenValues);
+      const selectedTextUnique = unique(selectedTexts);
+      const selectedValueUnique = unique(selectedValues);
+      const rootText = textOf(node);
+      const values = unique([
+        ...selectedTextUnique,
+        ...selectedValueUnique,
+        ...visibleUnique,
+        ...hiddenUnique,
+        ...((visibleUnique.length === 0 && hiddenUnique.length === 0 && selectedTextUnique.length === 0)
+          ? [rootText]
+          : []),
+      ]);
+
+      let kind: BrowserObservedFieldState['kind'] = 'unknown';
+      if (selectedTextUnique.length > 0 || selectedValueUnique.length > 0) {
+        kind = 'choice';
+      } else if (typeof checked === 'boolean' || ariaChecked) {
+        kind = 'toggle';
+      } else if (visibleUnique.length > 0) {
+        kind = 'value';
+      } else if (hiddenUnique.length > 0) {
+        kind = 'hidden_value';
+      } else if (rootText) {
+        kind = 'text';
+      }
+
+      return {
+        kind,
+        value: values[0] || '',
+        values,
+        checked,
+        ariaChecked,
+        selectedTexts: selectedTextUnique,
+        selectedValues: selectedValueUnique,
+        hiddenValues: hiddenUnique,
+      };
+    }).catch(() => ({
+      kind: 'unknown',
+      value: '',
+      values: [],
+      selectedTexts: [],
+      selectedValues: [],
+      hiddenValues: [],
+    } satisfies BrowserObservedFieldState));
+  }
+
+  private isLocatorBuildFailure(error: unknown) {
+    const message = String((error as any)?.message || error || '');
+    return /unable to build locator|locator .*missing|browser element .*required|无法.*定位|定位.*失败/i.test(message);
   }
 
   private async findInferredControlLocator(
@@ -2518,11 +4366,18 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
           const value = compact(text);
           return Boolean(value) && hintSet.some((hint: string) => value.includes(hint) || hint.includes(value));
         };
+        const isTightHintMatch = (text: string | null | undefined) => {
+          const value = compact(text);
+          if (!value) {
+            return false;
+          }
+          return hintSet.some((hint: string) => value === hint || (value.length <= Math.max(hint.length + 12, hint.length * 2) && value.includes(hint)));
+        };
 
         const controlSelector = currentIntent === 'editable'
           ? 'input:not([type="hidden"]):not([type="file"]), textarea, [contenteditable="true"], [role="textbox"]'
           : currentIntent === 'selectable'
-            ? 'select, input[type="radio"], input[type="checkbox"], [role="combobox"], [role="listbox"], [aria-haspopup="listbox"], [role="checkbox"], [role="radio"], [aria-checked], [class*="checkbox"], [class*="radio"], [class*="select"]'
+            ? 'select, input[type="radio"], input[type="checkbox"], [role="combobox"], [role="listbox"], [aria-haspopup="listbox"], [role="checkbox"], [role="radio"], [aria-checked], [class*="checkbox"], [class*="radio"], [class*="select"], [class*="option"]'
             : 'input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="radio"], [aria-checked], [class*="checkbox"], [class*="radio"]';
 
         const controls = Array.from(document.querySelectorAll(controlSelector))
@@ -2567,6 +4422,14 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
           .filter((node) => {
             const text = normalize(node.textContent);
             return text && text.length <= 200 && matchesHint(text);
+          })
+          .sort((left, right) => {
+            const leftText = normalize(left.textContent);
+            const rightText = normalize(right.textContent);
+            const leftTight = isTightHintMatch(leftText) ? 1 : 0;
+            const rightTight = isTightHintMatch(rightText) ? 1 : 0;
+            if (leftTight !== rightTight) return rightTight - leftTight;
+            return leftText.length - rightText.length;
           }) as Element[];
 
         const cssEscape = (value: string) => value.replace(/([ !"#$%&'()*+,./:;<=>?@[\\\]^`{|}~])/g, '\\$1');
@@ -2605,13 +4468,41 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
           const controlRect = control.getBoundingClientRect();
           let total = 1000;
           total -= Math.min(500, Math.abs(controlRect.left - anchorRect.left) + Math.abs(controlRect.top - anchorRect.top));
+          const anchorText = normalize(anchor.textContent);
+          const anchorTight = isTightHintMatch(anchorText);
+          const anchorCell = anchor.closest('td, th');
+          const controlCell = control.closest('td, th');
+          const anchorRow = anchor.closest('tr');
+          const controlRow = control.closest('tr');
+          const cellSiblings = anchorCell?.parentElement
+            ? Array.from(anchorCell.parentElement.children)
+            : [];
+          const anchorCellIndex = anchorCell ? cellSiblings.indexOf(anchorCell) : -1;
+          const controlCellIndex = controlCell ? cellSiblings.indexOf(controlCell) : -1;
+          const sameRow = Boolean(anchorRow && anchorRow === controlRow);
+          const sameCell = Boolean(anchorCell && anchorCell === controlCell);
+          const adjacentValueCell = sameRow && anchorCellIndex >= 0 && controlCellIndex >= 0 && controlCellIndex > anchorCellIndex && controlCellIndex <= anchorCellIndex + 2;
+          const controlBlob = [
+            String(control.getAttribute?.('class') || ''),
+            String(control.getAttribute?.('comptype') || ''),
+            String(control.getAttribute?.('data-comptype') || ''),
+            String(control.getAttribute?.('data-component') || ''),
+            String(control.getAttribute?.('role') || ''),
+          ].join(' ').toLowerCase();
           if (anchor === control.closest('label')) total += 500;
           if (anchor.parentElement && anchor.parentElement.contains(control)) total += 350;
           if (anchor.parentElement === control.parentElement) total += 220;
           if (anchor.nextElementSibling === control || anchor.previousElementSibling === control) total += 260;
-          if (anchor.closest('tr') && anchor.closest('tr') === control.closest('tr')) total += 200;
-          if (anchor.closest('td') && anchor.closest('td') === control.closest('td')) total += 240;
+          if (sameRow) total += anchorTight ? 240 : 80;
+          if (sameCell) total += 260;
+          if (adjacentValueCell) total += 420;
           if (anchor.closest('li') && anchor.closest('li') === control.closest('li')) total += 180;
+          if (anchorTight) total += 220;
+          else total -= Math.min(260, Math.max(0, anchorText.length - 40));
+          if (currentIntent === 'selectable') {
+            if (/select|option|combobox|listbox/.test(controlBlob)) total += 180;
+            if (/people|person|member|user|dept|department|org|organization|tree/.test(controlBlob)) total -= 360;
+          }
           return total;
         };
 
@@ -2723,6 +4614,200 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     return null;
   }
 
+  private async resolveObservedFieldControlLocator(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+  ) {
+    if (!element) {
+      return null;
+    }
+
+    const state = await this.ensureSession(session);
+    const scopes = this.rankLocatorScopes(this.getLocatorScopes(state), element);
+    const anchors = [
+      element.label,
+      element.text,
+      ...((element.targetHints || []).flatMap((hint) => [hint.label, hint.value])),
+    ]
+      .map((value) => this.normalizeLocatorText(value))
+      .filter(Boolean) as string[];
+    if (anchors.length === 0) {
+      return null;
+    }
+
+    for (const entry of scopes) {
+      if (typeof entry.scope?.evaluate !== 'function' || typeof entry.scope?.locator !== 'function') {
+        continue;
+      }
+
+      const selector = await this.evaluateScopeScript<string | null>(
+        entry.scope,
+        OBSERVED_FIELD_CONTROL_LOCATOR_SCRIPT,
+        { hints: anchors },
+      ).catch(() => null);
+
+      if (!selector) {
+        continue;
+      }
+
+      const locator = entry.scope.locator(selector).first();
+      const count = await locator.count().catch(() => 0);
+      if (count > 0) {
+        return locator;
+      }
+    }
+
+    return null;
+  }
+
+  private async resolveObservedUploadTriggerLocator(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement | undefined,
+  ): Promise<UploadTriggerMatch | null> {
+    if (!element) {
+      return null;
+    }
+
+    const state = await this.ensureSession(session);
+    const scopes = this.rankLocatorScopes(this.getLocatorScopes(state), element);
+    const anchors = [
+      element.label,
+      element.text,
+      ...((element.targetHints || []).flatMap((hint) => [hint.label, hint.value])),
+    ]
+      .map((value) => this.normalizeLocatorText(value))
+      .filter(Boolean) as string[];
+    if (anchors.length === 0) {
+      return null;
+    }
+
+    for (const entry of scopes) {
+      if (typeof entry.scope?.evaluate !== 'function' || typeof entry.scope?.locator !== 'function') {
+        continue;
+      }
+
+      const selector = await this.evaluateScopeScript<string | null>(
+        entry.scope,
+        OBSERVED_UPLOAD_TRIGGER_LOCATOR_SCRIPT,
+        { hints: anchors },
+      ).catch(() => null);
+
+      if (!selector) {
+        continue;
+      }
+
+      const locator = entry.scope.locator(selector).first();
+      const count = await locator.count().catch(() => 0);
+      if (count === 0) {
+        continue;
+      }
+
+      const metadata = await this.readUploadLocatorMetadata(locator);
+      return {
+        locator,
+        scope: entry.scope,
+        scopeDescription: entry.description,
+        actualFieldKey: metadata.actualFieldKey || element.fieldKey || undefined,
+        actualFieldLabel: metadata.actualFieldLabel || element.label || element.text || undefined,
+        actualFieldId: metadata.actualFieldId || undefined,
+        actualFieldName: metadata.actualFieldName || undefined,
+        actualFieldSelector: metadata.actualFieldSelector || selector,
+        actualControlRole: metadata.actualControlRole || 'upload',
+        actualControlType: metadata.actualControlType || 'upload_trigger',
+        actualComponentType: metadata.actualComponentType || 'upload_trigger',
+      };
+    }
+
+    return null;
+  }
+
+  private async tryFindUploadDialogInputAfterTrigger(
+    state: PlaywrightSessionState,
+    beforeScopeUrls: Set<string>,
+    triggerMatch: UploadTriggerMatch,
+  ): Promise<UploadLocatorMatch | null> {
+    const scopes = this.getLocatorScopes(state);
+    let bestMatch: { score: number; match: UploadLocatorMatch } | null = null;
+
+    for (const entry of scopes) {
+      if (typeof entry.scope?.locator !== 'function') {
+        continue;
+      }
+
+      const fileInputCollection = entry.scope.locator('input[type="file"]');
+      const fileInputCount = await fileInputCollection.count().catch(() => 0);
+      if (fileInputCount === 0) {
+        continue;
+      }
+
+      const scopeUrl = typeof entry.scope?.url === 'function'
+        ? String(entry.scope.url() || '').trim()
+        : '';
+      const summary = typeof entry.scope?.evaluate === 'function'
+        ? await this.evaluateScopeScript<any>(entry.scope, UPLOAD_DIALOG_SCOPE_SUMMARY_SCRIPT, {}).catch(() => null)
+        : null;
+      const confirmSelector = typeof entry.scope?.evaluate === 'function'
+        ? await this.evaluateScopeScript<string | null>(entry.scope, UPLOAD_DIALOG_PRIMARY_ACTION_LOCATOR_SCRIPT, {}).catch(() => null)
+        : null;
+
+      let score = 0;
+      if (scopeUrl && !beforeScopeUrls.has(scopeUrl)) {
+        score += 1800;
+      }
+      if (/(?:upload|attach|file|上传|附件|文件)/i.test(scopeUrl)) {
+        score += 1400;
+      }
+      if (summary?.hasUploadSemantics) {
+        score += 900;
+      }
+      if (confirmSelector) {
+        score += 700;
+      }
+      if (entry.description.startsWith('frame:')) {
+        score += 200;
+      }
+      if (fileInputCount === 1) {
+        score += 100;
+      }
+
+      const locator = fileInputCollection.first();
+      const metadata = await this.readUploadLocatorMetadata(locator);
+      const confirmLocator = confirmSelector
+        ? entry.scope.locator(confirmSelector).first()
+        : null;
+      const match: UploadLocatorMatch = {
+        locator,
+        scope: entry.scope,
+        requestFieldName: this.normalizeUploadRequestFieldName(
+          await this.readLocatorRequestFieldName(locator),
+        ),
+        actualFieldKey: triggerMatch.actualFieldKey,
+        actualFieldLabel: triggerMatch.actualFieldLabel,
+        actualFieldId: triggerMatch.actualFieldId,
+        actualFieldName: triggerMatch.actualFieldName,
+        actualFieldSelector: triggerMatch.actualFieldSelector,
+        actualControlRole: triggerMatch.actualControlRole || 'upload',
+        actualControlType: triggerMatch.actualControlType || metadata.actualControlType || 'upload',
+        actualComponentType: triggerMatch.actualComponentType || metadata.actualComponentType || 'upload_dialog',
+        postSetInputFiles: async (inputFiles: any[]) => {
+          if (confirmLocator) {
+            const confirmCount = await confirmLocator.count().catch(() => 0);
+            if (confirmCount > 0) {
+              await this.clickLocatorWithFallback(confirmLocator);
+            }
+          }
+          await this.waitForTriggeredUploadCommit(state.page, triggerMatch.locator, inputFiles, confirmLocator);
+        },
+      };
+
+      if (!bestMatch || score > bestMatch.score) {
+        bestMatch = { score, match };
+      }
+    }
+
+    return bestMatch?.match || null;
+  }
+
   private async resolveUploadLocator(
     session: BrowserSessionRecord,
     element: BrowserSnapshotElement | undefined,
@@ -2826,9 +4911,76 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
       return inferredMatch;
     }
 
+    const triggeredDialogMatch = await this.findTriggeredUploadDialogLocator(session, element);
+    if (triggeredDialogMatch) {
+      return triggeredDialogMatch;
+    }
+
     const uniqueFileInput = await this.findUniqueFileInputLocator(scopes);
     if (uniqueFileInput) {
-      return uniqueFileInput;
+      const uniqueLooksLikeAttachment = await uniqueFileInput.locator.evaluate((node: any) => {
+        const normalize = (value: string | null | undefined) => String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        const isElementNode = (value: any) => Boolean(value) && typeof value === 'object' && Number(value.nodeType) === 1 && typeof value.tagName === 'string';
+        const collectText = (element: any) => {
+          if (!isElementNode(element)) return '';
+          return normalize([
+            element.getAttribute?.('name'),
+            element.getAttribute?.('id'),
+            element.getAttribute?.('title'),
+            element.getAttribute?.('aria-label'),
+            element.getAttribute?.('placeholder'),
+            element.getAttribute?.('class'),
+            element.parentElement?.textContent,
+            element.closest?.('label')?.textContent,
+            element.previousElementSibling?.textContent,
+            element.nextElementSibling?.textContent,
+          ].filter(Boolean).join(' '));
+        };
+        const tagName = normalize(node?.tagName || '');
+        const type = normalize(node?.getAttribute?.('type') || node?.type || '');
+        const text = collectText(node);
+        return tagName === 'input'
+          && type === 'file'
+          && /(?:附件|上传|文件|材料|upload|attach|file)/i.test(text);
+      }).catch(() => false);
+      if (uniqueLooksLikeAttachment === true) {
+        return uniqueFileInput;
+      }
+    }
+
+    return null;
+  }
+
+  private async findTriggeredUploadDialogLocator(
+    session: BrowserSessionRecord,
+    element: BrowserSnapshotElement,
+  ): Promise<UploadLocatorMatch | null> {
+    const state = await this.ensureSession(session);
+    const triggerMatch = await this.resolveObservedUploadTriggerLocator(session, element);
+    if (!triggerMatch) {
+      return null;
+    }
+
+    const beforeScopeUrls = new Set(
+      this.getLocatorScopes(state)
+        .map((entry) => typeof entry.scope?.url === 'function' ? String(entry.scope.url() || '').trim() : '')
+        .filter(Boolean),
+    );
+
+    await this.clickLocatorWithFallback(triggerMatch.locator);
+
+    const deadline = Date.now() + 10000;
+    while (Date.now() <= deadline) {
+      const dialogMatch = await this.tryFindUploadDialogInputAfterTrigger(state, beforeScopeUrls, triggerMatch);
+      if (dialogMatch) {
+        return dialogMatch;
+      }
+
+      if (typeof state.page.waitForTimeout === 'function') {
+        await state.page.waitForTimeout(250).catch(() => undefined);
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
     }
 
     return null;
@@ -2845,6 +4997,7 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
         return {
           locator: nestedLocator,
           requestFieldName: await this.readLocatorRequestFieldName(nestedLocator),
+          ...(await this.readUploadLocatorMetadata(nestedLocator)),
         };
       }
 
@@ -2870,6 +5023,7 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
       return {
         locator: directLocator,
         requestFieldName: await this.readLocatorRequestFieldName(directLocator),
+        ...(await this.readUploadLocatorMetadata(directLocator)),
       };
     }
 
@@ -3031,6 +5185,23 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     return null;
   }
 
+  private async evaluateScopeScript<T = unknown>(
+    scope: any,
+    script: string,
+    input: Record<string, any> = {},
+  ): Promise<T> {
+    if (typeof scope?.evaluate !== 'function') {
+      throw new Error('Browser scope does not support evaluate');
+    }
+    return scope.evaluate(({ scriptSource, executionInput }: any) => {
+      const evaluator = new Function('input', String(scriptSource || ''));
+      return evaluator(executionInput || {});
+    }, {
+      scriptSource: script,
+      executionInput: input,
+    }) as Promise<T>;
+  }
+
   private collectUploadLocatorLabels(element: BrowserSnapshotElement) {
     return Array.from(new Set([
       element.label,
@@ -3051,6 +5222,9 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
   ): Promise<UploadLocatorMatch | null> {
     for (const entry of scopes) {
       const locator = buildLocator(entry.scope);
+      if (!locator || typeof locator.count !== 'function') {
+        continue;
+      }
       const count = await locator.count().catch(() => 0);
       if (!count) {
         continue;
@@ -3107,6 +5281,14 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
       ? {
           locator: matched.locator,
           requestFieldName: matched.requestFieldName,
+          actualFieldKey: matched.actualFieldKey,
+          actualFieldLabel: matched.actualFieldLabel,
+          actualFieldId: matched.actualFieldId,
+          actualFieldName: matched.actualFieldName,
+          actualFieldSelector: matched.actualFieldSelector,
+          actualControlRole: matched.actualControlRole,
+          actualControlType: matched.actualControlType,
+          actualComponentType: matched.actualComponentType,
         }
       : null;
   }
@@ -3170,6 +5352,14 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
           candidateId: `scope-${scopeIndex}:${candidate.index}`,
           locator: entry.scope.locator('input[type="file"]').nth(candidate.index),
           requestFieldName: candidate.requestFieldName || undefined,
+          actualFieldKey: candidate.inputName || candidate.inputId || candidate.requestFieldName || undefined,
+          actualFieldLabel: candidate.nearbyText || undefined,
+          actualFieldId: candidate.inputId || undefined,
+          actualFieldName: candidate.inputName || undefined,
+          actualFieldSelector: candidate.inputId ? `#${candidate.inputId}` : undefined,
+          actualControlRole: 'upload',
+          actualControlType: 'file',
+          actualComponentType: candidate.directMeta ? 'file_input' : undefined,
           scopeDescription: entry.description,
           scopeUrl: typeof entry.scope?.url === 'function' ? entry.scope.url() : undefined,
           inputName: candidate.inputName || undefined,
@@ -3208,6 +5398,10 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
     return {
       locator: matches[0].scope.locator('input[type="file"]').nth(matches[0].index),
       requestFieldName: matches[0].requestFieldName,
+      actualFieldKey: matches[0].requestFieldName || undefined,
+      actualFieldName: matches[0].requestFieldName || undefined,
+      actualControlRole: 'upload',
+      actualControlType: 'file',
     };
   }
 
@@ -3221,6 +5415,175 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
       }
       return String(node?.name || node?.id || '').trim();
     }).catch(() => '');
+  }
+
+  private async readLocatorFieldMetadata(locator: any): Promise<Partial<BrowserFieldOutcome>> {
+    if (!locator || typeof locator.evaluate !== 'function') {
+      return {};
+    }
+
+    const metadata = await Promise.resolve(locator.evaluate((node: any) => {
+      const tagName = typeof node?.tagName === 'string'
+        ? String(node.tagName).toLowerCase()
+        : '';
+      const readAttr = (name: string) => String(node?.getAttribute?.(name) || '').trim();
+      const cssEscape = (value: string) => {
+        const raw = String(value || '');
+        if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+          return CSS.escape(raw);
+        }
+        return raw.replace(/[^A-Za-z0-9_-]/g, '\\$&');
+      };
+      const parseValidateName = (value: string) => {
+        const raw = String(value || '');
+        const matched = raw.match(/name:\s*"?([^",}]+)"?/i);
+        return matched && matched[1] ? matched[1].trim() : '';
+      };
+      const cssPath = (element: any) => {
+        if (!element || typeof element.tagName !== 'string') {
+          return '';
+        }
+        if (element.id) {
+          return '#' + cssEscape(String(element.id));
+        }
+        const name = String(element?.getAttribute?.('name') || '').trim();
+        if (name) {
+          const nameSelector = `[name="${cssEscape(name)}"]`;
+          try {
+            if (document.querySelectorAll(nameSelector).length === 1) {
+              return nameSelector;
+            }
+          } catch {}
+          const typedNameSelector = tagName ? `${tagName}${nameSelector}` : nameSelector;
+          try {
+            if (document.querySelectorAll(typedNameSelector).length === 1) {
+              return typedNameSelector;
+            }
+          } catch {}
+        }
+        const parts: string[] = [];
+        let current = element;
+        while (current && parts.length < 7) {
+          let selector = String(current.tagName || '').toLowerCase();
+          const classes = String(current.getAttribute?.('class') || '')
+            .split(/\s+/g)
+            .filter((item) => /^[A-Za-z0-9_-]+$/.test(item))
+            .slice(0, 2);
+          if (classes.length > 0) {
+            selector += '.' + classes.map(cssEscape).join('.');
+          } else if (current.parentElement) {
+            const siblings = Array.from(current.parentElement.children).filter((item: any) => item.tagName === current.tagName);
+            selector += `:nth-of-type(${siblings.indexOf(current) + 1})`;
+          }
+          parts.unshift(selector);
+          current = current.parentElement;
+        }
+        return parts.join(' > ');
+      };
+      const resolveFieldKey = () => {
+        const direct = String(node?.name || node?.id || readAttr('data-field-name') || '').trim();
+        if (direct) {
+          return direct;
+        }
+        let current = node;
+        let depth = 0;
+        while (current && depth < 8) {
+          const validateName = parseValidateName(String(current?.getAttribute?.('validate') || ''));
+          if (validateName) {
+            return validateName;
+          }
+          const datasetFieldName = String(current?.dataset?.fieldName || current?.dataset?.name || '').trim();
+          if (datasetFieldName) {
+            return datasetFieldName;
+          }
+          current = current.parentElement;
+          depth += 1;
+        }
+        return '';
+      };
+      const componentType = readAttr('comptype')
+        || readAttr('data-comptype')
+        || readAttr('data-component')
+        || readAttr('data-role')
+        || (tagName === 'input' && readAttr('type') ? `input:${readAttr('type')}` : '');
+      return {
+        actualFieldKey: resolveFieldKey() || undefined,
+        actualFieldLabel: readAttr('aria-label') || readAttr('title') || readAttr('placeholder') || undefined,
+        actualFieldId: String(node?.id || '').trim() || undefined,
+        actualFieldName: String(node?.name || '').trim() || undefined,
+        actualFieldSelector: cssPath(node) || undefined,
+        actualControlRole: readAttr('role') || tagName || undefined,
+        actualControlType: componentType || readAttr('type') || tagName || undefined,
+        actualComponentType: componentType || undefined,
+      };
+    })).catch(() => ({}));
+    return metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+      ? metadata as Partial<BrowserFieldOutcome>
+      : {};
+  }
+
+  private async readUploadLocatorMetadata(locator: any): Promise<Partial<UploadLocatorMatch>> {
+    const metadata = await this.readLocatorFieldMetadata(locator);
+    return {
+      actualFieldKey: metadata.actualFieldKey || undefined,
+      actualFieldLabel: metadata.actualFieldLabel || undefined,
+      actualFieldId: metadata.actualFieldId || undefined,
+      actualFieldName: metadata.actualFieldName || undefined,
+      actualFieldSelector: metadata.actualFieldSelector || undefined,
+      actualControlRole: 'upload',
+      actualControlType: metadata.actualControlType === 'file' ? 'file' : 'upload',
+      actualComponentType: metadata.actualComponentType || undefined,
+    };
+  }
+
+  private normalizeUploadRequestFieldName(value: unknown) {
+    if (typeof value !== 'string') {
+      return undefined;
+    }
+    const normalized = value.trim();
+    if (!normalized) {
+      return undefined;
+    }
+    if (/^file\d*$/i.test(normalized)) {
+      return undefined;
+    }
+    return normalized;
+  }
+
+  private async waitForTriggeredUploadCommit(
+    page: any,
+    triggerLocator: any,
+    inputFiles: any[],
+    confirmLocator?: any,
+  ) {
+    const expectedNames = inputFiles
+      .map((item) => typeof item === 'string' ? path.basename(item) : String(item?.name || '').trim())
+      .filter(Boolean)
+      .map((value) => value.toLowerCase());
+    if (expectedNames.length === 0) {
+      return;
+    }
+
+    const deadline = Date.now() + 10000;
+    while (Date.now() <= deadline) {
+      const triggerValue = this.normalizeLocatorText(await this.readLocatorValue(triggerLocator) || '').toLowerCase();
+      if (expectedNames.some((name) => triggerValue.includes(name))) {
+        return;
+      }
+
+      if (confirmLocator) {
+        const confirmCount = await confirmLocator.count().catch(() => 0);
+        if (confirmCount === 0) {
+          return;
+        }
+      }
+
+      if (typeof page?.waitForTimeout === 'function') {
+        await page.waitForTimeout(250).catch(() => undefined);
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
   }
 
   private async describeUploadLocatorState(

@@ -1,24 +1,49 @@
 import { Injectable } from '@nestjs/common';
-import { LLMClientFactory, type BaseLLMClient, type LLMMessage } from '@uniflow/agent-kernel';
+import { LLMClientFactory, sanitizeStructuredData, type BaseLLMClient, type LLMMessage } from '@uniflow/agent-kernel';
 import { randomUUID } from 'crypto';
 import {
   buildRuntimeFieldContractsFromPreflight,
+  collectExecutablePageFieldKeys,
+  expandRuntimeFieldIdentityAliases,
   extractPreflightValuesFromExecutionPayload,
   hasPageFlowNetworkRequest,
-  isRuntimeVerifiedPageField,
+  isHardRuntimePageField,
+  isRuntimeCandidateOnlyPageField,
+  isSemanticOnlyPageField,
   isDirectLinkPageFlowDefinition,
   resolveProcessRuntimeManifest,
+  runtimeFieldIdentitiesMatch,
   shouldExposePageFieldToApplicant,
+  type PageNetworkMappingRule,
+  type PageActionDefinition,
+  type PageNetworkRequestDefinition,
+  type PageStepDefinition,
   type RuntimeFieldContract,
 } from '@uniflow/shared-types';
 import type {
   DeliveryStatusExecutionResult,
   DeliverySubmitExecutionResult,
 } from '../delivery-runtime/delivery-agent.types';
+import type { RuntimeExecutionObserver } from '../delivery-runtime/runtime-execution-observer';
+import type { PageFlowFieldProbeAttempt } from '../adapter-runtime/page-flow-executor';
 import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
 import { PrismaService } from '../common/prisma.service';
-import { inferSubmissionCompletionKind } from '../common/submission-status.util';
+import {
+  hasConfirmedStatusQueryBusinessTruth,
+  inferSubmissionCompletionKind,
+} from '../common/submission-status.util';
 import { DeliveryOrchestratorService } from '../delivery-runtime/delivery-orchestrator.service';
+import { isStubExecutionMetadata } from '../delivery-runtime/delivery-mode.util';
+import { BootstrapRuntimeFieldProbeExecutorService } from './bootstrap-runtime-field-probe-executor.service';
+import { BootstrapRuntimeProberService } from './bootstrap-runtime-prober.service';
+import type {
+  BootstrapRuntimeDynamicStatusDiscoveryInput,
+  BootstrapRuntimeFieldProbeResult,
+  BootstrapRuntimeFieldProbeSummary,
+  BootstrapRuntimeProbeAttempt,
+  BootstrapRuntimeStatusDiscoveryOutcome,
+} from './bootstrap-runtime-prober.types';
+import { BootstrapRuntimeProbeExecutionError } from './bootstrap-runtime-prober.types';
 
 export type BootstrapRuntimeProbeStatus = 'passed' | 'blocked' | 'failed';
 export type BootstrapRuntimeProbeOverall = 'passed' | 'partial' | 'failed';
@@ -57,17 +82,49 @@ export type BootstrapRuntimeProbeResult = {
     generated: boolean;
     filled: boolean;
     evidence?: Array<string>;
+    runtimeCandidateOnly?: boolean;
   }>;
+  fieldProbeResults?: BootstrapRuntimeFieldProbeResult[];
+  fieldProbeSummary?: BootstrapRuntimeFieldProbeSummary;
   businessRecordEvidence?: {
     hasBusinessRecord: boolean;
     recordIds: string[];
     queryConfirmed: boolean;
+    submitConfirmed?: boolean;
     completionKind: 'draft' | 'submitted' | 'unknown';
   };
+  probeAttempts?: BootstrapRuntimeProbeAttempt[];
+  probeSummary?: {
+    totalAttempts: number;
+    submitAttempts: number;
+    fieldProbeAttempts: number;
+    statusQueryAttempts: number;
+    llmAssistUsed: boolean;
+    confirmedBy: 'declared_query_status' | 'dynamic_query_status' | 'field_probe' | null;
+  };
   endpointChecks: BootstrapRuntimeProbeEndpointCheck[];
+  diagnostics?: Record<string, any>;
+};
+
+type BootstrapRuntimeProbeDiagnosticTrace = {
+  stage: string;
+  stages: Array<{
+    stage: string;
+    at: string;
+    details?: Record<string, any>;
+  }>;
+};
+
+type BootstrapRuntimeProbeExecutionControl = {
+  observer: RuntimeExecutionObserver;
+  abort: () => void;
 };
 
 type BusinessRecordEvidence = NonNullable<BootstrapRuntimeProbeResult['businessRecordEvidence']>;
+
+type DynamicPageFlowStatusCandidate =
+  | { kind: 'network'; networkStatus: PageNetworkRequestDefinition }
+  | { kind: 'browser'; queryStatusAction: PageActionDefinition };
 
 type BootstrapResolvedValidationAuth =
   | {
@@ -79,6 +136,10 @@ type BootstrapResolvedValidationAuth =
       result: BootstrapRuntimeProbeResult;
     };
 
+const DEFAULT_RUNTIME_PROBE_TIMEOUT_MS = 120_000;
+const MAX_RUNTIME_PROBE_TIMEOUT_MS = 270_000;
+const MIN_RUNTIME_PROBE_TIMEOUT_MS = 10;
+
 @Injectable()
 export class BootstrapRuntimeProbeValidationService {
   private llmClient: BaseLLMClient | null = null;
@@ -87,6 +148,8 @@ export class BootstrapRuntimeProbeValidationService {
     private readonly prisma: PrismaService,
     private readonly adapterRuntimeService: AdapterRuntimeService,
     private readonly deliveryOrchestrator: DeliveryOrchestratorService,
+    private readonly runtimeProber: BootstrapRuntimeProberService,
+    private readonly fieldProbeExecutor: BootstrapRuntimeFieldProbeExecutorService,
   ) {}
 
   async validateRuntime(input: {
@@ -108,6 +171,7 @@ export class BootstrapRuntimeProbeValidationService {
     accessMode?: BootstrapRuntimeProbeAccessMode | null;
   }): Promise<BootstrapRuntimeProbeResult> {
     const checkedAt = new Date().toISOString();
+    const trace = this.createProbeDiagnosticTrace('received');
     const definition = this.resolveDefinition(input.uiHints);
     if (!definition) {
       return {
@@ -119,10 +183,20 @@ export class BootstrapRuntimeProbeValidationService {
         failureType: 'missing_submit',
         repairable: false,
         endpointChecks: [],
+        diagnostics: this.finalizeProbeDiagnosticTrace(trace, {
+          reason: 'definition_not_loaded',
+        }),
       };
     }
 
+    this.appendProbeDiagnosticTrace(trace, 'definition_loaded', {
+      processCode: input.processCode,
+      processName: input.processName,
+    });
     const accessMode = this.resolveProbeAccessMode(input.accessMode, input.uiHints, definition);
+    this.appendProbeDiagnosticTrace(trace, 'access_mode_resolved', {
+      accessMode,
+    });
     const submitAvailable = accessMode === 'api'
       ? this.hasApiSubmitCapability(input.uiHints, definition)
       : this.hasPageFlowSubmitCapability(definition);
@@ -156,11 +230,19 @@ export class BootstrapRuntimeProbeValidationService {
           failureType: item.category === 'submit' ? 'missing_submit' : 'missing_submit',
           reason: item.category === 'submit' ? '未检测到可执行提交链路' : '提交链路未就绪，未执行状态查询',
         })),
+        diagnostics: this.finalizeProbeDiagnosticTrace(trace, {
+          reason: 'submit_capability_missing',
+          accessMode,
+        }),
       };
     }
 
     try {
       const connector = await this.resolveValidationConnector(input);
+      this.appendProbeDiagnosticTrace(trace, 'connector_resolved', {
+        connectorId: connector.id,
+        temporary: connector.temporary,
+      });
       try {
         const resolvedAuth = await this.resolveValidationAuth({
           checkedAt,
@@ -174,10 +256,25 @@ export class BootstrapRuntimeProbeValidationService {
           definition,
         });
         if (!resolvedAuth.ok) {
-          return (resolvedAuth as Extract<BootstrapResolvedValidationAuth, { ok: false }>).result;
+          const authFailure = resolvedAuth as Extract<BootstrapResolvedValidationAuth, { ok: false }>;
+          this.appendProbeDiagnosticTrace(trace, 'auth_resolution_failed', {
+            reason: authFailure.result.reason,
+            failureType: authFailure.result.failureType,
+          });
+          const authFailureResult = authFailure.result;
+          return {
+            ...authFailureResult,
+            diagnostics: this.finalizeProbeDiagnosticTrace(trace, {
+              reason: 'auth_resolution_failed',
+              failureType: authFailureResult.failureType,
+            }),
+          };
         }
 
         const authReadiness = this.evaluateAuthReadiness(resolvedAuth.authConfig, definition);
+        this.appendProbeDiagnosticTrace(trace, 'auth_readiness_evaluated', {
+          ready: authReadiness.ready,
+        });
         if (!authReadiness.ready) {
           return {
             status: 'blocked',
@@ -195,10 +292,17 @@ export class BootstrapRuntimeProbeValidationService {
               failureType: 'auth_failed',
               reason: authReadiness.reason,
             })),
+            diagnostics: this.finalizeProbeDiagnosticTrace(trace, {
+              reason: 'auth_not_ready',
+              failureType: 'auth_failed',
+            }),
           };
         }
 
         const safeCompletionKind = this.inferSafeCompletionKind(definition);
+        this.appendProbeDiagnosticTrace(trace, 'safe_completion_kind_inferred', {
+          safeCompletionKind,
+        });
         if (safeCompletionKind !== 'draft') {
           return {
             status: 'blocked',
@@ -216,6 +320,10 @@ export class BootstrapRuntimeProbeValidationService {
               failureType: 'purpose_mismatch',
               reason: '当前流程未明确标记为草稿/保存待发安全终态',
             })),
+            diagnostics: this.finalizeProbeDiagnosticTrace(trace, {
+              reason: 'unsafe_completion_kind',
+              safeCompletionKind,
+            }),
           };
         }
 
@@ -223,6 +331,10 @@ export class BootstrapRuntimeProbeValidationService {
           definition,
           this.resolveAutoValidationFormData(definition),
         );
+        this.appendProbeDiagnosticTrace(trace, 'auto_validation_prepared', {
+          missingRequiredFields: preparedPayload.missingRequiredFields,
+          declaredFieldCount: preparedPayload.declaredFieldCoverage.length,
+        });
         if (preparedPayload.missingRequiredFields.length > 0) {
           return {
             status: 'blocked',
@@ -230,22 +342,56 @@ export class BootstrapRuntimeProbeValidationService {
             reason: `系统已完成接入校验，但存在无法生成初始化试跑值的声明字段：${preparedPayload.missingRequiredFields.join('、')}`,
             checkedMode: 'system_preflight',
             checkedAt,
-            failureType: 'param_error',
-            repairable: true,
-            declaredFieldCoverage: preparedPayload.declaredFieldCoverage,
+              failureType: 'param_error',
+              repairable: true,
+              declaredFieldCoverage: preparedPayload.declaredFieldCoverage,
             endpointChecks: endpointChecks.map((item) => ({
               ...item,
               status: 'skipped',
               reachable: item.category === 'submit',
               usable: false,
               failureType: 'param_error',
-              reason: '声明字段缺少初始化试跑值',
-            })),
+                reason: '声明字段缺少初始化试跑值',
+              })),
+            diagnostics: this.finalizeProbeDiagnosticTrace(trace, {
+              reason: 'missing_required_fields',
+              missingRequiredFields: preparedPayload.missingRequiredFields,
+            }),
           };
         }
 
         if (accessMode === 'api') {
-          return await this.validateApiRuntime({
+          this.appendProbeDiagnosticTrace(trace, 'api_runtime_selected');
+          return await this.runWithRuntimeProbeDeadline(
+            (control) => this.validateApiRuntime({
+              input,
+              checkedAt,
+              connector,
+              definition,
+              endpointChecks,
+              statusAvailable,
+              formData: preparedPayload.formData,
+              attachments: preparedPayload.attachments,
+              declaredFieldCoverage: preparedPayload.declaredFieldCoverage,
+              safeCompletionKind,
+        trace,
+        runtimeObserver: control.observer,
+            }),
+            {
+              checkedAt,
+              processCode: input.processCode,
+              processName: input.processName,
+              accessMode,
+              definition,
+              endpointChecks,
+              trace,
+            },
+          );
+        }
+
+        this.appendProbeDiagnosticTrace(trace, 'page_flow_runtime_selected');
+        return await this.runWithRuntimeProbeDeadline(
+          (control) => this.validatePageFlowRuntime({
             input,
             checkedAt,
             connector,
@@ -256,21 +402,18 @@ export class BootstrapRuntimeProbeValidationService {
             attachments: preparedPayload.attachments,
             declaredFieldCoverage: preparedPayload.declaredFieldCoverage,
             safeCompletionKind,
+            trace,
+            runtimeObserver: control.observer,
+          }),
+          {
+            checkedAt,
+            processCode: input.processCode,
+            processName: input.processName,
+            accessMode,
+            definition,
+            endpointChecks,
+            trace,
           });
-        }
-
-        return await this.validatePageFlowRuntime({
-          input,
-          checkedAt,
-          connector,
-          definition,
-          endpointChecks,
-          statusAvailable,
-          formData: preparedPayload.formData,
-          attachments: preparedPayload.attachments,
-          declaredFieldCoverage: preparedPayload.declaredFieldCoverage,
-          safeCompletionKind,
-        });
       } finally {
         if (connector.temporary) {
           await this.prisma.connector.delete({
@@ -279,6 +422,10 @@ export class BootstrapRuntimeProbeValidationService {
         }
       }
     } catch (error: any) {
+      const probeAttempts = error instanceof BootstrapRuntimeProbeExecutionError
+        ? error.probeAttempts
+        : undefined;
+      const probeSummary = this.summarizeProbeAttempts(probeAttempts, false);
       return this.buildUnexpectedProbeFailureResult({
         checkedAt,
         processCode: input.processCode,
@@ -287,8 +434,131 @@ export class BootstrapRuntimeProbeValidationService {
         definition,
         reason: error?.message || 'unknown error',
         failureType: this.mapUnexpectedProbeFailureType(error),
+        diagnostics: this.finalizeProbeDiagnosticTrace(trace, {
+          reason: 'unexpected_failure',
+          errorMessage: error?.message || 'unknown error',
+          probeSummary,
+        }),
+        probeAttempts,
       });
     }
+  }
+
+  private async runWithRuntimeProbeDeadline(
+    action: (control: BootstrapRuntimeProbeExecutionControl) => Promise<BootstrapRuntimeProbeResult>,
+    input: {
+      checkedAt: string;
+      processCode: string;
+      processName: string;
+      accessMode: 'api' | 'page_flow';
+      definition: Record<string, any>;
+      endpointChecks: BootstrapRuntimeProbeEndpointCheck[];
+      trace: BootstrapRuntimeProbeDiagnosticTrace;
+    },
+  ): Promise<BootstrapRuntimeProbeResult> {
+    const timeoutMs = this.resolveRuntimeProbeTimeoutMs();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const abortController = new AbortController();
+    const observer: RuntimeExecutionObserver = {
+      signal: abortController.signal,
+      stage: (stage, details) => {
+        this.appendProbeDiagnosticTrace(input.trace, stage, details);
+      },
+    };
+    const actionPromise = action({
+      observer,
+      abort: () => abortController.abort(),
+    });
+    actionPromise.catch(() => undefined);
+    const timeoutPromise = new Promise<BootstrapRuntimeProbeResult>((resolve) => {
+      timer = setTimeout(() => {
+        abortController.abort();
+        resolve(this.buildRuntimeProbeTimeoutResult({
+          ...input,
+          timeoutMs,
+        }));
+      }, timeoutMs);
+    });
+
+    try {
+      return await Promise.race([actionPromise, timeoutPromise]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private buildRuntimeProbeTimeoutResult(input: {
+    checkedAt: string;
+    processCode: string;
+    processName: string;
+    accessMode: 'api' | 'page_flow';
+    definition: Record<string, any>;
+    endpointChecks: BootstrapRuntimeProbeEndpointCheck[];
+    trace: BootstrapRuntimeProbeDiagnosticTrace;
+    timeoutMs: number;
+  }): BootstrapRuntimeProbeResult {
+    const activeStage = String(input.trace.stage || '').trim() || 'runtime_probe_started';
+    const activeCategory = activeStage.includes('status_query') ? 'status_query' : 'submit';
+    const seconds = Math.max(1, Math.round(input.timeoutMs / 1000));
+    const reason = `系统自动试跑超时：超过 ${seconds} 秒仍未完成，当前停留在 ${activeStage}`;
+    const failureType = 'probe_timeout';
+
+    return {
+      status: 'failed',
+      overall: 'failed',
+      reason,
+      checkedMode: 'system_submit_probe',
+      checkedAt: input.checkedAt,
+      failureType,
+      repairable: true,
+      endpointChecks: input.endpointChecks.map((item) => {
+        const isActiveEndpoint = item.category === activeCategory
+          || (activeCategory === 'status_query' && (item.category === 'query' || item.category === 'status'));
+        if (isActiveEndpoint) {
+          return {
+            ...item,
+            status: 'failed',
+            checkedWith: 'system_submit_probe',
+            reachable: item.reachable || activeCategory === 'status_query',
+            usable: false,
+            failureType,
+            reason,
+          };
+        }
+        return {
+          ...item,
+          status: 'skipped',
+          checkedWith: 'system_submit_probe',
+          reachable: false,
+          usable: false,
+          reason: activeCategory === 'submit'
+            ? '提交试跑超时，未执行后续状态查询'
+            : '状态查询试跑超时，未确认最终业务记录',
+        };
+      }),
+      diagnostics: this.finalizeProbeDiagnosticTrace(input.trace, {
+        reason: 'runtime_probe_timeout',
+        failureType,
+        timeoutMs: input.timeoutMs,
+        timedOutStage: activeStage,
+        accessMode: input.accessMode,
+        processCode: input.processCode,
+        processName: input.processName,
+      }),
+    };
+  }
+
+  private resolveRuntimeProbeTimeoutMs() {
+    const rawValue = Number(process.env.BOOTSTRAP_RUNTIME_PROBE_TIMEOUT_MS);
+    if (!Number.isFinite(rawValue) || rawValue <= 0) {
+      return DEFAULT_RUNTIME_PROBE_TIMEOUT_MS;
+    }
+    return Math.max(
+      MIN_RUNTIME_PROBE_TIMEOUT_MS,
+      Math.min(MAX_RUNTIME_PROBE_TIMEOUT_MS, Math.floor(rawValue)),
+    );
   }
 
   private async validateApiRuntime(input: {
@@ -316,7 +586,10 @@ export class BootstrapRuntimeProbeValidationService {
     }>;
     declaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>;
     safeCompletionKind: 'draft' | 'submitted';
+    trace: BootstrapRuntimeProbeDiagnosticTrace;
+    runtimeObserver?: RuntimeExecutionObserver;
   }): Promise<BootstrapRuntimeProbeResult> {
+    this.appendProbeDiagnosticTrace(input.trace, 'api_adapter_creating');
     const requestedFlow = [{
       flowCode: input.input.processCode,
       flowName: input.input.processName,
@@ -348,11 +621,19 @@ export class BootstrapRuntimeProbeValidationService {
           failureType: 'missing_submit',
           reason: item.category === 'submit' ? '未找到可用的 API 适配器' : '提交链路未就绪，未执行状态查询',
         })),
+        diagnostics: this.finalizeProbeDiagnosticTrace(input.trace, {
+          reason: 'api_adapter_missing',
+          failureType: 'missing_submit',
+        }),
       };
     }
 
     try {
       const health = await adapter.healthCheck();
+      this.appendProbeDiagnosticTrace(input.trace, 'api_health_checked', {
+        healthy: health.healthy,
+        message: health.message || null,
+      });
       if (!health.healthy) {
         return {
           status: 'failed',
@@ -370,10 +651,17 @@ export class BootstrapRuntimeProbeValidationService {
             failureType: 'network_unreachable',
             reason: health.message || '接口健康检查未通过',
           })),
+          diagnostics: this.finalizeProbeDiagnosticTrace(input.trace, {
+            reason: 'api_health_check_failed',
+            failureType: 'network_unreachable',
+            message: health.message || null,
+          }),
         };
       }
 
-      const execution = await this.deliveryOrchestrator.submit({
+      this.appendProbeDiagnosticTrace(input.trace, 'api_submit_started');
+      const probeExecution = await this.runtimeProber.probeExecution({
+        accessMode: 'api',
         templateId: input.input.templateId || undefined,
         connectorId: input.connector.id,
         processCode: input.input.processCode,
@@ -383,44 +671,23 @@ export class BootstrapRuntimeProbeValidationService {
         userId: input.input.userId,
         formData: input.formData,
         attachments: input.attachments,
-        selectedPath: 'api',
-        fallbackPolicy: [],
-        idempotencyKey: `bootstrap-runtime-validation:${input.input.processCode}:${randomUUID()}`,
+        queryPaths: this.getProcessRuntimeQueryPaths(input.input.uiHints, input.definition),
+        statusAvailable: input.statusAvailable,
+        runtimeObserver: input.runtimeObserver,
       });
-
-      let queryResult: DeliveryStatusExecutionResult | null = null;
-      const queryPaths = this.getProcessRuntimeQueryPaths(input.input.uiHints, input.definition);
-      if (execution.submitResult.success && queryPaths.length > 0) {
-        const submissionId = String(execution.submitResult.submissionId || '').trim();
-        if (submissionId) {
-          try {
-            queryResult = await this.deliveryOrchestrator.queryStatus({
-              templateId: input.input.templateId || undefined,
-              connectorId: input.connector.id,
-              processCode: input.input.processCode,
-              processName: input.input.processName,
-              uiHints: input.input.uiHints,
-              tenantId: input.input.tenantId,
-              userId: input.input.userId,
-              submissionId,
-              selectedPath: queryPaths[0] || null,
-              fallbackPolicy: queryPaths.slice(1),
-              traceId: `bootstrap-runtime-validation-query:${input.input.processCode}:${randomUUID()}`,
-            });
-          } catch {
-            queryResult = null;
-          }
-        }
-      }
 
       return this.buildExecutionResult({
         checkedAt: input.checkedAt,
         endpointChecks: input.endpointChecks,
-        execution,
-        queryResult,
-        statusAvailable: input.statusAvailable,
+        execution: probeExecution.execution,
+        queryResult: probeExecution.queryResult,
+        statusAvailable: probeExecution.statusAvailable,
         safeCompletionKind: input.safeCompletionKind,
         declaredFieldCoverage: input.declaredFieldCoverage,
+        probeAttempts: probeExecution.probeAttempts,
+        llmAssistUsed: probeExecution.llmAssistUsed,
+        trace: input.trace,
+        formData: input.formData,
       });
     } finally {
       await this.adapterRuntimeService.destroyAdapter(adapter).catch(() => undefined);
@@ -452,8 +719,12 @@ export class BootstrapRuntimeProbeValidationService {
     }>;
     declaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>;
     safeCompletionKind: 'draft' | 'submitted';
+    trace: BootstrapRuntimeProbeDiagnosticTrace;
+    runtimeObserver?: RuntimeExecutionObserver;
   }): Promise<BootstrapRuntimeProbeResult> {
-    const execution = await this.deliveryOrchestrator.submit({
+    this.appendProbeDiagnosticTrace(input.trace, 'page_flow_submit_started');
+    const probeExecution = await this.runtimeProber.probeExecution({
+      accessMode: 'page_flow',
       templateId: input.input.templateId || undefined,
       connectorId: input.connector.id,
       processCode: input.input.processCode,
@@ -463,43 +734,1031 @@ export class BootstrapRuntimeProbeValidationService {
       userId: input.input.userId,
       formData: input.formData,
       attachments: input.attachments,
-      idempotencyKey: `bootstrap-runtime-validation:${input.input.processCode}:${randomUUID()}`,
+      queryPaths: this.getProcessRuntimeQueryPaths(input.input.uiHints, input.definition),
+      statusAvailable: input.statusAvailable,
+      runtimeObserver: input.runtimeObserver,
+      attemptDynamicStatusDiscovery: (discoveryInput) => this.attemptDynamicPageFlowStatusDiscovery({
+        ...discoveryInput,
+        definition: input.definition,
+        trace: input.trace,
+      }),
     });
-
-    let queryResult: DeliveryStatusExecutionResult | null = null;
-    const queryPaths = this.getProcessRuntimeQueryPaths(input.input.uiHints, input.definition);
-    if (execution.submitResult.success && queryPaths.length > 0) {
-      const submissionId = String(execution.submitResult.submissionId || '').trim();
-      if (submissionId) {
-        try {
-          queryResult = await this.deliveryOrchestrator.queryStatus({
-            templateId: input.input.templateId || undefined,
-            connectorId: input.connector.id,
-            processCode: input.input.processCode,
-            processName: input.input.processName,
-            uiHints: input.input.uiHints,
-            tenantId: input.input.tenantId,
-            userId: input.input.userId,
-            submissionId,
-            selectedPath: queryPaths[0] || null,
-            fallbackPolicy: queryPaths.slice(1),
-            traceId: `bootstrap-runtime-validation-query:${input.input.processCode}:${randomUUID()}`,
-          });
-        } catch {
-          queryResult = null;
-        }
-      }
+    const initialResult = this.buildExecutionResult({
+      checkedAt: input.checkedAt,
+      endpointChecks: input.endpointChecks,
+      execution: probeExecution.execution,
+      queryResult: probeExecution.queryResult,
+      statusAvailable: probeExecution.statusAvailable,
+      safeCompletionKind: input.safeCompletionKind,
+      declaredFieldCoverage: input.declaredFieldCoverage,
+      probeAttempts: probeExecution.probeAttempts,
+      llmAssistUsed: probeExecution.llmAssistUsed,
+      trace: input.trace,
+      formData: input.formData,
+    });
+    const refinedExecution = await this.retryFieldProbeQueueIfNeeded({
+      input: {
+        ...input.input,
+        connectorId: input.connector.id,
+      },
+      formData: input.formData,
+      attachments: input.attachments,
+      runtimeObserver: input.runtimeObserver,
+      initialResult,
+      initialExecution: probeExecution,
+    });
+    if (!refinedExecution) {
+      return initialResult;
     }
 
     return this.buildExecutionResult({
       checkedAt: input.checkedAt,
       endpointChecks: input.endpointChecks,
-      execution,
-      queryResult,
-      statusAvailable: input.statusAvailable,
+      execution: refinedExecution.execution,
+      queryResult: refinedExecution.queryResult,
+      statusAvailable: refinedExecution.statusAvailable,
       safeCompletionKind: input.safeCompletionKind,
       declaredFieldCoverage: input.declaredFieldCoverage,
+      probeAttempts: refinedExecution.probeAttempts,
+      llmAssistUsed: refinedExecution.llmAssistUsed,
+      trace: input.trace,
+      formData: input.formData,
     });
+  }
+
+  private async retryFieldProbeQueueIfNeeded(input: {
+    input: {
+      tenantId: string;
+      templateId?: string | null;
+      connectorId: string;
+      processCode: string;
+      processName: string;
+      uiHints: Record<string, any>;
+      userId?: string;
+    };
+    formData: Record<string, any>;
+    attachments: Array<{
+      filename: string;
+      content: Buffer;
+      mimeType?: string;
+      fieldKey?: string | null;
+    }>;
+    runtimeObserver?: RuntimeExecutionObserver;
+    initialResult: BootstrapRuntimeProbeResult;
+    initialExecution: {
+      execution: DeliverySubmitExecutionResult;
+      queryResult: DeliveryStatusExecutionResult | null;
+      statusAvailable: boolean;
+      probeAttempts: BootstrapRuntimeProbeAttempt[];
+      llmAssistUsed: boolean;
+    };
+  }) {
+    const unresolvedFieldProbeResults = (Array.isArray(input.initialResult.fieldProbeResults)
+      ? input.initialResult.fieldProbeResults
+      : [])
+      .filter((item) => item.probeStatus === 'needs_probe' || item.probeStatus === 'blocked');
+    if (unresolvedFieldProbeResults.length === 0) {
+      return null;
+    }
+
+    const extractedValues = extractPreflightValuesFromExecutionPayload(input.initialExecution.execution.submitResult)
+      || extractPreflightValuesFromExecutionPayload(input.initialExecution.execution.packet);
+    if (!extractedValues || Object.keys(extractedValues).length === 0) {
+      return null;
+    }
+
+    const definition = this.resolveDefinition(input.input.uiHints);
+    if (!definition) {
+      return null;
+    }
+
+    const queueResult = await this.fieldProbeExecutor.executeQueue({
+      templateId: input.input.templateId || undefined,
+      connectorId: input.input.connectorId,
+      processCode: input.input.processCode,
+      processName: input.input.processName,
+      uiHints: input.input.uiHints,
+      definition,
+      tenantId: input.input.tenantId,
+      userId: input.input.userId,
+      formData: input.formData,
+      attachments: input.attachments,
+      queryPaths: this.getProcessRuntimeQueryPaths(input.input.uiHints, definition),
+      statusAvailable: input.initialExecution.statusAvailable,
+      fieldProbeResults: unresolvedFieldProbeResults,
+      baselineSnapshot: this.resolveExecutionBaselineSnapshot(input.initialExecution.execution),
+      baselineExtractedValues: this.resolveExecutionBaselineExtractedValues(input.initialExecution.execution),
+      runtimeObserver: input.runtimeObserver,
+    });
+    if (!queueResult.finalProbeExecution) {
+      return null;
+    }
+
+    return {
+      execution: queueResult.finalProbeExecution.execution,
+      queryResult: queueResult.finalProbeExecution.queryResult,
+      statusAvailable: queueResult.finalProbeExecution.statusAvailable,
+      probeAttempts: [
+        ...input.initialExecution.probeAttempts,
+        ...queueResult.runs.flatMap((run) => run.probeExecution.probeAttempts),
+        ...queueResult.attempts,
+        ...queueResult.finalProbeExecution.probeAttempts,
+      ],
+      llmAssistUsed: input.initialExecution.llmAssistUsed || queueResult.finalProbeExecution.llmAssistUsed,
+    };
+  }
+
+  private async attemptDynamicPageFlowStatusDiscovery(input: BootstrapRuntimeDynamicStatusDiscoveryInput & {
+    definition: Record<string, any>;
+    trace: BootstrapRuntimeProbeDiagnosticTrace;
+  }): Promise<BootstrapRuntimeStatusDiscoveryOutcome | null> {
+    if (!isDirectLinkPageFlowDefinition(input.definition)) {
+      return {
+        queryResult: input.existingQueryResult,
+        attempts: [],
+        usedLlm: false,
+        candidateCount: 0,
+      };
+    }
+
+    const candidates = await this.generateDynamicPageFlowStatusCandidates({
+      processCode: input.processCode,
+      processName: input.processName,
+      definition: input.definition,
+      execution: input.execution,
+      submissionId: input.submissionId,
+      formData: input.formData || {},
+      trace: input.trace,
+    });
+    if (candidates.length === 0) {
+      return {
+        queryResult: input.existingQueryResult,
+        attempts: [],
+        usedLlm: false,
+        candidateCount: 0,
+      };
+    }
+
+    const attempts: BootstrapRuntimeProbeAttempt[] = [];
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index];
+      const candidateDescriptor = this.describeDynamicStatusCandidate(candidate);
+      const startedAt = new Date().toISOString();
+      try {
+        this.appendProbeDiagnosticTrace(input.trace, 'page_flow_dynamic_status_candidate_started', {
+          index,
+          ...candidateDescriptor,
+        });
+        const uiHints = this.injectDynamicPageFlowStatusCandidate({
+          uiHints: input.uiHints,
+          definition: input.definition,
+          candidate,
+        });
+        const result = await this.deliveryOrchestrator.queryStatus({
+          templateId: input.templateId || undefined,
+          connectorId: input.connectorId,
+          processCode: input.processCode,
+          processName: input.processName,
+          uiHints,
+          tenantId: input.tenantId,
+          userId: input.userId,
+          submissionId: input.submissionId,
+          selectedPath: 'url',
+          fallbackPolicy: [],
+          traceId: `bootstrap-runtime-validation-query-discovery:${input.processCode}:${randomUUID()}`,
+          runtimeObserver: input.runtimeObserver,
+        });
+        const confirmed = hasConfirmedStatusQueryBusinessTruth(result as any);
+        attempts.push({
+          phase: 'status_query',
+          strategy: 'dynamic_query_status',
+          accessPath: candidate.kind === 'browser' ? 'browser' : 'url',
+          mode: 'llm_assisted',
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          success: result?.packet?.success === true,
+          confirmed,
+          candidateIndex: index,
+          candidateDescriptor,
+          details: {
+            status: result.statusResult?.status || null,
+            packetSuccess: result.packet?.success === true,
+          },
+        });
+        this.appendProbeDiagnosticTrace(input.trace, 'page_flow_dynamic_status_candidate_completed', {
+          index,
+          confirmed,
+          status: result.statusResult?.status || null,
+          packetSuccess: result.packet?.success === true,
+          ...candidateDescriptor,
+        });
+        if (confirmed) {
+          this.attachLearnedDynamicStatusCandidate(result, candidate);
+          return {
+            queryResult: result,
+            attempts,
+            usedLlm: true,
+            candidateCount: candidates.length,
+          };
+        }
+      } catch (error: any) {
+        attempts.push({
+          phase: 'status_query',
+          strategy: 'dynamic_query_status',
+          accessPath: candidate.kind === 'browser' ? 'browser' : 'url',
+          mode: 'llm_assisted',
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          success: false,
+          confirmed: false,
+          candidateIndex: index,
+          candidateDescriptor,
+          error: String(error?.message || error || 'dynamic_query_failed'),
+        });
+        this.appendProbeDiagnosticTrace(input.trace, 'page_flow_dynamic_status_candidate_failed', {
+          index,
+          ...candidateDescriptor,
+          reason: String(error?.message || error || 'dynamic_query_failed'),
+        });
+      }
+    }
+
+    return {
+      queryResult: input.existingQueryResult,
+      attempts,
+      usedLlm: true,
+      candidateCount: candidates.length,
+    };
+  }
+
+  private async generateDynamicPageFlowStatusCandidates(input: {
+    processCode: string;
+    processName: string;
+    definition: Record<string, any>;
+    execution: DeliverySubmitExecutionResult;
+    submissionId: string;
+    formData?: Record<string, any>;
+    trace: BootstrapRuntimeProbeDiagnosticTrace;
+  }): Promise<DynamicPageFlowStatusCandidate[]> {
+    const llmClient = this.getConfiguredLlmClient();
+    if (!llmClient) {
+      return [];
+    }
+
+    const submitRecord = this.asRecord(input.execution.submitResult);
+    const submitMetadata = this.asRecord(submitRecord.metadata);
+    const submitRequest = this.asRecord(submitMetadata.request);
+    const submitResponse = this.asRecord(submitMetadata.response);
+    const platform = this.asRecord(input.definition.platform);
+    const completionKind = inferSubmissionCompletionKind(input.execution.submitResult) || 'draft';
+    const businessRecordIds = this.dedupeStrings([
+      input.submissionId,
+      ...this.asStringArray(submitMetadata.businessRecordIds),
+      ...this.asStringArray(submitMetadata.candidateCorrelationRecordIds),
+    ]);
+    const allowedOrigins = this.collectDynamicStatusAllowedOrigins({
+      definition: input.definition,
+      submitMetadata,
+    });
+
+    const messages: LLMMessage[] = [
+      {
+        role: 'system',
+        content: [
+          '你是一个“业务状态回查链路生成器”。',
+          '目标：根据真实 submit 请求/响应上下文，生成只读 queryStatus 候选，用来确认业务系统里是否真的存在刚才提交/保存的记录。',
+          '必须只输出 JSON，不要解释，不要 Markdown。',
+          '候选可以是两类：',
+          '1. mode=network：安全 HTTP 回查，GET 或 POST，只能同源、相对路径或已知业务域名。',
+          '2. mode=browser：浏览器只读回读步骤，用 goto/click/wait/evaluate 进入业务系统自己的列表或详情页，最后必须用 builtin=verify_business_record_readback 精确验证记录 ID。',
+          '如果 submitContext.expectedFieldValues 有值，browser 候选的 verify_business_record_readback.options.expectedFields 应尽量带上这些字段值，用于确认字段真实写入业务系统。',
+          '禁止返回 save/submit/send/update/delete/create/upload/approve 等写操作端点或按钮。',
+          '可使用模板变量 {{submissionId}}、{{jumpUrl}}。',
+          'headers 不要包含 Cookie、Authorization、Token、密码等敏感信息。',
+          '优先选择基于业务系统真实页面、列表或详情可回读的 browser 候选；没有页面线索时才给 network 候选。',
+          '最多返回 5 个 candidates，按可信度从高到低排序。',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: JSON.stringify({
+          processCode: input.processCode,
+          processName: input.processName,
+          completionKind,
+          availableTemplateVariables: ['{{submissionId}}', '{{jumpUrl}}'],
+          submitContext: {
+            submissionId: input.submissionId,
+            businessRecordIds,
+            submitRequest: {
+              url: String(submitRequest.url || '').trim() || null,
+              method: String(submitRequest.method || '').trim().toUpperCase() || null,
+              completionKind: String(submitRequest.completionKind || '').trim() || null,
+              query: this.sanitizeStatusDiscoveryPromptValue(submitRequest.query),
+              body: this.sanitizeStatusDiscoveryPromptValue(submitRequest.body),
+            },
+            submitResponse: {
+              status: submitResponse.status ?? null,
+              dataPreview: this.truncateStatusDiscoveryText(this.serializeStatusDiscoveryValue(submitResponse.data), 2400),
+            },
+            jumpUrl: String(submitMetadata.jumpUrl || platform.entryUrl || '').trim() || null,
+            businessTruth: this.sanitizeStatusDiscoveryPromptValue(submitMetadata.businessTruth),
+            candidateCorrelationSignals: this.sanitizeStatusDiscoveryPromptValue(submitMetadata.candidateCorrelationSignals),
+            candidateCorrelationRecordIds: this.sanitizeStatusDiscoveryPromptValue(submitMetadata.candidateCorrelationRecordIds),
+            expectedFieldValues: this.sanitizeStatusDiscoveryPromptValue(input.formData || {}),
+          },
+          flowContext: {
+            entryUrl: String(platform.entryUrl || '').trim() || null,
+            businessBaseUrl: String(platform.businessBaseUrl || '').trim() || null,
+            targetBaseUrl: String(platform.targetBaseUrl || '').trim() || null,
+            currentStatusRuntime: this.sanitizeStatusDiscoveryPromptValue(this.asRecord(input.definition.runtime).networkStatus),
+            allowedOrigins,
+          },
+          expectedShape: {
+            candidates: [
+              {
+                mode: 'browser | network',
+                url: 'network candidate URL, or first browser goto URL',
+                method: 'GET | POST for network only',
+                successMode: 'http2xx',
+                completionKind,
+                query: { key: '{{submissionId}}' },
+                headers: { key: 'value' },
+                body: { key: '{{submissionId}}' },
+                bodyMode: 'json | form',
+                responseMapping: {
+                  successPath: 'optional.string',
+                  successValue: true,
+                  submissionIdPath: 'optional.string',
+                  statusPath: 'optional.string',
+                  messagePath: 'optional.string',
+                },
+                steps: [
+                  { type: 'goto', target: { kind: 'url', value: 'same-origin readback page URL' } },
+                  { type: 'wait', timeoutMs: 1000 },
+                  { type: 'evaluate', builtin: 'verify_business_record_readback', options: { recordIds: ['{{submissionId}}'], completionKind, expectedFields: [{ fieldKey: 'field_key', label: 'field label', value: 'submitted field value' }] } },
+                ],
+              },
+            ],
+          },
+        }),
+      },
+    ];
+
+    let responseContent = '';
+    try {
+      const response = await llmClient.chat(messages, {
+        maxTokens: 2800,
+        temperature: 0.1,
+        trace: {
+          scope: 'api.bootstrap.dynamic_status_discovery',
+          metadata: {
+            processCode: input.processCode,
+            processName: input.processName,
+          },
+        },
+      });
+      if (response.finishReason === 'length') {
+        this.appendProbeDiagnosticTrace(input.trace, 'page_flow_dynamic_status_llm_truncated', {
+          processCode: input.processCode,
+        });
+        return [];
+      }
+      responseContent = String(response.content || '').trim();
+    } catch (error: any) {
+      this.appendProbeDiagnosticTrace(input.trace, 'page_flow_dynamic_status_llm_failed', {
+        processCode: input.processCode,
+        reason: String(error?.message || error || 'llm_failed'),
+      });
+      return [];
+    }
+
+    const payload = this.parseJsonObjectFromContent(responseContent);
+    const rawCandidates = Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload.candidates) ? payload.candidates : [];
+    const candidates = rawCandidates
+      .map((candidate) => this.normalizeDynamicPageFlowStatusCandidate(candidate, {
+        definition: input.definition,
+        submitMetadata,
+        completionKind,
+        formData: input.formData || {},
+      }))
+      .filter((candidate): candidate is DynamicPageFlowStatusCandidate => Boolean(candidate))
+      .slice(0, 5);
+
+    this.appendProbeDiagnosticTrace(input.trace, 'page_flow_dynamic_status_candidates_generated', {
+      processCode: input.processCode,
+      candidateCount: candidates.length,
+      candidates: candidates.map((candidate) => this.describeDynamicStatusCandidate(candidate)),
+    });
+    return candidates;
+  }
+
+  private normalizeDynamicPageFlowStatusCandidate(
+    candidate: unknown,
+    context: {
+      definition: Record<string, any>;
+      submitMetadata: Record<string, any>;
+      completionKind: 'draft' | 'submitted' | null;
+      formData?: Record<string, any>;
+    },
+  ): DynamicPageFlowStatusCandidate | null {
+    const record = this.asRecord(candidate);
+    const mode = String(record.mode || record.kind || '').trim().toLowerCase();
+    const browserSteps = this.normalizeDynamicStatusBrowserSteps(record.steps || record.browserSteps || record.querySteps, context);
+    if ((mode === 'browser' || browserSteps.length > 0) && browserSteps.length > 0) {
+      return {
+        kind: 'browser',
+        queryStatusAction: {
+          steps: this.ensureDynamicReadbackVerificationStep(browserSteps, context),
+        },
+      };
+    }
+
+    const rawUrl = String(record.url || '').trim();
+    if (!rawUrl) {
+      return null;
+    }
+
+    const resolvedUrl = this.resolveDynamicStatusCandidateUrl(rawUrl, context);
+    if (!resolvedUrl || this.isDynamicStatusCandidateMutating(resolvedUrl)) {
+      return null;
+    }
+
+    const allowedOrigins = new Set(this.collectDynamicStatusAllowedOrigins(context).filter(Boolean));
+    try {
+      const origin = new URL(resolvedUrl).origin;
+      if (allowedOrigins.size > 0 && !allowedOrigins.has(origin)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+
+    const method = String(record.method || 'GET').trim().toUpperCase();
+    if (method !== 'GET' && method !== 'POST') {
+      return null;
+    }
+
+    const networkStatus: PageNetworkRequestDefinition = {
+      url: resolvedUrl,
+      method,
+      successMode: 'http2xx',
+      completionKind: context.completionKind === 'submitted' ? 'submitted' : 'draft',
+    };
+
+    const query = this.normalizeDynamicStatusStringMap(record.query);
+    if (query && Object.keys(query).length > 0) {
+      networkStatus.query = query;
+    }
+
+    const headers = this.normalizeDynamicStatusHeaders(record.headers);
+    if (headers && Object.keys(headers).length > 0) {
+      networkStatus.headers = headers;
+    }
+
+    const body = this.normalizeDynamicStatusBody(record.body);
+    if (method !== 'GET' && body !== undefined) {
+      networkStatus.body = body;
+      const bodyMode = String(record.bodyMode || '').trim().toLowerCase();
+      if (bodyMode === 'form' || bodyMode === 'json' || bodyMode === 'multipart') {
+        networkStatus.bodyMode = bodyMode;
+      }
+    }
+
+    const responseMapping = this.normalizeDynamicStatusResponseMapping(record.responseMapping);
+    if (responseMapping && Object.keys(responseMapping).length > 0) {
+      networkStatus.responseMapping = responseMapping;
+    }
+
+    return {
+      kind: 'network',
+      networkStatus,
+    };
+  }
+
+
+  private normalizeDynamicStatusBrowserSteps(
+    value: unknown,
+    context: {
+      definition: Record<string, any>;
+      submitMetadata: Record<string, any>;
+      completionKind: 'draft' | 'submitted' | null;
+      formData?: Record<string, any>;
+    },
+  ): PageStepDefinition[] {
+    if (!Array.isArray(value)) {
+      return [];
+    }
+
+    return value
+      .map((step) => this.normalizeDynamicStatusBrowserStep(step, context))
+      .filter((step): step is PageStepDefinition => Boolean(step))
+      .slice(0, 8);
+  }
+
+  private normalizeDynamicStatusBrowserStep(
+    value: unknown,
+    context: {
+      definition: Record<string, any>;
+      submitMetadata: Record<string, any>;
+      completionKind: 'draft' | 'submitted' | null;
+      formData?: Record<string, any>;
+    },
+  ): PageStepDefinition | null {
+    const record = this.asRecord(value);
+    const type = String(record.type || '').trim().toLowerCase();
+    if (type === 'wait') {
+      const timeoutMs = Number(record.timeoutMs || this.asRecord(record.options).timeoutMs || 1000);
+      return {
+        type: 'wait',
+        timeoutMs: Number.isFinite(timeoutMs) ? Math.max(250, Math.min(Math.round(timeoutMs), 5000)) : 1000,
+      } as PageStepDefinition;
+    }
+
+    if (type === 'evaluate') {
+      const builtin = String(record.builtin || '').trim();
+      if (builtin !== 'verify_business_record_readback') {
+        return null;
+      }
+      return this.buildDynamicReadbackVerificationStep(context, record.options);
+    }
+
+    if (type === 'goto') {
+      const rawTarget = this.normalizeDynamicBrowserStepUrl(record.target || record.value || record.url, context);
+      if (!rawTarget || this.isDynamicStatusCandidateMutating(rawTarget)) {
+        return null;
+      }
+      return {
+        type: 'goto',
+        target: {
+          kind: 'url',
+          value: rawTarget,
+        },
+        timeoutMs: 20000,
+      } as PageStepDefinition;
+    }
+
+    if (type === 'click') {
+      const target = this.asRecord(record.target);
+      const valueText = String(target.value || record.value || record.text || record.selector || '').trim();
+      if (!valueText || this.isDynamicStatusCandidateMutating(valueText)) {
+        return null;
+      }
+      const kind = String(target.kind || (record.selector ? 'selector' : 'text')).trim().toLowerCase();
+      if (kind !== 'text' && kind !== 'selector') {
+        return null;
+      }
+      return {
+        type: 'click',
+        target: {
+          kind: kind as any,
+          value: valueText,
+          ...(target.label ? { label: String(target.label).trim() } : {}),
+        },
+        timeoutMs: 15000,
+      } as PageStepDefinition;
+    }
+
+    return null;
+  }
+
+  private normalizeDynamicBrowserStepUrl(
+    value: unknown,
+    context: {
+      definition: Record<string, any>;
+      submitMetadata: Record<string, any>;
+      completionKind: 'draft' | 'submitted' | null;
+      formData?: Record<string, any>;
+    },
+  ) {
+    const target = this.asRecord(value);
+    const raw = String(target.value || value || '').trim();
+    if (!raw) {
+      return '';
+    }
+    return this.resolveDynamicStatusCandidateUrl(raw, context);
+  }
+
+  private ensureDynamicReadbackVerificationStep(
+    steps: PageStepDefinition[],
+    context: {
+      definition: Record<string, any>;
+      submitMetadata: Record<string, any>;
+      completionKind: 'draft' | 'submitted' | null;
+      formData?: Record<string, any>;
+    },
+  ) {
+    const normalized = steps.slice();
+    const hasVerifier = normalized.some((step) => step.type === 'evaluate' && step.builtin === 'verify_business_record_readback');
+    if (!hasVerifier) {
+      normalized.push(this.buildDynamicReadbackVerificationStep(context));
+    }
+    return normalized;
+  }
+
+  private buildDynamicReadbackVerificationStep(
+    context: {
+      definition: Record<string, any>;
+      submitMetadata: Record<string, any>;
+      completionKind: 'draft' | 'submitted' | null;
+      formData?: Record<string, any>;
+    },
+    options?: unknown,
+  ): PageStepDefinition {
+    const providedOptions = this.asRecord(options);
+    const expectedFields = this.mergeDynamicReadbackExpectedFields(
+      providedOptions.expectedFields,
+      context,
+    );
+    const recordIds = this.dedupeStrings([
+      '{{submissionId}}',
+      ...this.asStringArray(providedOptions.recordIds),
+      ...this.asStringArray(context.submitMetadata.businessRecordIds),
+      ...this.asStringArray(context.submitMetadata.candidateCorrelationRecordIds),
+    ]);
+    return {
+      type: 'evaluate',
+      builtin: 'verify_business_record_readback',
+      timeoutMs: 10000,
+      options: {
+        ...providedOptions,
+        recordIds,
+        ...(expectedFields.length > 0 ? { expectedFields } : {}),
+        completionKind: context.completionKind === 'submitted' ? 'submitted' : 'draft',
+      },
+    } as PageStepDefinition;
+  }
+
+  private mergeDynamicReadbackExpectedFields(
+    value: unknown,
+    context: {
+      definition: Record<string, any>;
+      formData?: Record<string, any>;
+    },
+  ) {
+    const fields = Array.isArray(context.definition?.fields)
+      ? context.definition.fields as Array<Record<string, any>>
+      : [];
+    const fieldByKey = new Map(
+      fields
+        .map((field) => [String(field?.key || '').trim(), field] as const)
+        .filter(([key]) => Boolean(key)),
+    );
+    const fromOptions = Array.isArray(value)
+      ? value
+        .map((item) => this.asRecord(item))
+        .map((item) => ({
+          fieldKey: String(item.fieldKey || item.key || '').trim(),
+          label: String(item.label || '').trim(),
+          value: item.value,
+        }))
+      : [];
+    const fromFormData = Object.entries(context.formData || {})
+      .map(([fieldKey, fieldValue]) => {
+        const field = fieldByKey.get(String(fieldKey || '').trim());
+        return {
+          fieldKey: String(fieldKey || '').trim(),
+          label: String(field?.label || fieldKey || '').trim(),
+          value: fieldValue,
+        };
+      });
+    const seen = new Set<string>();
+    return [...fromOptions, ...fromFormData]
+      .flatMap((item) => {
+        const values = Array.isArray(item.value) ? item.value : [item.value];
+        return values.map((fieldValue) => ({
+          fieldKey: String(item.fieldKey || '').trim(),
+          label: String(item.label || item.fieldKey || '').trim(),
+          value: String(fieldValue ?? '').trim(),
+        }));
+      })
+      .filter((item) => item.fieldKey && item.value)
+      .filter((item) => {
+        const key = `${item.fieldKey}|${item.value}`;
+        if (seen.has(key)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      })
+      .slice(0, 50);
+  }
+
+  private describeDynamicStatusCandidate(candidate: DynamicPageFlowStatusCandidate) {
+    if (candidate.kind === 'network') {
+      return {
+        mode: 'network',
+        url: candidate.networkStatus.url,
+        method: candidate.networkStatus.method || 'GET',
+      };
+    }
+    const firstGoto = candidate.queryStatusAction.steps.find((step) => step.type === 'goto');
+    return {
+      mode: 'browser',
+      method: 'BROWSER',
+      url: String(firstGoto?.target?.value || firstGoto?.value || '').trim() || null,
+      stepCount: candidate.queryStatusAction.steps.length,
+    };
+  }
+
+  private attachLearnedDynamicStatusCandidate(
+    result: DeliveryStatusExecutionResult,
+    candidate: DynamicPageFlowStatusCandidate,
+  ) {
+    if (candidate.kind !== 'browser') {
+      return;
+    }
+    const statusDetail = this.asRecord(result.statusResult?.statusDetail);
+    result.statusResult.statusDetail = {
+      ...statusDetail,
+      learnedQueryRuntime: {
+        deliveryPath: 'url',
+        queryStatusAction: JSON.parse(JSON.stringify(candidate.queryStatusAction)),
+        evidenceSource: 'observed_browser_readback',
+      },
+    } as any;
+  }
+
+
+  private injectDynamicPageFlowStatusCandidate(input: {
+    uiHints: Record<string, any>;
+    definition: Record<string, any>;
+    candidate: DynamicPageFlowStatusCandidate;
+  }) {
+    const nextDefinition = JSON.parse(JSON.stringify(input.definition || {})) as Record<string, any>;
+    const runtime = this.asRecord(nextDefinition.runtime);
+    if (input.candidate.kind === 'network') {
+      nextDefinition.runtime = {
+        ...runtime,
+        networkStatus: JSON.parse(JSON.stringify(input.candidate.networkStatus)),
+      };
+    } else {
+      const nextRuntime = {
+        ...runtime,
+        executorMode: 'browser',
+        browserProvider: String(runtime.browserProvider || 'playwright').trim() || 'playwright',
+      } as Record<string, any>;
+      delete nextRuntime.networkStatus;
+      nextDefinition.runtime = nextRuntime;
+      nextDefinition.actions = {
+        ...this.asRecord(nextDefinition.actions),
+        queryStatus: {
+          ...JSON.parse(JSON.stringify(input.candidate.queryStatusAction)),
+          resultMapping: {
+            submissionIdPath: 'businessRecordId',
+            statusPath: 'status',
+            messagePath: 'message',
+          },
+        },
+      };
+    }
+
+    const resolvedManifest = resolveProcessRuntimeManifest(input.uiHints).manifest;
+    const submitPaths = Array.isArray(resolvedManifest?.capabilities?.submit) && resolvedManifest.capabilities.submit.length > 0
+      ? [...resolvedManifest.capabilities.submit]
+      : ['url'];
+    const queryStatusPaths = Array.isArray(resolvedManifest?.capabilities?.queryStatus)
+      ? [...resolvedManifest.capabilities.queryStatus, 'url']
+      : ['url'];
+
+    return {
+      ...input.uiHints,
+      pageFlowDefinition: nextDefinition,
+      runtimeManifest: {
+        ...(resolvedManifest || {}),
+        version: 1,
+        capabilities: {
+          submit: this.dedupeStrings(submitPaths) as Array<'api' | 'url' | 'vision'>,
+          queryStatus: this.dedupeStrings(queryStatusPaths) as Array<'api' | 'url' | 'vision'>,
+        },
+        ...(resolvedManifest?.endpoints ? { endpoints: resolvedManifest.endpoints } : {}),
+        definition: nextDefinition,
+      },
+      executionModes: {
+        ...(this.asRecord((input.uiHints as Record<string, any>).executionModes)),
+        submit: submitPaths,
+        queryStatus: this.dedupeStrings(queryStatusPaths),
+      },
+    };
+  }
+
+
+  private collectDynamicStatusAllowedOrigins(input: {
+    definition: Record<string, any>;
+    submitMetadata: Record<string, any>;
+  }) {
+    const platform = this.asRecord(input.definition.platform);
+    const submitRequest = this.asRecord(input.submitMetadata.request);
+    return this.dedupeStrings([
+      this.extractDynamicStatusOrigin(String(submitRequest.url || '').trim()),
+      this.extractDynamicStatusOrigin(String(input.submitMetadata.jumpUrl || '').trim()),
+      this.extractDynamicStatusOrigin(String(platform.entryUrl || '').trim()),
+      this.extractDynamicStatusOrigin(String(platform.businessBaseUrl || '').trim()),
+      this.extractDynamicStatusOrigin(String(platform.targetBaseUrl || '').trim()),
+    ]).filter(Boolean);
+  }
+
+  private extractDynamicStatusOrigin(value: string) {
+    const normalized = String(value || '').trim();
+    if (!normalized) {
+      return '';
+    }
+    try {
+      return new URL(normalized).origin;
+    } catch {
+      return '';
+    }
+  }
+
+  private resolveDynamicStatusCandidateUrl(
+    rawUrl: string,
+    context: {
+      definition: Record<string, any>;
+      submitMetadata: Record<string, any>;
+      completionKind: 'draft' | 'submitted' | null;
+    },
+  ) {
+    const normalized = String(rawUrl || '').trim();
+    if (!normalized) {
+      return '';
+    }
+    try {
+      const absolute = new URL(normalized);
+      return /^https?:$/i.test(absolute.protocol) ? absolute.toString() : '';
+    } catch {
+      // ignore and continue with relative resolution
+    }
+
+    const platform = this.asRecord(context.definition.platform);
+    const submitRequest = this.asRecord(context.submitMetadata.request);
+    const bases = this.dedupeStrings([
+      String(submitRequest.url || '').trim(),
+      String(context.submitMetadata.jumpUrl || '').trim(),
+      String(platform.entryUrl || '').trim(),
+      String(platform.businessBaseUrl || '').trim(),
+      String(platform.targetBaseUrl || '').trim(),
+    ]).filter(Boolean);
+
+    for (const base of bases) {
+      try {
+        return new URL(normalized, base).toString();
+      } catch {
+        continue;
+      }
+    }
+
+    return '';
+  }
+
+  private isDynamicStatusCandidateMutating(url: string) {
+    const normalized = String(url || '').trim().toLowerCase();
+    if (!normalized) {
+      return true;
+    }
+    if (/(?:^|[?&#/_=.:-])(savedraft|saveorupdate|save|submit|send|approve|update|delete|remove|create|insert|upload)(?:$|[?&#/_=.:-])/i.test(normalized)) {
+      return true;
+    }
+    return false;
+  }
+
+  private normalizeDynamicStatusStringMap(
+    value: unknown,
+  ): Record<string, string | PageNetworkMappingRule> {
+    const record = this.asRecord(value);
+    const entries: Array<readonly [string, string | PageNetworkMappingRule]> = [];
+    for (const [key, item] of Object.entries(record)) {
+      const normalizedKey = String(key || '').trim();
+      if (!normalizedKey) {
+        continue;
+      }
+      if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+        entries.push([normalizedKey, String(item)] as const);
+        continue;
+      }
+      const rule = this.asRecord(item);
+      if (typeof rule.source === 'string' && String(rule.source).trim()) {
+        entries.push([normalizedKey, {
+          source: String(rule.source).trim(),
+          ...(rule.default !== undefined ? { default: rule.default } : {}),
+          ...(this.normalizeDynamicStatusTransform(rule.transform)
+            ? { transform: this.normalizeDynamicStatusTransform(rule.transform) }
+            : {}),
+        }] as const);
+      }
+    }
+    return Object.fromEntries(entries);
+  }
+
+  private normalizeDynamicStatusHeaders(value: unknown) {
+    const record = this.normalizeDynamicStatusStringMap(value);
+    const filtered = Object.fromEntries(
+      Object.entries(record).filter(([key]) => !/(cookie|authorization|token|secret|password|apikey)/i.test(key)),
+    );
+    return Object.keys(filtered).length > 0 ? filtered : undefined;
+  }
+
+  private normalizeDynamicStatusBody(value: unknown): any {
+    if (value === undefined || value === null || value === '') {
+      return undefined;
+    }
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+      return value;
+    }
+    if (Array.isArray(value)) {
+      return value
+        .map((item) => this.normalizeDynamicStatusBody(item))
+        .filter((item) => item !== undefined);
+    }
+    const record = this.asRecord(value);
+    const normalizedEntries = Object.entries(record)
+      .map(([key, item]) => {
+        const normalizedKey = String(key || '').trim();
+        if (!normalizedKey) {
+          return null;
+        }
+        if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+          return [normalizedKey, item] as const;
+        }
+        const rule = this.asRecord(item);
+        if (typeof rule.source === 'string' && String(rule.source).trim()) {
+          return [normalizedKey, {
+            source: String(rule.source).trim(),
+            ...(rule.default !== undefined ? { default: rule.default } : {}),
+            ...(this.normalizeDynamicStatusTransform(rule.transform)
+              ? { transform: this.normalizeDynamicStatusTransform(rule.transform) }
+              : {}),
+          }] as const;
+        }
+        const nested = this.normalizeDynamicStatusBody(item);
+        return nested === undefined ? null : [normalizedKey, nested] as const;
+      })
+      .filter((entry): entry is readonly [string, any] => Boolean(entry));
+    return Object.fromEntries(normalizedEntries);
+  }
+
+  private normalizeDynamicStatusTransform(value: unknown): PageNetworkMappingRule['transform'] | undefined {
+    const normalized = String(value || '').trim();
+    if (
+      normalized === 'toString'
+      || normalized === 'toNumber'
+      || normalized === 'toBoolean'
+      || normalized === 'toUpperCase'
+      || normalized === 'toLowerCase'
+      || normalized === 'json'
+    ) {
+      return normalized;
+    }
+    return undefined;
+  }
+
+  private normalizeDynamicStatusResponseMapping(value: unknown) {
+    const record = this.asRecord(value);
+    const next = {
+      ...(typeof record.successPath === 'string' && record.successPath.trim()
+        ? { successPath: record.successPath.trim() }
+        : {}),
+      ...(record.successValue !== undefined ? { successValue: record.successValue } : {}),
+      ...(typeof record.submissionIdPath === 'string' && record.submissionIdPath.trim()
+        ? { submissionIdPath: record.submissionIdPath.trim() }
+        : {}),
+      ...(typeof record.statusPath === 'string' && record.statusPath.trim()
+        ? { statusPath: record.statusPath.trim() }
+        : {}),
+      ...(typeof record.messagePath === 'string' && record.messagePath.trim()
+        ? { messagePath: record.messagePath.trim() }
+        : {}),
+    };
+    return Object.keys(next).length > 0 ? next : undefined;
+  }
+
+  private sanitizeStatusDiscoveryPromptValue(value: unknown): unknown {
+    return sanitizeStructuredData(value);
+  }
+
+  private serializeStatusDiscoveryValue(value: unknown) {
+    if (typeof value === 'string') {
+      return value;
+    }
+    if (value === null || value === undefined) {
+      return '';
+    }
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+
+  private truncateStatusDiscoveryText(value: string, maxLength: number) {
+    const normalized = String(value || '').trim();
+    if (!normalized) {
+      return '';
+    }
+    if (normalized.length <= maxLength) {
+      return normalized;
+    }
+    return `${normalized.slice(0, maxLength)}...<truncated:${normalized.length - maxLength}>`;
   }
 
   private buildExecutionResult(input: {
@@ -510,6 +1769,10 @@ export class BootstrapRuntimeProbeValidationService {
     statusAvailable: boolean;
     safeCompletionKind: 'draft' | 'submitted';
     declaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>;
+    probeAttempts?: BootstrapRuntimeProbeAttempt[];
+    llmAssistUsed?: boolean;
+    trace?: BootstrapRuntimeProbeDiagnosticTrace;
+    formData?: Record<string, any>;
   }): BootstrapRuntimeProbeResult {
     const completionKind = inferSubmissionCompletionKind(input.execution.submitResult) || input.safeCompletionKind;
     const extractedValues = extractPreflightValuesFromExecutionPayload(input.execution.submitResult)
@@ -522,6 +1785,22 @@ export class BootstrapRuntimeProbeValidationService {
       extractedValues,
       runtimeFieldContracts,
     );
+    const fieldProbeResults = this.buildFieldProbeResults(
+      input.declaredFieldCoverage,
+      declaredFieldCoverage,
+      extractedValues,
+      runtimeFieldContracts,
+      input.formData || {},
+      input.execution.submitResult,
+      input.queryResult,
+      this.resolveRuntimeFieldProbeAttempts(input.execution),
+    );
+    const augmentedRuntimeFieldContracts = this.mergeNetworkVerifiedFieldContracts(
+      runtimeFieldContracts,
+      fieldProbeResults,
+      input.declaredFieldCoverage,
+    );
+    const fieldProbeSummary = this.summarizeFieldProbeResults(fieldProbeResults);
     const businessRecordEvidence = this.collectBusinessRecordEvidence(
       input.execution.submitResult,
       input.queryResult,
@@ -529,15 +1808,19 @@ export class BootstrapRuntimeProbeValidationService {
       completionKind,
     );
     const hasBusinessRecord = businessRecordEvidence.hasBusinessRecord;
-    const hasFieldCoverageGap = declaredFieldCoverage.some((item) => item.filled !== true);
+    const hasFieldCoverageGap = fieldProbeResults.some((item) =>
+      item.probeStatus === 'needs_probe'
+      || item.probeStatus === 'blocked',
+    );
     const probePassed = input.execution.submitResult.success && hasBusinessRecord && !hasFieldCoverageGap;
     const missingBusinessTruth = input.execution.submitResult.success && !hasBusinessRecord;
     const successReason = completionKind === 'draft'
-      ? `系统已自动实测通过，并成功到达保存待发/草稿态${businessRecordEvidence.recordIds.length > 0 ? `（业务编号：${businessRecordEvidence.recordIds[0]}）` : ''}。`
-      : `系统已自动实测通过，并成功完成提交流程${businessRecordEvidence.recordIds.length > 0 ? `（业务编号：${businessRecordEvidence.recordIds[0]}）` : ''}。`;
+      ? '系统已自动实测通过，并成功到达保存待发/草稿态。'
+      : '系统已自动实测通过，并成功完成提交流程。';
     const partialReason = missingBusinessTruth
       ? '系统已自动试跑，但未捕获到可验证的业务系统记录，不能判定为真实保存成功。'
       : '系统已自动试跑，但仍有声明字段未被真实覆盖。';
+    const probeSummary = this.summarizeProbeAttempts(input.probeAttempts, input.llmAssistUsed === true);
 
     return {
       status: probePassed ? 'passed' : input.execution.submitResult.success ? 'blocked' : 'failed',
@@ -555,9 +1838,26 @@ export class BootstrapRuntimeProbeValidationService {
         : this.resolveExecutionRepairable(input.execution),
       execution: input.execution,
       queryResult: input.queryResult,
-      runtimeFieldContracts,
+      runtimeFieldContracts: augmentedRuntimeFieldContracts,
       declaredFieldCoverage,
+      fieldProbeResults,
+      fieldProbeSummary,
       businessRecordEvidence,
+      probeAttempts: input.probeAttempts,
+      probeSummary,
+      diagnostics: input.trace
+        ? this.finalizeProbeDiagnosticTrace(input.trace, {
+            reason: probePassed ? 'runtime_passed' : input.execution.submitResult.success ? 'runtime_partial' : 'runtime_failed',
+            failureType: input.execution.submitResult.success
+              ? (probePassed ? undefined : missingBusinessTruth ? 'truth_missing' : 'param_error')
+              : (this.resolveExecutionFailureType(input.execution) || 'unknown'),
+            submitMetadata: input.execution.submitResult.metadata,
+            fallbackHint: input.execution.packet?.fallbackHint,
+            probeSummary,
+            fieldProbeSummary,
+            fieldProbeResults,
+          })
+        : undefined,
       endpointChecks: input.endpointChecks.map((item) => {
         if (item.category === 'submit') {
           const submitFailureType = input.execution.submitResult.success
@@ -603,6 +1903,882 @@ export class BootstrapRuntimeProbeValidationService {
         };
       }),
     };
+  }
+
+  private summarizeProbeAttempts(
+    probeAttempts: BootstrapRuntimeProbeAttempt[] | undefined,
+    llmAssistUsed: boolean,
+  ): NonNullable<BootstrapRuntimeProbeResult['probeSummary']> | undefined {
+    const attempts = Array.isArray(probeAttempts) ? probeAttempts : [];
+    if (attempts.length === 0 && !llmAssistUsed) {
+      return undefined;
+    }
+    const confirmedDynamic = attempts.some((attempt) =>
+      attempt.phase === 'status_query'
+      && attempt.strategy === 'dynamic_query_status'
+      && attempt.confirmed === true,
+    );
+    const confirmedDeclared = attempts.some((attempt) =>
+      attempt.phase === 'status_query'
+      && attempt.strategy === 'declared_query_status'
+      && attempt.confirmed === true,
+    );
+    const confirmedFieldProbe = attempts.some((attempt) =>
+      attempt.phase === 'field_probe'
+      && attempt.confirmed === true,
+    );
+    return {
+      totalAttempts: attempts.length,
+      submitAttempts: attempts.filter((attempt) => attempt.phase === 'submit').length,
+      fieldProbeAttempts: attempts.filter((attempt) => attempt.phase === 'field_probe').length,
+      statusQueryAttempts: attempts.filter((attempt) => attempt.phase === 'status_query').length,
+      llmAssistUsed,
+      confirmedBy: confirmedDynamic
+        ? 'dynamic_query_status'
+        : confirmedDeclared
+          ? 'declared_query_status'
+          : confirmedFieldProbe
+            ? 'field_probe'
+          : null,
+    };
+  }
+
+  private buildFieldProbeResults(
+    declaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>,
+    mergedDeclaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>,
+    extractedValues: Record<string, any> | null,
+    runtimeFieldContracts: RuntimeFieldContract[],
+    formData: Record<string, any>,
+    submitResult: DeliverySubmitExecutionResult['submitResult'],
+    queryResult: DeliveryStatusExecutionResult | null,
+    runtimeFieldProbeAttempts: PageFlowFieldProbeAttempt[],
+  ): BootstrapRuntimeFieldProbeResult[] {
+    const mergedByFieldKey = new Map(
+      mergedDeclaredFieldCoverage.map((item) => [item.fieldKey, item]),
+    );
+    const fieldOutcomes = extractedValues && typeof extractedValues.fieldOutcomes === 'object' && !Array.isArray(extractedValues.fieldOutcomes)
+      ? extractedValues.fieldOutcomes as Record<string, any>
+      : {};
+    const contractByIdentity = this.buildRuntimeFieldContractIdentityIndex(runtimeFieldContracts);
+
+    return declaredFieldCoverage.map((declared) => {
+      const merged = mergedByFieldKey.get(declared.fieldKey) || declared;
+      const attemptSummary = this.summarizeRuntimeFieldProbeAttempts(runtimeFieldProbeAttempts, declared);
+      if (declared.runtimeCandidateOnly === true) {
+        const interactionProtocol = this.resolveRuntimeFieldInteractionProtocol(null, null, declared.controlType, null);
+        const readbackProtocol = this.resolveRuntimeFieldReadbackProtocol(null, null, declared.controlType, null);
+        return {
+          fieldKey: declared.fieldKey,
+          label: declared.label || null,
+          required: declared.required === true,
+          role: declared.role || null,
+          declaredControlType: declared.controlType || null,
+          probeStatus: 'skipped',
+          controlFamily: this.inferRuntimeControlFamily(null, null, declared.controlType),
+          interactionProtocol,
+          readbackProtocol,
+          strategyTried: null,
+          verifyStrategy: null,
+          matchedRuntimeFieldKey: null,
+          outcomeState: null,
+          readbackVerified: false,
+          requestBound: false,
+          systemResolved: false,
+          readonlyResolved: false,
+          requestVerified: false,
+          businessVerified: false,
+          requestPath: null,
+          readbackPath: null,
+          evidence: Array.from(new Set(Array.isArray(declared.evidence) ? declared.evidence : [])),
+          runtimeAttemptCount: attemptSummary.total,
+          runtimeFailedAttemptCount: attemptSummary.failed,
+          runtimeLastAttempt: attemptSummary.lastAttempt,
+          runtimeFailureKinds: attemptSummary.failureKinds,
+          runtimeExhaustedProtocols: attemptSummary.exhaustedProtocols,
+          runtimeExhaustedTargets: attemptSummary.exhaustedTargets,
+          blockingReason: 'runtime_candidate_only',
+          nextProbePlan: {
+            objective: 'none',
+            needsLlm: false,
+            requiredEvidence: [],
+          },
+        } satisfies BootstrapRuntimeFieldProbeResult;
+      }
+
+      const outcome = this.resolveFieldOutcome(fieldOutcomes, declared);
+      const outcomeAligned = this.isRuntimeFieldOutcomeAlignedWithDeclaredField(outcome, declared);
+      const alignedOutcome = outcomeAligned ? outcome : null;
+      const outcomeState = String(outcome?.state || '').trim() || null;
+      const contract = this.findRuntimeFieldContractByDeclaredField(contractByIdentity, declared, alignedOutcome);
+      const contractAligned = Boolean(
+        contract
+        && this.isRuntimeFieldContractAlignedWithDeclaredField(contract, declared, alignedOutcome),
+      );
+      const contractEvidence = contractAligned && Array.isArray(contract?.evidence)
+        ? contract.evidence.map((item) => String(item || '').trim()).filter(Boolean)
+        : [];
+      const declaredEvidence = Array.isArray(merged.evidence)
+        ? merged.evidence.map((item) => String(item || '').trim()).filter(Boolean)
+        : [];
+      const outcomeEvidence = outcomeState
+        ? [`outcome_${outcomeState}`]
+        : [];
+      const requestedValue = this.resolveDeclaredFieldProbeValue(declared, formData, alignedOutcome, contractAligned ? contract : null);
+      const requestEvidence = this.findFieldValueEvidenceInSubmitRequest({
+        declared,
+        contract: contractAligned ? contract : null,
+        outcome: alignedOutcome,
+        requestedValue,
+        submitResult,
+      });
+      const businessEvidence = this.findFieldValueEvidenceInStatusReadback({
+        declared,
+        requestedValue,
+        queryResult,
+      });
+      const requestVerified = requestEvidence.verified;
+      const businessVerified = businessEvidence.verified;
+      const readbackVerified = Boolean(
+        alignedOutcome?.readbackVerified === true
+        || businessVerified
+        || (contractAligned && (
+          contract?.readbackVerified === true
+          || contract?.verificationStatus === 'readback_verified'
+          || contract?.verificationStatus === 'business_verified'
+          || contract?.truthLevel === 'readback_verified'
+          || contract?.truthLevel === 'business_verified'
+          || contractEvidence.includes('readback_verified')
+        )),
+      );
+      const requestBound = Boolean(
+        contractEvidence.includes('request_binding')
+        || requestVerified
+        || String(alignedOutcome?.requestFieldName || alignedOutcome?.actualFieldName || alignedOutcome?.fieldName || '').trim(),
+      );
+      const systemResolved = Boolean(
+        outcomeAligned && outcomeState === 'system_derived'
+        || contractEvidence.includes('system_derived')
+        || contract?.verificationStatus === 'system_resolved'
+        || contract?.controlFamily === 'system_derived'
+      );
+      const readonlyResolved = Boolean(
+        outcomeAligned && outcomeState === 'readonly'
+        || contractEvidence.includes('readonly')
+        || contract?.controlFamily === 'readonly'
+      );
+      const verified = Boolean(
+        (
+          merged.filled === true
+          && (
+            readbackVerified
+            || systemResolved
+            || readonlyResolved
+          )
+        )
+        || (
+          requestVerified
+          && businessVerified
+        ),
+      );
+      const misalignedOutcome = Boolean(outcome && !outcomeAligned);
+      const unresolvedOutcome = Boolean(outcomeAligned && outcomeState === 'unresolved');
+      const status: BootstrapRuntimeFieldProbeResult['probeStatus'] = verified
+        ? 'verified'
+        : (misalignedOutcome || unresolvedOutcome)
+          ? 'blocked'
+          : 'needs_probe';
+      const controlFamily = this.inferRuntimeControlFamily(contractAligned ? contract : null, alignedOutcome, declared.controlType);
+      const interactionProtocol = this.resolveRuntimeFieldInteractionProtocol(contractAligned ? contract : null, alignedOutcome, declared.controlType, controlFamily);
+      const readbackProtocol = this.resolveRuntimeFieldReadbackProtocol(contractAligned ? contract : null, alignedOutcome, declared.controlType, controlFamily);
+      const evidence = Array.from(new Set([
+        ...declaredEvidence,
+        ...contractEvidence,
+        ...outcomeEvidence,
+        ...(attemptSummary.total > 0 ? ['runtime_field_probe_attempted'] : []),
+        ...attemptSummary.failureKinds.map((kind) => `runtime_field_probe_${kind}`),
+        ...(requestVerified ? ['field_probe_request_verified'] : []),
+        ...(businessVerified ? ['field_probe_business_verified'] : []),
+        ...(readbackVerified ? ['field_probe_readback_verified'] : []),
+        ...(requestBound ? ['field_probe_request_bound'] : []),
+        ...(systemResolved ? ['field_probe_system_resolved'] : []),
+        ...(readonlyResolved ? ['field_probe_readonly_resolved'] : []),
+        ...(misalignedOutcome ? ['field_probe_misaligned_outcome'] : []),
+      ]));
+      if (contractAligned && contract && (requestVerified || businessVerified)) {
+        contract.requestedValue = contract.requestedValue || this.normalizeProbeComparableValue(requestedValue) || undefined;
+        contract.readbackValue = contract.readbackValue || this.normalizeProbeComparableValue(businessEvidence.value) || undefined;
+        contract.readbackPath = contract.readbackPath || businessEvidence.path || undefined;
+        contract.readbackVerified = contract.readbackVerified === true || businessVerified;
+        contract.truthLevel = businessVerified ? 'business_verified' : contract.truthLevel;
+        contract.verificationStatus = businessVerified
+          ? 'business_verified'
+          : requestVerified ? 'request_verified' : contract.verificationStatus;
+        contract.evidence = Array.from(new Set([
+          ...(contract.evidence || []),
+          ...(requestVerified ? ['request_binding' as const] : []),
+          ...(businessVerified ? ['readback_verified' as const] : []),
+        ]));
+      }
+      const blockingReason = this.resolveFieldProbeBlockingReason({
+        status,
+        outcome,
+        outcomeAligned,
+        outcomeState,
+        contract,
+        requestBound,
+        readbackVerified,
+        systemResolved,
+        readonlyResolved,
+        interactionProtocol,
+        readbackProtocol,
+        attemptSummary,
+      });
+      const matchedRuntimeFieldKey = contractAligned
+        ? contract?.fieldKey || null
+        : outcomeAligned
+          ? String(outcome?.actualFieldKey || outcome?.requestFieldKey || '').trim() || null
+          : requestVerified
+            ? declared.fieldKey
+            : null;
+
+      return {
+        fieldKey: declared.fieldKey,
+        label: declared.label || null,
+        required: declared.required === true,
+        role: declared.role || null,
+        declaredControlType: declared.controlType || null,
+        probeStatus: status,
+        controlFamily,
+        interactionProtocol,
+        readbackProtocol,
+        strategyTried: this.inferRuntimeProbeStrategy(contractAligned ? contract : null, alignedOutcome, controlFamily),
+        verifyStrategy: this.inferRuntimeVerifyStrategy(contractAligned ? contract : null, {
+          readbackVerified,
+          requestBound,
+          systemResolved,
+          readonlyResolved,
+          evidence,
+          outcomeState,
+        }),
+        matchedRuntimeFieldKey,
+        outcomeState,
+        readbackVerified,
+        requestVerified,
+        businessVerified,
+        requestPath: requestEvidence.path || null,
+        readbackPath: businessEvidence.path || null,
+        requestBound,
+        systemResolved,
+        readonlyResolved,
+        evidence,
+        runtimeAttemptCount: attemptSummary.total,
+        runtimeFailedAttemptCount: attemptSummary.failed,
+        runtimeLastAttempt: attemptSummary.lastAttempt,
+        runtimeFailureKinds: attemptSummary.failureKinds,
+        runtimeExhaustedProtocols: attemptSummary.exhaustedProtocols,
+        runtimeExhaustedTargets: attemptSummary.exhaustedTargets,
+        blockingReason,
+        nextProbePlan: this.buildNextFieldProbePlan({
+          status,
+          declared,
+          contract: contractAligned ? contract : null,
+          outcome: alignedOutcome,
+          controlFamily,
+          interactionProtocol,
+          readbackProtocol,
+          requestBound,
+          readbackVerified,
+          systemResolved,
+          readonlyResolved,
+          attemptSummary,
+        }),
+      } satisfies BootstrapRuntimeFieldProbeResult;
+    });
+  }
+
+  private summarizeFieldProbeResults(
+    results: BootstrapRuntimeFieldProbeResult[],
+  ): BootstrapRuntimeFieldProbeSummary {
+    const hardResults = results.filter((item) => item.probeStatus !== 'skipped');
+    return {
+      totalFields: results.length,
+      hardFields: hardResults.length,
+      verifiedFields: results.filter((item) => item.probeStatus === 'verified').length,
+      needsProbeFields: results.filter((item) => item.probeStatus === 'needs_probe').length,
+      blockedFields: results.filter((item) => item.probeStatus === 'blocked').length,
+      skippedFields: results.filter((item) => item.probeStatus === 'skipped').length,
+      readbackVerifiedFields: results.filter((item) => item.readbackVerified === true).length,
+      requestVerifiedFields: results.filter((item) => item.requestVerified === true).length,
+      businessVerifiedFields: results.filter((item) => item.businessVerified === true).length,
+      requestBoundOnlyFields: hardResults.filter((item) =>
+        item.requestBound === true
+        && item.requestVerified !== true
+        && item.businessVerified !== true
+        && item.readbackVerified !== true
+        && item.systemResolved !== true
+        && item.readonlyResolved !== true).length,
+      unverifiedHardFieldKeys: hardResults
+        .filter((item) => item.probeStatus !== 'verified')
+        .map((item) => item.fieldKey),
+    };
+  }
+
+  private resolveRuntimeFieldProbeAttempts(
+    execution: DeliverySubmitExecutionResult,
+  ): PageFlowFieldProbeAttempt[] {
+    const metadata = this.asRecord(execution.submitResult?.metadata);
+    const preflight = this.asRecord(metadata.preflight);
+    const candidates = [
+      metadata.fieldProbeAttempts,
+      preflight.fieldProbeAttempts,
+      this.asRecord(preflight.extractedValues).fieldProbeAttempts,
+      this.asRecord(metadata.extractedValues).fieldProbeAttempts,
+      this.asRecord(execution.packet?.evidence).fieldProbeAttempts,
+      this.asRecord(execution.packet?.output).fieldProbeAttempts,
+    ];
+    for (const candidate of candidates) {
+      if (Array.isArray(candidate) && candidate.length > 0) {
+        return candidate
+          .map((item) => this.normalizeRuntimeFieldProbeAttempt(item))
+          .filter((item): item is PageFlowFieldProbeAttempt => Boolean(item));
+      }
+    }
+    return [];
+  }
+
+  private normalizeRuntimeFieldProbeAttempt(value: unknown): PageFlowFieldProbeAttempt | null {
+    const record = this.asRecord(value);
+    const fieldKey = String(record.fieldKey || '').trim();
+    if (!fieldKey) {
+      return null;
+    }
+    return {
+      fieldKey,
+      label: String(record.label || '').trim() || undefined,
+      selector: String(record.selector || '').trim() || undefined,
+      elementRef: String(record.elementRef || '').trim() || undefined,
+      controlFamily: String(record.controlFamily || '').trim() || undefined,
+      protocol: String(record.protocol || '').trim() || undefined,
+      phase: String(record.phase || '').trim() || undefined,
+      failureKind: String(record.failureKind || '').trim() || undefined,
+      success: record.success === true,
+      reason: String(record.reason || '').trim() || undefined,
+      requestedValue: String(record.requestedValue || '').trim() || undefined,
+      readbackValue: String(record.readbackValue || '').trim() || undefined,
+      at: String(record.at || '').trim() || undefined,
+    };
+  }
+
+  private summarizeRuntimeFieldProbeAttempts(
+    attempts: PageFlowFieldProbeAttempt[],
+    declared: {
+      fieldKey: string;
+      label?: string | null;
+    },
+  ) {
+    const matchingAttempts = (Array.isArray(attempts) ? attempts : [])
+      .filter((attempt) => this.runtimeFieldProbeAttemptMatchesDeclared(attempt, declared));
+    const failedAttempts = matchingAttempts.filter((attempt) => attempt.success !== true);
+    const failureKinds = this.dedupeStrings(
+      failedAttempts.map((attempt) => attempt.failureKind || '').filter(Boolean),
+    );
+    const exhaustedProtocols = this.dedupeStrings(
+      failedAttempts
+        .map((attempt) => String(attempt.protocol || '').trim())
+        .filter(Boolean),
+    );
+    return {
+      total: matchingAttempts.length,
+      failed: failedAttempts.length,
+      lastAttempt: matchingAttempts[matchingAttempts.length - 1] || null,
+      failureKinds,
+      exhaustedProtocols,
+      exhaustedTargets: failedAttempts.map((attempt) => ({
+        protocol: String(attempt.protocol || '').trim() || null,
+        selector: String(attempt.selector || '').trim() || null,
+        elementRef: String(attempt.elementRef || '').trim() || null,
+      })).filter((target) => target.protocol || target.selector || target.elementRef),
+      hasTimeout: failureKinds.includes('timeout'),
+      hasLocatorFailure: failureKinds.includes('locator_failed'),
+      hasProtocolFailure: failureKinds.includes('protocol_failed'),
+      hasReadbackFailure: failureKinds.includes('readback_failed'),
+    };
+  }
+
+  private runtimeFieldProbeAttemptMatchesDeclared(
+    attempt: PageFlowFieldProbeAttempt,
+    declared: {
+      fieldKey: string;
+      label?: string | null;
+    },
+  ) {
+    const declaredIdentities = this.dedupeStrings([
+      declared.fieldKey,
+      declared.label,
+    ]);
+    const attemptIdentities = this.dedupeStrings([
+      attempt.fieldKey,
+      attempt.label,
+    ]);
+    return attemptIdentities.some((left) =>
+      declaredIdentities.some((right) => runtimeFieldIdentitiesMatch(left, right)));
+  }
+
+  private mergeNetworkVerifiedFieldContracts(
+    runtimeFieldContracts: RuntimeFieldContract[],
+    fieldProbeResults: BootstrapRuntimeFieldProbeResult[],
+    declaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>,
+  ): RuntimeFieldContract[] {
+    const next = [...runtimeFieldContracts];
+    const contractByFieldKey = new Map(
+      next.map((contract) => [String(contract.fieldKey || '').trim(), contract] as const)
+        .filter(([fieldKey]) => Boolean(fieldKey)),
+    );
+    const declaredByFieldKey = new Map(
+      declaredFieldCoverage
+        .map((field) => [String(field.fieldKey || '').trim(), field] as const)
+        .filter(([fieldKey]) => Boolean(fieldKey)),
+    );
+
+    for (const probe of fieldProbeResults) {
+      if (probe.probeStatus !== 'verified' || probe.requestVerified !== true || !probe.requestPath) {
+        continue;
+      }
+      const fieldKey = String(probe.fieldKey || '').trim();
+      if (!fieldKey) {
+        continue;
+      }
+      const declared = declaredByFieldKey.get(fieldKey);
+      const existing = contractByFieldKey.get(fieldKey);
+      const requestPatch = this.toNetworkVerifiedRequestPatch(probe.requestPath, fieldKey);
+      if (!requestPatch) {
+        continue;
+      }
+      const evidence = Array.from(new Set([
+        ...(existing?.evidence || []),
+        'request_binding' as const,
+        'readback_verified' as const,
+      ]));
+      const merged: RuntimeFieldContract = {
+        ...(existing || {
+          fieldKey,
+          source: 'request_capture' as const,
+          evidence: [],
+        }),
+        fieldKey,
+        label: existing?.label || probe.label || declared?.label || undefined,
+        controlFamily: existing?.controlFamily || probe.controlFamily || undefined,
+        probeStrategy: existing?.probeStrategy || this.normalizeProbeStrategyForContract(probe.strategyTried),
+        verifyStrategy: existing?.verifyStrategy || this.normalizeVerifyStrategyForContract(probe.verifyStrategy) || 'business_query',
+        requestPatches: this.mergeRuntimeRequestPatches(existing?.requestPatches, [requestPatch]),
+        requestedValue: existing?.requestedValue || undefined,
+        readbackPath: existing?.readbackPath || probe.readbackPath || undefined,
+        readbackVerified: true,
+        truthLevel: probe.businessVerified === true ? 'business_verified' : 'readback_verified',
+        verificationStatus: probe.businessVerified === true ? 'business_verified' : 'readback_verified',
+        evidence,
+        filled: true,
+      };
+      if (existing) {
+        Object.assign(existing, merged);
+      } else {
+        next.push(merged);
+        contractByFieldKey.set(fieldKey, merged);
+      }
+    }
+
+    return next;
+  }
+
+  private toNetworkVerifiedRequestPatch(path: string, fieldKey: string) {
+    const normalized = String(path || '').trim();
+    if (!normalized) {
+      return null;
+    }
+    const parts = normalized.split('.');
+    const scopeCandidate = parts[0];
+    const scope = scopeCandidate === 'query' || scopeCandidate === 'headers' ? scopeCandidate : 'body';
+    const requestPath = scopeCandidate === 'body' || scopeCandidate === 'query' || scopeCandidate === 'headers'
+      ? parts.slice(1).join('.')
+      : normalized;
+    if (!requestPath || requestPath === '$') {
+      return null;
+    }
+    return {
+      scope,
+      path: requestPath,
+      source: `formData.${fieldKey}`,
+      transform: 'identity' as const,
+    };
+  }
+
+  private mergeRuntimeRequestPatches(
+    current: Array<Record<string, any>> | undefined,
+    additions: Array<Record<string, any>>,
+  ) {
+    const seen = new Set<string>();
+    return [...(Array.isArray(current) ? current : []), ...additions]
+      .filter((patch) => patch && typeof patch === 'object' && !Array.isArray(patch))
+      .filter((patch) => {
+        const key = [
+          String(patch.scope || 'body').trim(),
+          String(patch.path || '').trim(),
+          String(patch.source || '').trim(),
+        ].join('|');
+        if (!String(patch.path || '').trim() || seen.has(key)) {
+          return false;
+        }
+        seen.add(key);
+        return true;
+      });
+  }
+
+  private normalizeProbeStrategyForContract(
+    value: BootstrapRuntimeFieldProbeResult['strategyTried'],
+  ): RuntimeFieldContract['probeStrategy'] | undefined {
+    return value && value !== 'unknown' ? value : undefined;
+  }
+
+  private resolveRuntimeFieldInteractionProtocol(
+    contract: RuntimeFieldContract | null | undefined,
+    outcome: Record<string, any> | null,
+    declaredControlType: string | null | undefined,
+    controlFamily: RuntimeFieldContract['controlFamily'] | null | undefined,
+  ): RuntimeFieldContract['interactionProtocol'] | null {
+    const explicit = String(contract?.interactionProtocol || outcome?.interactionProtocol || '').trim();
+    if (explicit) {
+      return explicit as RuntimeFieldContract['interactionProtocol'];
+    }
+    const probeStrategy = String(contract?.probeStrategy || outcome?.strategyTried || '').trim();
+    const verifyStrategy = String(contract?.verifyStrategy || outcome?.verifyStrategy || '').trim();
+    const actualControlType = String(
+      contract?.controlFamily
+      || outcome?.actualControlType
+      || outcome?.actualComponentType
+      || outcome?.actualControlRole
+      || declaredControlType
+      || '',
+    ).trim().toLowerCase();
+    const actualRole = String(outcome?.actualControlRole || outcome?.controlRole || '').trim().toLowerCase();
+    const lowerControlFamily = String(controlFamily || '').trim().toLowerCase();
+    if (lowerControlFamily === 'system_derived' || verifyStrategy === 'system_state' || outcome?.state === 'system_derived') {
+      return 'system_derived';
+    }
+    if (lowerControlFamily === 'readonly' || verifyStrategy === 'read_only' || outcome?.state === 'readonly') {
+      return 'readonly';
+    }
+    if (lowerControlFamily === 'file' || probeStrategy === 'upload_attach' || actualControlType.includes('file') || actualRole.includes('upload')) {
+      return 'file_attachment';
+    }
+    if (lowerControlFamily === 'picker' || probeStrategy === 'picker_select' || actualControlType.includes('picker') || actualRole.includes('picker') || actualControlType.includes('dialog')) {
+      return 'picker_dialog';
+    }
+    if (lowerControlFamily === 'date' || probeStrategy === 'date_input' || probeStrategy === 'date_pick' || actualControlType.includes('date') || actualControlType.includes('time')) {
+      return 'date_with_format';
+    }
+    if (['select', 'radio', 'checkbox'].includes(lowerControlFamily) || probeStrategy === 'choice_click' || actualControlType.includes('select') || actualRole.includes('radio') || actualRole.includes('checkbox')) {
+      return 'choice_group';
+    }
+    if (lowerControlFamily === 'table_cell' || probeStrategy === 'subtable_row' || actualControlType.includes('table') || actualRole.includes('subtable')) {
+      return 'table_cell';
+    }
+    return 'direct_input';
+  }
+
+  private resolveRuntimeFieldReadbackProtocol(
+    contract: RuntimeFieldContract | null | undefined,
+    outcome: Record<string, any> | null,
+    declaredControlType: string | null | undefined,
+    controlFamily: RuntimeFieldContract['controlFamily'] | null | undefined,
+  ): RuntimeFieldContract['readbackProtocol'] | null {
+    const explicit = String(contract?.readbackProtocol || outcome?.readbackProtocol || '').trim();
+    if (explicit) {
+      return explicit as RuntimeFieldContract['readbackProtocol'];
+    }
+    const verifyStrategy = String(contract?.verifyStrategy || outcome?.verifyStrategy || '').trim();
+    const lowerControlFamily = String(controlFamily || '').trim().toLowerCase();
+    const actualControlType = String(
+      contract?.controlFamily
+      || outcome?.actualControlType
+      || outcome?.actualComponentType
+      || declaredControlType
+      || '',
+    ).trim().toLowerCase();
+    if (lowerControlFamily === 'system_derived' || verifyStrategy === 'system_state' || outcome?.state === 'system_derived') {
+      return 'system_state';
+    }
+    if (lowerControlFamily === 'readonly' || verifyStrategy === 'read_only' || outcome?.state === 'readonly') {
+      return 'none';
+    }
+    if (lowerControlFamily === 'file' || verifyStrategy === 'uploaded_listing' || actualControlType.includes('file')) {
+      return 'structured_value';
+    }
+    if (['select', 'radio', 'checkbox'].includes(lowerControlFamily) || verifyStrategy === 'choice_state') {
+      return 'structured_choice';
+    }
+    if (lowerControlFamily === 'date' || actualControlType.includes('date') || actualControlType.includes('time')) {
+      return 'structured_value';
+    }
+    if (verifyStrategy === 'hidden_value') {
+      return 'hidden_value';
+    }
+    if (verifyStrategy === 'business_query') {
+      return 'business_query';
+    }
+    return 'structured_value';
+  }
+
+  private normalizeVerifyStrategyForContract(
+    value: BootstrapRuntimeFieldProbeResult['verifyStrategy'],
+  ): RuntimeFieldContract['verifyStrategy'] | undefined {
+    return value && value !== 'unknown' ? value : undefined;
+  }
+
+  private resolveFieldProbeBlockingReason(input: {
+    status: BootstrapRuntimeFieldProbeResult['probeStatus'];
+    outcome: Record<string, any> | null;
+    outcomeAligned: boolean;
+    outcomeState: string | null;
+    contract: RuntimeFieldContract | null;
+    requestBound: boolean;
+    readbackVerified: boolean;
+    systemResolved: boolean;
+    readonlyResolved: boolean;
+    interactionProtocol?: RuntimeFieldContract['interactionProtocol'] | null;
+    readbackProtocol?: RuntimeFieldContract['readbackProtocol'] | null;
+    attemptSummary?: ReturnType<BootstrapRuntimeProbeValidationService['summarizeRuntimeFieldProbeAttempts']>;
+  }) {
+    if (input.status === 'verified' || input.status === 'skipped') {
+      return null;
+    }
+    if (input.attemptSummary?.hasTimeout) {
+      return 'runtime_field_probe_timeout';
+    }
+    if (input.attemptSummary?.hasLocatorFailure) {
+      return 'runtime_field_locator_failed';
+    }
+    if (input.attemptSummary?.hasProtocolFailure) {
+      return 'runtime_field_interaction_protocol_failed';
+    }
+    if (input.attemptSummary?.hasReadbackFailure) {
+      return 'runtime_field_readback_failed';
+    }
+    if (input.outcome && !input.outcomeAligned) {
+      return 'runtime_outcome_targets_different_control';
+    }
+    if (input.outcomeState === 'unresolved') {
+      return String(input.outcome?.reason || '').trim() || 'runtime_field_unresolved';
+    }
+    if (input.requestBound && !input.readbackVerified) {
+      return 'request_binding_without_readback';
+    }
+    if (!input.contract && !input.outcome) {
+      return 'runtime_field_not_observed';
+    }
+    if (!input.readbackVerified && !input.systemResolved && !input.readonlyResolved) {
+      return 'runtime_field_lacks_strong_verification';
+    }
+    return 'runtime_field_not_verified';
+  }
+
+  private buildNextFieldProbePlan(input: {
+    status: BootstrapRuntimeFieldProbeResult['probeStatus'];
+    declared: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>[number];
+    contract: RuntimeFieldContract | null;
+    outcome: Record<string, any> | null;
+    controlFamily: RuntimeFieldContract['controlFamily'] | null | undefined;
+    interactionProtocol: RuntimeFieldContract['interactionProtocol'] | null | undefined;
+    readbackProtocol: RuntimeFieldContract['readbackProtocol'] | null | undefined;
+    requestBound: boolean;
+    readbackVerified: boolean;
+    systemResolved: boolean;
+    readonlyResolved: boolean;
+    attemptSummary?: ReturnType<BootstrapRuntimeProbeValidationService['summarizeRuntimeFieldProbeAttempts']>;
+  }): BootstrapRuntimeFieldProbeResult['nextProbePlan'] {
+    if (input.status === 'verified' || input.status === 'skipped') {
+      return {
+        objective: 'none',
+        needsLlm: false,
+        requiredEvidence: [],
+      };
+    }
+    const requiredEvidence = input.requestBound && !input.readbackVerified
+      ? ['readback_verified']
+      : this.resolveRequiredFieldProbeEvidence(input.interactionProtocol, input.readbackProtocol, input.controlFamily);
+    const objective = input.requestBound && !input.readbackVerified
+      ? 'verify_written_value'
+      : input.systemResolved || input.readonlyResolved
+        ? 'verify_system_resolved_field'
+        : 'locate_and_write_field';
+    return {
+      objective,
+      needsLlm: objective === 'verify_written_value'
+        ? !Boolean(input.contract?.selector || input.contract?.id || input.contract?.name || input.contract?.requestFieldName)
+        : !input.contract || input.status === 'blocked' || !input.controlFamily || input.controlFamily === 'unknown',
+      requiredEvidence,
+      candidateHints: {
+        fieldKey: input.declared.fieldKey,
+        label: input.declared.label || null,
+        declaredControlType: input.declared.controlType || null,
+        selector: input.contract?.selector || input.outcome?.actualFieldSelector || input.outcome?.selector || null,
+        requestFieldName: input.contract?.requestFieldName || input.outcome?.requestFieldName || input.outcome?.actualFieldName || null,
+        controlFamily: input.controlFamily || null,
+        interactionProtocol: input.interactionProtocol || null,
+        readbackProtocol: input.readbackProtocol || null,
+        exhaustedProtocols: input.attemptSummary?.exhaustedProtocols || [],
+        exhaustedTargets: input.attemptSummary?.exhaustedTargets || [],
+        lastFailureKind: input.attemptSummary?.failureKinds[0] || null,
+      },
+      interactionProtocol: input.interactionProtocol || this.resolveRuntimeFieldInteractionProtocol(input.contract, input.outcome, input.declared.controlType, input.controlFamily),
+      readbackProtocol: input.readbackProtocol || this.resolveRuntimeFieldReadbackProtocol(input.contract, input.outcome, input.declared.controlType, input.controlFamily),
+    };
+  }
+
+  private resolveRequiredFieldProbeEvidence(
+    interactionProtocol: RuntimeFieldContract['interactionProtocol'] | null | undefined,
+    readbackProtocol: RuntimeFieldContract['readbackProtocol'] | null | undefined,
+    controlFamily: RuntimeFieldContract['controlFamily'] | null | undefined,
+  ) {
+    switch (interactionProtocol) {
+      case 'file_attachment':
+        return ['upload_binding', 'readback_verified'];
+      case 'picker_dialog':
+        return ['request_binding', 'readback_verified'];
+      case 'choice_group':
+        return ['option_binding', 'readback_verified'];
+      case 'table_cell':
+        return ['dom_binding', 'readback_verified'];
+      case 'date_with_format':
+        return ['format_verified', 'readback_verified'];
+      case 'readonly':
+        return ['readonly'];
+      case 'system_derived':
+        return ['system_derived'];
+      default:
+        break;
+    }
+    switch (readbackProtocol) {
+      case 'structured_choice':
+        return ['option_binding', 'readback_verified'];
+      case 'structured_toggle':
+        return ['dom_binding', 'readback_verified'];
+      case 'hidden_value':
+        return ['hidden_value', 'readback_verified'];
+      case 'ocr_visual':
+        return ['readback_verified'];
+      case 'business_query':
+        return ['business_verified'];
+      case 'system_state':
+        return ['system_resolved'];
+      case 'none':
+        return ['readonly'];
+      default:
+        break;
+    }
+    if (controlFamily === 'file') {
+      return ['upload_binding', 'readback_verified'];
+    }
+    if (controlFamily === 'select' || controlFamily === 'radio' || controlFamily === 'checkbox') {
+      return ['option_binding', 'readback_verified'];
+    }
+    if (controlFamily === 'system_derived' || controlFamily === 'readonly') {
+      return ['system_resolved'];
+    }
+    return ['dom_binding', 'readback_verified'];
+  }
+
+  private inferRuntimeControlFamily(
+    contract: RuntimeFieldContract | null,
+    outcome: Record<string, any> | null,
+    declaredControlType: string | null | undefined,
+  ): RuntimeFieldContract['controlFamily'] | null {
+    if (contract?.controlFamily) {
+      return contract.controlFamily;
+    }
+    const state = String(outcome?.state || '').trim();
+    if (state === 'system_derived') {
+      return 'system_derived';
+    }
+    if (state === 'readonly') {
+      return 'readonly';
+    }
+    const text = [
+      outcome?.actualControlType,
+      outcome?.actualComponentType,
+      outcome?.actualControlRole,
+      outcome?.controlType,
+      outcome?.controlRole,
+      declaredControlType,
+    ].map((item) => String(item || '').trim().toLowerCase()).filter(Boolean).join(' ');
+    if (!text) {
+      return null;
+    }
+    if (text.includes('textarea') || text.includes('multi_line')) return 'textarea';
+    if (text.includes('upload') || text.includes('file')) return 'file';
+    if (text.includes('checkbox')) return 'checkbox';
+    if (text.includes('radio')) return 'radio';
+    if (text.includes('select') || text.includes('option') || text.includes('dropdown')) return 'select';
+    if (text.includes('picker') || text.includes('people') || text.includes('org')) return 'picker';
+    if (text.includes('date') || text.includes('time')) return 'date';
+    if (text.includes('number') || text.includes('numeric')) return 'number';
+    if (text.includes('text') || text.includes('input')) return 'text';
+    return 'unknown';
+  }
+
+  private inferRuntimeProbeStrategy(
+    contract: RuntimeFieldContract | null,
+    outcome: Record<string, any> | null,
+    controlFamily: RuntimeFieldContract['controlFamily'] | null | undefined,
+  ): BootstrapRuntimeFieldProbeResult['strategyTried'] {
+    if (contract?.probeStrategy) {
+      return contract.probeStrategy;
+    }
+    const state = String(outcome?.state || '').trim();
+    if (state === 'filled') return 'direct_input';
+    if (state === 'choice_selected') return 'choice_click';
+    if (state === 'upload_attached') return 'upload_attach';
+    if (state === 'system_derived') return 'system_derived';
+    if (state === 'readonly') return 'read_only';
+    if (controlFamily === 'file') return 'upload_attach';
+    if (controlFamily === 'select' || controlFamily === 'radio' || controlFamily === 'checkbox') return 'choice_click';
+    if (controlFamily === 'picker') return 'picker_select';
+    if (controlFamily === 'date') return 'date_input';
+    if (controlFamily === 'readonly') return 'read_only';
+    if (controlFamily === 'system_derived') return 'system_derived';
+    if (controlFamily === 'text' || controlFamily === 'textarea' || controlFamily === 'number') return 'direct_input';
+    return 'unknown';
+  }
+
+  private inferRuntimeVerifyStrategy(
+    contract: RuntimeFieldContract | null,
+    evidence: {
+      readbackVerified: boolean;
+      requestBound: boolean;
+      systemResolved: boolean;
+      readonlyResolved: boolean;
+      evidence: string[];
+      outcomeState: string | null;
+    },
+  ): BootstrapRuntimeFieldProbeResult['verifyStrategy'] {
+    if (contract?.verifyStrategy) {
+      return contract.verifyStrategy;
+    }
+    if (evidence.systemResolved || evidence.readonlyResolved) {
+      return 'system_state';
+    }
+    if (evidence.evidence.includes('upload_binding') && evidence.readbackVerified) {
+      return 'uploaded_listing';
+    }
+    if (evidence.evidence.includes('option_binding') && evidence.readbackVerified) {
+      return 'choice_state';
+    }
+    if (evidence.readbackVerified) {
+      return 'dom_readback';
+    }
+    if (evidence.requestBound) {
+      return 'request_binding';
+    }
+    return 'unknown';
   }
 
   private resolveExecutionFailureType(
@@ -896,6 +3072,11 @@ export class BootstrapRuntimeProbeValidationService {
     const networkSubmit = runtime.networkSubmit && typeof runtime.networkSubmit === 'object'
       ? runtime.networkSubmit as Record<string, any>
       : {};
+    const triggerKind = this.inferCompletionKindFromCaptureTrigger(definition);
+    if (triggerKind) {
+      return triggerKind;
+    }
+
     const explicitKind = String(networkSubmit.completionKind || '').trim().toLowerCase();
     if (explicitKind === 'draft' || explicitKind === 'submitted') {
       return explicitKind as 'draft' | 'submitted';
@@ -927,11 +3108,60 @@ export class BootstrapRuntimeProbeValidationService {
     return inferredFromRequest === 'draft' ? 'draft' : 'submitted';
   }
 
+  private inferCompletionKindFromCaptureTrigger(definition: Record<string, any>) {
+    const runtime = definition?.runtime && typeof definition.runtime === 'object'
+      ? definition.runtime as Record<string, any>
+      : {};
+    const preflight = runtime.preflight && typeof runtime.preflight === 'object'
+      ? runtime.preflight as Record<string, any>
+      : {};
+    const steps = Array.isArray(preflight.steps)
+      ? preflight.steps as Array<Record<string, any>>
+      : [];
+    for (let index = steps.length - 1; index >= 0; index -= 1) {
+      const step = steps[index];
+      if (
+        String(step?.type || '').trim().toLowerCase() !== 'evaluate'
+        || String(step?.builtin || '').trim() !== 'capture_form_submit'
+      ) {
+        continue;
+      }
+      const trigger = step.options && typeof step.options === 'object'
+        ? (step.options as Record<string, any>).trigger
+        : null;
+      const triggerText = String(
+        trigger && typeof trigger === 'object'
+          ? (trigger as Record<string, any>).text || (trigger as Record<string, any>).label || (trigger as Record<string, any>).value || ''
+          : '',
+      ).trim();
+      const kind = this.inferCompletionKindFromTerminalText(triggerText);
+      if (kind) {
+        return kind;
+      }
+    }
+    return null;
+  }
+
+  private inferCompletionKindFromTerminalText(value: string): 'draft' | 'submitted' | null {
+    const normalized = String(value || '').trim();
+    if (!normalized) {
+      return null;
+    }
+    if (/(保存待发|草稿|待发|暂存|保存)/u.test(normalized)) {
+      return 'draft';
+    }
+    if (/(提交|发送|送审|发起|确认)/u.test(normalized)) {
+      return 'submitted';
+    }
+    return null;
+  }
+
   private resolveAutoValidationFormData(definition: Record<string, any>) {
     const allFields = Array.isArray(definition?.fields)
       ? definition.fields as Array<Record<string, any>>
       : [];
-    const fields = allFields.filter((field) => shouldExposePageFieldToApplicant(field as any));
+    const executableFieldKeys = collectExecutablePageFieldKeys(definition);
+    const fields = allFields.filter((field) => this.shouldIncludeFieldInAutoValidation(field, executableFieldKeys));
     const metadata = definition?.metadata && typeof definition.metadata === 'object'
       ? definition.metadata as Record<string, any>
       : {};
@@ -957,15 +3187,17 @@ export class BootstrapRuntimeProbeValidationService {
       const label = String(field?.label || fieldKey || '').trim();
       const type = String(field?.type || 'text').trim().toLowerCase();
       const required = field?.required !== false;
+      const runtimeCandidateOnly = isRuntimeCandidateOnlyPageField(field as any, executableFieldKeys);
       const coverageItem = {
         fieldKey,
         label: label || null,
-        required,
+        required: runtimeCandidateOnly ? false : required,
         role: String(field?.role || field?.uiHints?.role || '').trim() || null,
         controlType: type || null,
         generated: false,
         filled: false,
-        evidence: [] as string[],
+        evidence: runtimeCandidateOnly ? ['runtime_candidate_only'] : [] as string[],
+        runtimeCandidateOnly,
       };
       if (fieldKey) {
         declaredFieldCoverage.push(coverageItem);
@@ -999,7 +3231,7 @@ export class BootstrapRuntimeProbeValidationService {
       }
 
       if (resolvedValue === null || resolvedValue === undefined || resolvedValue === '') {
-        if (required) {
+        if (required && !runtimeCandidateOnly) {
           missingRequiredFields.push(label || fieldKey || '未命名字段');
         }
         continue;
@@ -1029,12 +3261,21 @@ export class BootstrapRuntimeProbeValidationService {
     };
   }
 
+  private shouldIncludeFieldInAutoValidation(field: Record<string, any>, executableFieldKeys: Set<string>) {
+    return shouldExposePageFieldToApplicant(field as any)
+      && (
+        isHardRuntimePageField(field as any, executableFieldKeys)
+        || isSemanticOnlyPageField(field as any)
+      );
+  }
+
   private async augmentAutoValidationFormDataWithLlm(
     definition: Record<string, any>,
     preparedPayload: ReturnType<typeof this.resolveAutoValidationFormData>,
   ) {
     const pendingFields = preparedPayload.declaredFieldCoverage.filter((item) =>
-      item.generated !== true
+      item.runtimeCandidateOnly !== true
+      && item.generated !== true
       && Boolean(String(item.fieldKey || '').trim()),
     );
     if (pendingFields.length === 0) {
@@ -1126,7 +3367,10 @@ export class BootstrapRuntimeProbeValidationService {
         formData: nextFormData,
         attachments: nextAttachments,
         missingRequiredFields: nextCoverage
-          .filter((item) => item.required && item.generated !== true)
+          .filter((item) =>
+            item.runtimeCandidateOnly !== true
+            && item.required
+            && item.generated !== true)
           .map((item) => item.label || item.fieldKey)
           .filter(Boolean) as string[],
         declaredFieldCoverage: nextCoverage,
@@ -1216,25 +3460,42 @@ export class BootstrapRuntimeProbeValidationService {
       .filter(Boolean);
   }
 
-  private parseJsonObjectFromContent(contentValue: unknown): Record<string, any> {
+  private parseJsonObjectFromContent(contentValue: unknown): any {
     let content = typeof contentValue === 'string' ? contentValue.trim() : '';
     if (!content) {
       return {};
     }
     if (content.startsWith('```')) {
-      content = content.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '');
+      content = content.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '').trim();
     }
-    const firstBrace = content.indexOf('{');
-    const lastBrace = content.lastIndexOf('}');
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      content = content.slice(firstBrace, lastBrace + 1);
+
+    const parse = (value: string) => {
+      try {
+        const parsed = JSON.parse(value);
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch {
+        return null;
+      }
+    };
+
+    const parsed = parse(content);
+    if (parsed) {
+      return parsed;
     }
-    try {
-      const parsed = JSON.parse(content);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, any> : {};
-    } catch {
+
+    const firstObject = content.indexOf('{');
+    const firstArray = content.indexOf('[');
+    const starts = [firstObject, firstArray].filter((index) => index >= 0);
+    const firstJson = starts.length > 0 ? Math.min(...starts) : -1;
+    if (firstJson < 0) {
       return {};
     }
+    const endChar = firstJson === firstArray ? ']' : '}';
+    const lastJson = content.lastIndexOf(endChar);
+    if (lastJson <= firstJson) {
+      return {};
+    }
+    return parse(content.slice(firstJson, lastJson + 1)) || {};
   }
 
   private getConfiguredLlmClient() {
@@ -1264,6 +3525,7 @@ export class BootstrapRuntimeProbeValidationService {
     }
   }
 
+
   private mergeDeclaredFieldCoverageWithRuntimeEvidence(
     declaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>,
     extractedValues: Record<string, any> | null,
@@ -1275,30 +3537,47 @@ export class BootstrapRuntimeProbeValidationService {
     const fieldOutcomes = extractedValues && typeof extractedValues.fieldOutcomes === 'object' && !Array.isArray(extractedValues.fieldOutcomes)
       ? extractedValues.fieldOutcomes as Record<string, any>
       : {};
-    const contractByFieldKey = new Map(
-      runtimeFieldContracts.map((contract) => [String(contract.fieldKey || '').trim(), contract] as const),
-    );
+    const contractByIdentity = this.buildRuntimeFieldContractIdentityIndex(runtimeFieldContracts);
 
     return declaredFieldCoverage.map((item) => {
-      const contract = contractByFieldKey.get(item.fieldKey);
       const outcome = this.resolveFieldOutcome(fieldOutcomes, item);
+      const outcomeAligned = this.isRuntimeFieldOutcomeAlignedWithDeclaredField(outcome, item);
       const outcomeState = String(outcome?.state || '').trim();
-      const outcomeFilled = outcomeState === 'filled'
+      const outcomeHasReadbackDecision = typeof outcome?.readbackVerified === 'boolean';
+      const outcomeReadbackAccepted = outcomeHasReadbackDecision && outcome?.readbackVerified === true;
+      const outcomeFilled = outcomeAligned && outcomeReadbackAccepted && (
+        outcomeState === 'filled'
         || outcomeState === 'choice_selected'
-        || outcomeState === 'upload_attached';
-      const outcomeRuntimeResolved = outcomeFilled
+        || outcomeState === 'upload_attached'
+      );
+      const outcomeRuntimeResolved = outcomeAligned && (
+        outcomeFilled
         || outcomeState === 'system_derived'
-        || outcomeState === 'readonly';
-      const filled = filledFields[item.fieldKey] === true
-        || Boolean(contract && Array.isArray(contract.evidence) && contract.evidence.length > 0)
-        || outcomeRuntimeResolved;
+        || outcomeState === 'readonly'
+      );
+      const contract = this.findRuntimeFieldContractByDeclaredField(contractByIdentity, item, outcome);
+      const contractResolved = Boolean(
+        contract
+        && this.isRuntimeFieldContractAlignedWithDeclaredField(contract, item, outcome)
+        && contract.filled !== false
+        && this.isRuntimeFieldContractPublishable(contract),
+      );
+      const fieldKeyFilled = this.isFilledByIdentity(filledFields, item.fieldKey);
+      const labelFilled = this.isFilledByIdentity(filledFields, item.label);
+      const bookkeepingResolved = (fieldKeyFilled || labelFilled)
+        && (contractResolved || outcomeRuntimeResolved);
+      const filled = contractResolved
+        || outcomeRuntimeResolved
+        || bookkeepingResolved;
       const evidence = [
         ...(Array.isArray(item.evidence) ? item.evidence : []),
-        ...(filledFields[item.fieldKey] === true ? ['runtime_filled_field'] : []),
+        ...(fieldKeyFilled && (contractResolved || outcomeRuntimeResolved) ? ['runtime_filled_field'] : []),
+        ...(labelFilled && (contractResolved || outcomeRuntimeResolved) ? ['runtime_filled_label'] : []),
+        ...(outcomeAligned && outcomeState && !outcomeFilled ? [`runtime_observed_${outcomeState}`] : []),
         ...(outcomeFilled ? [`runtime_${outcomeState}`] : []),
-        ...(outcomeState === 'system_derived' ? ['runtime_system_derived'] : []),
-        ...(outcomeState === 'readonly' ? ['runtime_readonly'] : []),
-        ...(contract?.evidence || []),
+        ...(outcomeAligned && outcomeState === 'system_derived' ? ['runtime_system_derived'] : []),
+        ...(outcomeAligned && outcomeState === 'readonly' ? ['runtime_readonly'] : []),
+        ...(contractResolved ? (contract.evidence || []) : []),
       ];
       return {
         ...item,
@@ -1306,6 +3585,474 @@ export class BootstrapRuntimeProbeValidationService {
         evidence: Array.from(new Set(evidence)),
       };
     });
+  }
+
+  private getDeclaredFieldIdentities(item: {
+    fieldKey: string;
+    label?: string | null;
+  }) {
+    return [
+      item.fieldKey,
+      item.label,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private getRuntimeOutcomeRequestedIdentities(outcome: Record<string, any> | null) {
+    if (!outcome) {
+      return [];
+    }
+    return [
+      outcome.requestFieldKey,
+      outcome.requestFieldLabel,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private getRuntimeOutcomeActualIdentities(outcome: Record<string, any> | null) {
+    if (!outcome) {
+      return [];
+    }
+    return [
+      outcome.actualFieldLabel,
+      outcome.fieldLabel,
+      outcome.label,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private getRuntimeContractActualIdentities(contract: RuntimeFieldContract | null) {
+    if (!contract) {
+      return [];
+    }
+    return [
+      contract.canonicalFieldKey,
+      ...(Array.isArray(contract.aliases) ? contract.aliases : []),
+      contract.label,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private identitiesIntersect(left: string[], right: string[]) {
+    return left.some((leftIdentity) =>
+      right.some((rightIdentity) => runtimeFieldIdentitiesMatch(leftIdentity, rightIdentity)));
+  }
+
+  private isRuntimeFieldOutcomeAlignedWithDeclaredField(
+    outcome: Record<string, any> | null,
+    item: {
+      fieldKey: string;
+      label?: string | null;
+    },
+  ) {
+    if (!outcome) {
+      return false;
+    }
+    const declaredIdentities = this.getDeclaredFieldIdentities(item);
+    const actualIdentities = this.getRuntimeOutcomeActualIdentities(outcome);
+    if (actualIdentities.length > 0) {
+      return this.identitiesIntersect(actualIdentities, declaredIdentities);
+    }
+    const requestedIdentities = this.getRuntimeOutcomeRequestedIdentities(outcome);
+    if (requestedIdentities.length > 0) {
+      return this.identitiesIntersect(requestedIdentities, declaredIdentities);
+    }
+    return true;
+  }
+
+  private isRuntimeFieldContractPublishable(contract: RuntimeFieldContract | null | undefined) {
+    if (!contract) {
+      return false;
+    }
+    const evidence = Array.isArray(contract.evidence)
+      ? contract.evidence.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+    const status = String(contract.verificationStatus || '').trim();
+    const truthLevel = String(contract.truthLevel || '').trim();
+    return contract.readbackVerified === true
+      || status === 'readback_verified'
+      || status === 'business_verified'
+      || status === 'system_resolved'
+      || truthLevel === 'readback_verified'
+      || truthLevel === 'business_verified'
+      || evidence.includes('readback_verified')
+      || evidence.includes('system_derived')
+      || evidence.includes('readonly');
+  }
+
+  private isRuntimeFieldContractAlignedWithDeclaredField(
+    contract: RuntimeFieldContract | null,
+    item: {
+      fieldKey: string;
+      label?: string | null;
+    },
+    outcome?: Record<string, any> | null,
+  ) {
+    if (!contract) {
+      return false;
+    }
+    if (outcome && !this.isRuntimeFieldOutcomeAlignedWithDeclaredField(outcome, item)) {
+      return false;
+    }
+    const declaredIdentities = this.getDeclaredFieldIdentities(item);
+    const actualIdentities = this.getRuntimeContractActualIdentities(contract);
+    if (actualIdentities.length > 0) {
+      return this.identitiesIntersect(actualIdentities, declaredIdentities);
+    }
+    if (contract.source === 'filled_fields') {
+      return false;
+    }
+    const selfIdentities = [
+      contract.fieldKey,
+      contract.canonicalFieldKey,
+      ...(Array.isArray(contract.aliases) ? contract.aliases : []),
+      contract.label,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+    if (selfIdentities.length > 0 && this.identitiesIntersect(selfIdentities, declaredIdentities)) {
+      return true;
+    }
+    return false;
+  }
+
+  private findRuntimeFieldContractByDeclaredField(
+    contractByIdentity: Map<string, RuntimeFieldContract[]>,
+    item: {
+      fieldKey: string;
+      label?: string | null;
+    },
+    outcome?: Record<string, any> | null,
+  ) {
+    const candidates = [
+      item.fieldKey,
+      item.label,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+    const contracts = candidates.flatMap((identity) => contractByIdentity.get(identity) || []);
+    if (contracts.length === 0) {
+      for (const [identity, identityContracts] of contractByIdentity.entries()) {
+        if (candidates.some((candidate) => runtimeFieldIdentitiesMatch(candidate, identity))) {
+          contracts.push(...identityContracts);
+        }
+      }
+    }
+    return contracts.find((contract) =>
+      this.isRuntimeFieldContractAlignedWithDeclaredField(contract, item, outcome)
+      && contract.filled !== false
+      && this.isRuntimeFieldContractPublishable(contract))
+      || contracts.find((contract) => this.isRuntimeFieldContractAlignedWithDeclaredField(contract, item, outcome))
+      || null;
+  }
+
+  private buildRuntimeFieldContractIdentityIndex(runtimeFieldContracts: RuntimeFieldContract[]) {
+    const byIdentity = new Map<string, RuntimeFieldContract[]>();
+    for (const contract of runtimeFieldContracts) {
+      for (const identity of this.getRuntimeFieldContractIdentities(contract)) {
+        const existing = byIdentity.get(identity) || [];
+        existing.push(contract);
+        byIdentity.set(identity, existing);
+      }
+    }
+    return byIdentity;
+  }
+
+  private getRuntimeFieldContractIdentities(contract: RuntimeFieldContract) {
+    return [
+      contract.fieldKey,
+      contract.canonicalFieldKey,
+      ...(Array.isArray(contract.aliases) ? contract.aliases : []),
+      contract.label,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private isFilledByIdentity(filledFields: Record<string, any>, identity: unknown) {
+    const candidates = this.expandFieldIdentities(identity);
+    if (candidates.length === 0) {
+      return false;
+    }
+    return Object.entries(filledFields).some(([fieldIdentity, filled]) =>
+      filled === true
+      && candidates.some((candidate) => runtimeFieldIdentitiesMatch(candidate, fieldIdentity)));
+  }
+
+  private normalizeFieldIdentity(value: unknown) {
+    return expandRuntimeFieldIdentityAliases(value)[0] || null;
+  }
+
+  private expandFieldIdentities(value: unknown) {
+    return expandRuntimeFieldIdentityAliases(value);
+  }
+
+  private resolveDeclaredFieldProbeValue(
+    declared: { fieldKey: string; label?: string | null },
+    formData: Record<string, any>,
+    outcome: Record<string, any> | null,
+    contract: RuntimeFieldContract | null,
+  ) {
+    const candidates = [
+      formData?.[declared.fieldKey],
+      declared.label ? formData?.[declared.label] : undefined,
+      outcome?.requestedValue,
+      contract?.requestedValue,
+    ];
+    return candidates.find((value) => !this.isEmptyProbeComparableValue(value));
+  }
+
+  private findFieldValueEvidenceInSubmitRequest(input: {
+    declared: { fieldKey: string; label?: string | null };
+    contract: RuntimeFieldContract | null;
+    outcome: Record<string, any> | null;
+    requestedValue: any;
+    submitResult: DeliverySubmitExecutionResult['submitResult'];
+  }) {
+    const metadata = this.asRecord(input.submitResult?.metadata);
+    const request = this.asRecord(metadata.request);
+    const requestBody = this.restoreMaskedBodyShape(request.body);
+    const requestTargets = [
+      { scope: 'body', value: requestBody },
+      { scope: 'query', value: request.query },
+      { scope: 'headers', value: request.headers },
+    ];
+    const expectedPaths = this.collectFieldRequestEvidencePaths(input.declared, input.contract, input.outcome);
+    for (const target of requestTargets) {
+      for (const path of expectedPaths) {
+        const actual = this.readProbePath(target.value, path);
+        if (this.probeValuesMatch(actual, input.requestedValue)) {
+          return {
+            verified: true,
+            path: path ? `${target.scope}.${path}` : target.scope,
+            value: actual,
+          };
+        }
+      }
+    }
+    for (const target of requestTargets) {
+      const found = this.findProbeValuePath(target.value, input.requestedValue);
+      if (found) {
+        return {
+          verified: true,
+          path: `${target.scope}.${found.path}`,
+          value: found.value,
+        };
+      }
+    }
+    return {
+      verified: false,
+      path: null,
+      value: null,
+    };
+  }
+
+  private findFieldValueEvidenceInStatusReadback(input: {
+    declared: { fieldKey: string; label?: string | null };
+    requestedValue: any;
+    queryResult: DeliveryStatusExecutionResult | null;
+  }) {
+    if (!input.queryResult || this.isEmptyProbeComparableValue(input.requestedValue)) {
+      return {
+        verified: false,
+        path: null,
+        value: null,
+      };
+    }
+
+    const statusResult = this.asRecord(input.queryResult.statusResult);
+    const packet = this.asRecord(input.queryResult.packet);
+    const packetOutput = this.asRecord(packet.output);
+    const statusDetail = this.asRecord(statusResult.statusDetail);
+    const candidates = [
+      { scope: 'statusResult', value: statusResult },
+      { scope: 'statusDetail', value: statusDetail },
+      { scope: 'packet.output', value: packetOutput },
+    ];
+    for (const candidate of candidates) {
+      const found = this.findProbeValuePath(candidate.value, input.requestedValue);
+      if (found) {
+        return {
+          verified: true,
+          path: `${candidate.scope}.${found.path}`,
+          value: found.value,
+        };
+      }
+    }
+    return {
+      verified: false,
+      path: null,
+      value: null,
+    };
+  }
+
+  private collectFieldRequestEvidencePaths(
+    declared: { fieldKey: string; label?: string | null },
+    contract: RuntimeFieldContract | null,
+    outcome: Record<string, any> | null,
+  ) {
+    const paths = new Set<string>();
+    for (const patch of Array.isArray(contract?.requestPatches) ? contract.requestPatches : []) {
+      const path = String(this.asRecord(patch).path || '').trim();
+      if (path) {
+        paths.add(path);
+      }
+    }
+    for (const candidate of [
+      contract?.requestFieldName,
+      outcome?.requestFieldName,
+      outcome?.actualFieldName,
+      outcome?.fieldName,
+      declared.fieldKey,
+      declared.label,
+    ]) {
+      const normalized = String(candidate || '').trim();
+      if (normalized) {
+        paths.add(normalized);
+      }
+    }
+    return [...paths];
+  }
+
+  private restoreMaskedBodyShape(value: unknown) {
+    if (typeof value === 'string') {
+      const parsed = this.tryParseProbeJson(value);
+      return parsed ?? value;
+    }
+    return value;
+  }
+
+  private readProbePath(value: unknown, path: string) {
+    const normalizedPath = String(path || '').trim();
+    if (!normalizedPath) {
+      return value;
+    }
+    const segments = normalizedPath.split('.').filter(Boolean);
+    let current: any = value;
+    for (const segment of segments) {
+      if (typeof current === 'string') {
+        const parsed = this.tryParseProbeJson(current);
+        if (parsed === null) {
+          return undefined;
+        }
+        current = parsed;
+      }
+      if (current === null || current === undefined || typeof current !== 'object') {
+        return undefined;
+      }
+      current = Array.isArray(current) && /^\d+$/.test(segment)
+        ? current[Number(segment)]
+        : current[segment];
+    }
+    return current;
+  }
+
+  private findProbeValuePath(value: unknown, expected: unknown, prefix = '', depth = 0): { path: string; value: any } | null {
+    if (this.isEmptyProbeComparableValue(expected) || depth > 12) {
+      return null;
+    }
+    const current = typeof value === 'string'
+      ? this.tryParseProbeJson(value) ?? value
+      : value;
+    if (!current || typeof current !== 'object') {
+      if (this.probeValuesMatch(current, expected)) {
+        return {
+          path: prefix || '$',
+          value: current,
+        };
+      }
+      return null;
+    }
+    if (Array.isArray(current)) {
+      for (let index = 0; index < current.length; index += 1) {
+        const result = this.findProbeValuePath(current[index], expected, prefix ? `${prefix}.${index}` : String(index), depth + 1);
+        if (result) {
+          return result;
+        }
+      }
+      if (this.probeValuesMatch(current, expected)) {
+        return {
+          path: prefix || '$',
+          value: current,
+        };
+      }
+      return null;
+    }
+    for (const [key, child] of Object.entries(current)) {
+      const result = this.findProbeValuePath(child, expected, prefix ? `${prefix}.${key}` : key, depth + 1);
+      if (result) {
+        return result;
+      }
+    }
+    if (typeof value === 'string' && this.probeValuesMatch(value, expected)) {
+      return {
+        path: prefix || '$',
+        value,
+      };
+    }
+    return null;
+  }
+
+  private tryParseProbeJson(value: string) {
+    const normalized = String(value || '').trim();
+    if (!normalized || !((normalized.startsWith('{') && normalized.endsWith('}')) || (normalized.startsWith('[') && normalized.endsWith(']')))) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(normalized);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private probeValuesMatch(actual: unknown, expected: unknown) {
+    if (this.isEmptyProbeComparableValue(actual) || this.isEmptyProbeComparableValue(expected)) {
+      return false;
+    }
+    const expectedValues = Array.isArray(expected) ? expected : [expected];
+    const actualText = this.normalizeProbeComparableValue(actual);
+    const actualCompact = this.compactProbeComparableValue(actualText);
+    return expectedValues.some((item) => {
+      const expectedText = this.normalizeProbeComparableValue(item);
+      if (!expectedText) {
+        return false;
+      }
+      const expectedCompact = this.compactProbeComparableValue(expectedText);
+      return actualText === expectedText
+        || actualText.includes(expectedText)
+        || expectedText.includes(actualText)
+        || (actualCompact && expectedCompact && (
+          actualCompact === expectedCompact
+          || actualCompact.includes(expectedCompact)
+          || expectedCompact.includes(actualCompact)
+        ));
+    });
+  }
+
+  private normalizeProbeComparableValue(value: unknown) {
+    if (Array.isArray(value)) {
+      return value.map((item) => this.normalizeProbeComparableValue(item)).filter(Boolean).join('、');
+    }
+    if (value && typeof value === 'object') {
+      return JSON.stringify(value);
+    }
+    return String(value ?? '').replace(/\s+/g, ' ').trim();
+  }
+
+  private compactProbeComparableValue(value: unknown) {
+    return String(value ?? '').replace(/\s+/g, '').trim().toLowerCase();
+  }
+
+  private isEmptyProbeComparableValue(value: unknown) {
+    if (Array.isArray(value)) {
+      return value.length === 0 || value.every((item) => this.isEmptyProbeComparableValue(item));
+    }
+    return value === undefined || value === null || String(value).trim() === '';
   }
 
   private collectBusinessRecordEvidence(
@@ -1323,27 +4070,27 @@ export class BootstrapRuntimeProbeValidationService {
     const queryStatusDetail = this.asRecord(queryRecord.statusDetail);
     const queryPacketOutput = this.asRecord(queryResult?.packet?.output);
     const extracted = this.asRecord(extractedValues);
-    const extractedBusinessRecordIds = Array.isArray(extracted.businessRecordIds)
-      ? extracted.businessRecordIds
-      : [];
-    const metadataBusinessRecordIds = Array.isArray(submitMetadata.businessRecordIds)
-      ? submitMetadata.businessRecordIds
-      : [];
-    const recordIds = this.dedupeStrings([
-      ...extractedBusinessRecordIds,
-      ...metadataBusinessRecordIds,
-      String(submitRecord.submissionId || '').trim(),
-      String(submitRecord.businessRecordId || '').trim(),
-      String(submitRecord.recordId || '').trim(),
-      String(submitMetadata.submissionId || '').trim(),
-      String(submitMetadata.businessRecordId || '').trim(),
-      String(submitResponse.submissionId || '').trim(),
-      String(submitResponse.businessRecordId || '').trim(),
-      String(submitResponseData.submissionId || '').trim(),
-      String(submitResponseData.businessRecordId || '').trim(),
-      String(submitResponseData.recordId || '').trim(),
-      String(submitStatusDetail.submissionId || '').trim(),
-      String(submitStatusDetail.businessRecordId || '').trim(),
+    const submitIsStub = [
+      submitRecord,
+      submitMetadata,
+      submitResponse,
+      submitResponseData,
+      submitStatusDetail,
+    ].some((item) => isStubExecutionMetadata(item));
+    const queryIsStub = [
+      queryRecord,
+      queryStatusDetail,
+      queryPacketOutput,
+    ].some((item) => isStubExecutionMetadata(item));
+    if (submitIsStub || queryIsStub) {
+      return {
+        hasBusinessRecord: false,
+        recordIds: [],
+        queryConfirmed: false,
+        completionKind: completionKind || 'unknown',
+      };
+    }
+    const queryRecordIds = this.dedupeStrings([
       String(queryRecord.submissionId || '').trim(),
       String(queryRecord.businessRecordId || '').trim(),
       String(queryRecord.recordId || '').trim(),
@@ -1352,18 +4099,36 @@ export class BootstrapRuntimeProbeValidationService {
       String(queryPacketOutput.submissionId || '').trim(),
       String(queryPacketOutput.businessRecordId || '').trim(),
     ]);
-    const metadataBusinessSignals = Array.isArray(submitMetadata.businessRecordSignals)
-      ? submitMetadata.businessRecordSignals
-      : [];
+    const submitRecordIds = this.dedupeStrings([
+      String(submitRecord.submissionId || '').trim(),
+      String(submitRecord.businessRecordId || '').trim(),
+      String(submitRecord.recordId || '').trim(),
+      ...this.asStringArray(submitMetadata.businessRecordIds),
+      ...this.asStringArray(submitMetadata.candidateCorrelationRecordIds),
+      String(submitResponseData.submissionId || '').trim(),
+      String(submitResponseData.businessRecordId || '').trim(),
+      String(submitResponseData.recordId || '').trim(),
+    ]);
+    const submitTruth = this.asRecord(submitMetadata.businessTruth);
+    const submitTruthSignals = this.asStringArray(submitTruth.signals);
+    const submitHasBusinessTruth = submitRecord.success === true
+      && submitRecordIds.length > 0
+      && (
+        String(submitTruth.status || '').trim().toLowerCase() === 'positive'
+        || this.asStringArray(submitMetadata.businessRecordSignals).length > 0
+        || submitTruthSignals.length > 0
+      );
     const queryConfirmed = Boolean(
       queryResult?.packet?.success === true
       && String(queryRecord.status || '').trim().toLowerCase() !== 'error'
       && this.hasExplicitBusinessRecordSignal(queryRecord, queryStatusDetail, queryPacketOutput)
     );
+    const hasBusinessRecord = queryConfirmed;
     return {
-      hasBusinessRecord: recordIds.length > 0 || metadataBusinessSignals.length > 0 || queryConfirmed,
-      recordIds,
+      hasBusinessRecord,
+      recordIds: hasBusinessRecord ? this.dedupeStrings([...queryRecordIds, ...submitRecordIds]) : [],
       queryConfirmed,
+      submitConfirmed: submitHasBusinessTruth,
       completionKind: completionKind || 'unknown',
     };
   }
@@ -1395,6 +4160,15 @@ export class BootstrapRuntimeProbeValidationService {
       return true;
     }
 
+    const explicitIdLists = [
+      ...this.asStringArray(queryRecord.businessRecordIds),
+      ...this.asStringArray(queryStatusDetail.businessRecordIds),
+      ...this.asStringArray(queryPacketOutput.businessRecordIds),
+    ];
+    if (explicitIdLists.length > 0) {
+      return true;
+    }
+
     const explicitObjects = [
       queryStatusDetail.applicationId,
       queryStatusDetail.businessId,
@@ -1415,11 +4189,50 @@ export class BootstrapRuntimeProbeValidationService {
     return [...new Set(values.map((value) => String(value || '').trim()).filter(Boolean))];
   }
 
+  private asStringArray(value: unknown) {
+    if (!Array.isArray(value)) {
+      return [];
+    }
+    return this.dedupeStrings(value);
+  }
+
   private asRecord(value: unknown) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       return {};
     }
     return value as Record<string, any>;
+  }
+
+  private resolveExecutionBaselineSnapshot(
+    execution: DeliverySubmitExecutionResult,
+  ): Record<string, any> | null {
+    const submitMetadata = this.asRecord(execution.submitResult?.metadata);
+    const packetEvidence = this.asRecord(execution.packet?.evidence);
+    const packetOutput = this.asRecord(execution.packet?.output);
+    const candidates = [
+      submitMetadata.finalSnapshot,
+      this.asRecord(submitMetadata.preflight).finalSnapshot,
+      packetEvidence.finalSnapshot,
+      packetOutput.finalSnapshot,
+    ];
+    for (const candidate of candidates) {
+      const record = this.asRecord(candidate);
+      if (Array.isArray(record.interactiveElements) && record.interactiveElements.length > 0) {
+        return record;
+      }
+    }
+    return null;
+  }
+
+  private resolveExecutionBaselineExtractedValues(
+    execution: DeliverySubmitExecutionResult,
+  ): Record<string, any> | null {
+    const extractedValues = extractPreflightValuesFromExecutionPayload(execution.submitResult)
+      || extractPreflightValuesFromExecutionPayload(execution.packet)
+      || null;
+    return extractedValues && typeof extractedValues === 'object' && !Array.isArray(extractedValues)
+      ? extractedValues as Record<string, any>
+      : null;
   }
 
   private resolveFieldOutcome(fieldOutcomes: Record<string, any>, item: {
@@ -1430,11 +4243,21 @@ export class BootstrapRuntimeProbeValidationService {
       item.fieldKey,
       item.label,
     ]
-      .map((value) => String(value || '').trim())
+      .flatMap((value) => this.expandFieldIdentities(value))
       .filter(Boolean);
     for (const key of candidateKeys) {
       const value = fieldOutcomes[key];
       if (value && typeof value === 'object' && !Array.isArray(value)) {
+        return value as Record<string, any>;
+      }
+    }
+    for (const [key, value] of Object.entries(fieldOutcomes)) {
+      if (
+        value
+        && typeof value === 'object'
+        && !Array.isArray(value)
+        && candidateKeys.some((candidate) => runtimeFieldIdentitiesMatch(candidate, key))
+      ) {
         return value as Record<string, any>;
       }
     }
@@ -1468,8 +4291,9 @@ export class BootstrapRuntimeProbeValidationService {
           ? runtime.networkStatus.paths
           : [];
     return queryStatusPaths
-      .map((item: any) => String(item || '').trim())
-      .filter(Boolean);
+      .map((item: any) => String(item || '').trim().toLowerCase())
+      .filter((item: string): item is 'api' | 'url' | 'vision' =>
+        item === 'api' || item === 'url' || item === 'vision');
   }
 
   private hasApiSubmitCapability(uiHints: Record<string, any>, definition: Record<string, any>) {
@@ -1673,6 +4497,8 @@ export class BootstrapRuntimeProbeValidationService {
     definition?: Record<string, any>;
     reason: string;
     failureType: string;
+    diagnostics?: Record<string, any>;
+    probeAttempts?: BootstrapRuntimeProbeAttempt[];
   }): BootstrapRuntimeProbeResult {
     const pageFlowMethodLabel = input.accessMode === 'page_flow' && input.definition && isDirectLinkPageFlowDefinition(input.definition)
       ? 'URL'
@@ -1740,7 +4566,68 @@ export class BootstrapRuntimeProbeValidationService {
         || input.failureType === 'param_error'
         || input.failureType === 'locator_missing'
         || input.failureType === 'probe_timeout',
+      probeAttempts: input.probeAttempts,
+      probeSummary: this.summarizeProbeAttempts(input.probeAttempts, false),
       endpointChecks,
+      diagnostics: input.diagnostics,
     };
+  }
+
+  private createProbeDiagnosticTrace(stage: string): BootstrapRuntimeProbeDiagnosticTrace {
+    return {
+      stage,
+      stages: [{
+        stage,
+        at: new Date().toISOString(),
+      }],
+    };
+  }
+
+  private appendProbeDiagnosticTrace(
+    trace: BootstrapRuntimeProbeDiagnosticTrace,
+    stage: string,
+    details?: Record<string, any>,
+  ) {
+    trace.stage = stage;
+    trace.stages.push({
+      stage,
+      at: new Date().toISOString(),
+      ...(details ? { details: sanitizeStructuredData(details) } : {}),
+    });
+  }
+
+  private finalizeProbeDiagnosticTrace(
+    trace: BootstrapRuntimeProbeDiagnosticTrace,
+    details?: Record<string, any>,
+  ) {
+    const compactedTrace = {
+      ...trace,
+      stages: this.compactProbeDiagnosticStages(trace.stages),
+    };
+    return sanitizeStructuredData({
+      ...compactedTrace,
+      ...(details ? { details: sanitizeStructuredData(details) } : {}),
+    });
+  }
+
+  private compactProbeDiagnosticStages(stages: BootstrapRuntimeProbeDiagnosticTrace['stages']) {
+    const items = Array.isArray(stages) ? stages : [];
+    if (items.length <= 20) {
+      return items;
+    }
+
+    const head = items.slice(0, 8);
+    const tail = items.slice(-11);
+    return [
+      ...head,
+      {
+        stage: 'diagnostic_stages_omitted',
+        at: new Date().toISOString(),
+        details: {
+          omittedStageCount: Math.max(0, items.length - head.length - tail.length),
+        },
+      },
+      ...tail,
+    ];
   }
 }

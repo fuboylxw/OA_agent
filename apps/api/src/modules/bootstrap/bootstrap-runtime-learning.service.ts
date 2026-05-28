@@ -3,7 +3,10 @@ import { Prisma } from '@prisma/client';
 import {
   buildRuntimeControlVerificationSummary,
   buildRuntimeFieldContractsFromPreflight,
+  expandRuntimeFieldIdentityAliases,
   extractPreflightValuesFromExecutionPayload,
+  inferLearnedQueryRuntimeFromStatusResult,
+  runtimeFieldIdentitiesMatch,
   type RuntimeFieldContract,
 } from '@uniflow/shared-types';
 import { PrismaService } from '../common/prisma.service';
@@ -19,6 +22,7 @@ type BootstrapRuntimeIssue = {
 
 type BootstrapFieldSemantic = {
   fieldKey: string;
+  label?: string;
   role?: string;
   contractStatus?: 'semantic_only' | 'runtime_verified';
   contractEvidence?: string[];
@@ -56,6 +60,8 @@ type BootstrapFlowModel = {
   }>;
   runtimeModel?: {
     resultVerificationStrategy?: 'page_success_only' | 'business_record_query' | 'hybrid' | 'unknown';
+    statusStrategy?: 'network_status' | 'browser_status' | 'none' | 'unknown';
+    learnedQueryRuntime?: Record<string, any> | null;
   };
   verificationState: {
     completenessScore: number;
@@ -114,7 +120,7 @@ export class BootstrapRuntimeLearningService {
         tenantId: input.tenantId,
         connectorId: input.connectorId,
         status: {
-          in: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
+          in: ['PUBLISHED'],
         },
         flowIRs: {
           some: {
@@ -260,15 +266,18 @@ export class BootstrapRuntimeLearningService {
     };
     existingRuntimePatch?: unknown;
   }) {
-    const runtimeFieldContractByKey = new Map(
-      input.runtimeFieldContracts.map((contract) => [String(contract.fieldKey || '').trim(), contract]),
+    const runtimeFieldContractByIdentity = this.buildRuntimeFieldContractIdentityIndex(
+      input.runtimeFieldContracts,
     );
 
     const fieldPatches = input.flowModel.fieldSemantics
       .filter((field) => this.requiresRuntimeFieldContract(field.role) && field.contractStatus === 'semantic_only')
       .map((field) => {
-        const runtimeBinding = runtimeFieldContractByKey.get(String(field.fieldKey || '').trim());
-        if (!runtimeBinding || runtimeBinding.evidence.length === 0) {
+        const runtimeBinding = this.findRuntimeFieldContractForField(
+          runtimeFieldContractByIdentity,
+          field,
+        );
+        if (!this.isRuntimeFieldContractPublishable(runtimeBinding)) {
           return null;
         }
         return {
@@ -290,6 +299,13 @@ export class BootstrapRuntimeLearningService {
       .filter((patch): patch is NonNullable<typeof patch> => Boolean(patch));
 
     const existingRuntimePatchRecord = this.asRecord(input.existingRuntimePatch);
+    const queryConfirmed = this.hasConfirmedBusinessRecordQuery(input.execution.queryResult);
+    const learnedQueryRuntime = queryConfirmed
+      ? inferLearnedQueryRuntimeFromStatusResult({
+          queryStatusResult: input.execution.queryResult,
+          submitResult: input.execution.submitResult,
+        })
+      : null;
     const runtimePatches = [
       ...(Array.isArray(existingRuntimePatchRecord.runtimePatches) ? existingRuntimePatchRecord.runtimePatches : []),
       {
@@ -308,10 +324,19 @@ export class BootstrapRuntimeLearningService {
         verifiedPickerFieldKeys: input.runtimeControlSummary.verifiedPickerFieldKeys,
         businessRecordIds: this.collectBusinessRecordIds(input.execution, input.runtimeControlSummary.businessRecordIds),
         blockingPostActionSignals: input.runtimeControlSummary.blockingPostActionSignals,
-        businessRecordConfirmed: this.hasSubmissionId(input.execution.submitResult),
+        businessRecordConfirmed: queryConfirmed,
         blockingPostActionCount: (input.flowModel.postActions || []).filter((action) => action.blocking).length,
         capturedAt: new Date().toISOString(),
       },
+      ...(learnedQueryRuntime
+        ? [{
+            patchType: 'learned_query_runtime',
+            deliveryPath: learnedQueryRuntime.deliveryPath,
+            matchedRecordIds: learnedQueryRuntime.matchedRecordIds,
+            networkStatus: learnedQueryRuntime.networkStatus,
+            capturedAt: new Date().toISOString(),
+          }]
+        : []),
     ];
 
     const resolvedFieldKeys = new Set(fieldPatches.map((patch) => patch.fieldKey));
@@ -402,6 +427,14 @@ export class BootstrapRuntimeLearningService {
       controlPatches: this.buildControlPatches(input.flowModel, input.runtimeControlSummary),
       branchPatches: this.buildBranchPatches(input.flowModel, input.runtimeControlSummary),
       runtimePatches,
+      ...(learnedQueryRuntime
+        ? {
+            runtimeModelPatch: {
+              statusStrategy: 'network_status',
+              learnedQueryRuntime,
+            },
+          }
+        : {}),
       verificationUpdates: {
         fieldCoverageScore: nextFieldCoverageScore,
         controlCoverageScore: nextControlCoverageScore,
@@ -435,6 +468,9 @@ export class BootstrapRuntimeLearningService {
         this.collectBusinessRecordIds(input.execution, input.runtimeControlSummary.businessRecordIds).length > 0
           ? `已获取 ${this.collectBusinessRecordIds(input.execution, input.runtimeControlSummary.businessRecordIds).length} 个业务记录标识，可继续查询真值`
           : '本次未获取稳定业务记录标识，业务真值校验仍偏弱',
+        learnedQueryRuntime
+          ? '已从真实状态查询执行中沉淀出可复用的 queryStatus 运行时链路'
+          : '本次未沉淀新的 queryStatus 运行时链路',
         input.runtimeControlSummary.blockingPostActionSignals.length > 0
           ? `已识别 ${input.runtimeControlSummary.blockingPostActionSignals.length} 个提交后阻断信号`
           : '本次未新增提交后阻断信号',
@@ -448,6 +484,96 @@ export class BootstrapRuntimeLearningService {
           : '本次试跑未新增字段契约',
       ],
     };
+  }
+
+  private buildRuntimeFieldContractIdentityIndex(
+    runtimeFieldContracts: RuntimeFieldContract[],
+  ) {
+    const index = new Map<string, RuntimeFieldContract[]>();
+    for (const contract of runtimeFieldContracts) {
+      for (const identity of this.getRuntimeFieldContractIdentities(contract)) {
+        const existing = index.get(identity) || [];
+        existing.push(contract);
+        index.set(identity, existing);
+      }
+    }
+    return index;
+  }
+
+  private findRuntimeFieldContractForField(
+    runtimeFieldContractByIdentity: Map<string, RuntimeFieldContract[]>,
+    field: BootstrapFieldSemantic,
+  ) {
+    const identities = this.getDeclaredFieldIdentities(field);
+    const directCandidates = identities.flatMap((identity) => runtimeFieldContractByIdentity.get(identity) || []);
+    if (directCandidates.length > 0) {
+      return this.selectBestRuntimeFieldContract(directCandidates);
+    }
+
+    const fuzzyCandidates: RuntimeFieldContract[] = [];
+    for (const [identity, contracts] of runtimeFieldContractByIdentity.entries()) {
+      if (identities.some((candidate) => runtimeFieldIdentitiesMatch(candidate, identity))) {
+        fuzzyCandidates.push(...contracts);
+      }
+    }
+    return this.selectBestRuntimeFieldContract(fuzzyCandidates);
+  }
+
+  private selectBestRuntimeFieldContract(
+    contracts: RuntimeFieldContract[],
+  ): RuntimeFieldContract | undefined {
+    const deduped = this.dedupeRuntimeFieldContracts(contracts);
+    return deduped.find((contract) => this.isRuntimeFieldContractPublishable(contract))
+      || deduped[0];
+  }
+
+  private dedupeRuntimeFieldContracts(
+    contracts: RuntimeFieldContract[],
+  ) {
+    const seen = new Set<string>();
+    const deduped: RuntimeFieldContract[] = [];
+    for (const contract of contracts) {
+      const key = [
+        String(contract.fieldKey || '').trim(),
+        String(contract.selector || '').trim(),
+        String(contract.id || '').trim(),
+        String(contract.name || '').trim(),
+        String(contract.requestFieldName || '').trim(),
+      ].join('::');
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      deduped.push(contract);
+    }
+    return deduped;
+  }
+
+  private getDeclaredFieldIdentities(field: BootstrapFieldSemantic) {
+    return [
+      field.fieldKey,
+      field.label,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private getRuntimeFieldContractIdentities(contract: RuntimeFieldContract) {
+    return [
+      contract.fieldKey,
+      contract.label,
+      contract.id,
+      contract.name,
+      contract.selector,
+      contract.requestFieldName,
+      contract.placeholder,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private expandFieldIdentities(value: unknown) {
+    return expandRuntimeFieldIdentityAliases(value);
   }
 
   private applyLearningPatch(flowModel: BootstrapFlowModel, patch: Record<string, any>) {
@@ -486,6 +612,10 @@ export class BootstrapRuntimeLearningService {
       fieldSemantics: nextFieldSemantics,
       tableSchemas: this.applyTablePatches(flowModel.tableSchemas || [], patch),
       branchRules: this.applyBranchPatches(flowModel.branchRules || [], patch),
+      runtimeModel: {
+        ...(flowModel.runtimeModel || {}),
+        ...(this.asRecord(patch.runtimeModelPatch) as Record<string, any>),
+      },
       verificationState: {
         ...flowModel.verificationState,
         ...(this.asRecord(patch.verificationUpdates) as Record<string, any>),
@@ -519,6 +649,26 @@ export class BootstrapRuntimeLearningService {
       return sum + Math.min(1, base + contractBoost);
     }, 0);
     return Math.min(1, Math.max(0.42, total / contractRelevantFields.length));
+  }
+
+  private isRuntimeFieldContractPublishable(contract?: RuntimeFieldContract | null) {
+    if (!contract) {
+      return false;
+    }
+    const evidence = Array.isArray(contract.evidence)
+      ? contract.evidence.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+    const status = String(contract.verificationStatus || '').trim();
+    const truthLevel = String(contract.truthLevel || '').trim();
+    return contract.readbackVerified === true
+      || status === 'readback_verified'
+      || status === 'business_verified'
+      || status === 'system_resolved'
+      || truthLevel === 'readback_verified'
+      || truthLevel === 'business_verified'
+      || evidence.includes('readback_verified')
+      || evidence.includes('system_derived')
+      || evidence.includes('readonly');
   }
 
   private requiresRuntimeFieldContract(role?: string | null) {
@@ -693,8 +843,7 @@ export class BootstrapRuntimeLearningService {
   ) {
     const current = Number(flowModel.verificationState.businessTruthScore || 0);
     const strategy = String(flowModel.runtimeModel?.resultVerificationStrategy || '').trim();
-    const hasBusinessRecord = this.hasBusinessRecordId(execution.submitResult)
-      || this.hasBusinessRecordId(execution.queryResult);
+    const hasBusinessRecord = this.hasConfirmedBusinessRecordQuery(execution.queryResult);
     const hasBlockingPostAction = Boolean(runtimeControlSummary?.blockingPostActionSignals?.length);
     if (strategy === 'business_record_query') {
       const candidate = hasBusinessRecord ? 0.94 : 0.72;
@@ -720,28 +869,52 @@ export class BootstrapRuntimeLearningService {
     return record.success === true;
   }
 
-  private hasSubmissionId(submitResult: unknown) {
-    const record = this.asRecord(submitResult);
-    return Boolean(String(record.submissionId || '').trim());
-  }
-
-  private hasBusinessRecordId(result: unknown) {
-    const record = this.asRecord(result);
-    const metadata = this.asRecord(record.metadata);
-    const statusDetail = this.asRecord(record.statusDetail);
+  private hasConfirmedBusinessRecordQuery(queryResult: unknown) {
+    const record = this.asRecord(queryResult);
     const packet = this.asRecord(record.packet);
-    const packetOutput = this.asRecord(packet.output);
-    return Boolean(
-      String(record.submissionId || '').trim()
-      || String(record.businessRecordId || '').trim()
-      || String(record.recordId || '').trim()
-      || String(metadata.submissionId || '').trim()
-      || String(metadata.businessRecordId || '').trim()
-      || String(packetOutput.submissionId || '').trim()
-      || String(packetOutput.businessRecordId || '').trim()
-      || String(statusDetail.submissionId || '').trim()
-      || String(statusDetail.businessRecordId || '').trim(),
-    );
+    const statusResult = Object.keys(this.asRecord(record.statusResult)).length > 0
+      ? this.asRecord(record.statusResult)
+      : record;
+    const statusDetail = this.asRecord(statusResult.statusDetail);
+    const packetOutput = this.asRecord(packet.output || statusDetail.packetOutput);
+    const explicitFlags = [
+      statusResult.exists,
+      statusResult.found,
+      statusResult.recordExists,
+      statusResult.businessRecordExists,
+      statusDetail.exists,
+      statusDetail.found,
+      statusDetail.recordExists,
+      statusDetail.businessRecordExists,
+      packetOutput.exists,
+      packetOutput.found,
+      packetOutput.recordExists,
+      packetOutput.businessRecordExists,
+    ];
+    const explicitIds = this.dedupeStrings([
+      String(statusResult.businessRecordId || '').trim(),
+      String(statusResult.submissionId || '').trim(),
+      String(statusDetail.businessRecordId || '').trim(),
+      String(statusDetail.submissionId || '').trim(),
+      String(statusDetail.applicationId || '').trim(),
+      String(statusDetail.businessId || '').trim(),
+      String(statusDetail.workId || '').trim(),
+      String(statusDetail.instanceId || '').trim(),
+      String(statusDetail.processInstanceId || '').trim(),
+      String(packetOutput.businessRecordId || '').trim(),
+      String(packetOutput.submissionId || '').trim(),
+      String(packetOutput.applicationId || '').trim(),
+      String(packetOutput.businessId || '').trim(),
+      String(packetOutput.workId || '').trim(),
+      String(packetOutput.instanceId || '').trim(),
+      String(packetOutput.processInstanceId || '').trim(),
+      ...this.asStringArray(statusResult.businessRecordIds),
+      ...this.asStringArray(statusDetail.businessRecordIds),
+      ...this.asStringArray(packetOutput.businessRecordIds),
+    ]);
+    return packet.success === true
+      && String(statusResult.status || '').trim().toLowerCase() !== 'error'
+      && (explicitFlags.some((value) => value === true) || explicitIds.length > 0);
   }
 
   private collectBusinessRecordIds(
@@ -782,6 +955,15 @@ export class BootstrapRuntimeLearningService {
 
   private dedupeStrings(values: unknown[]) {
     return [...new Set(values.map((value) => String(value || '').trim()).filter(Boolean))];
+  }
+
+  private asStringArray(value: unknown) {
+    if (!Array.isArray(value)) {
+      return [];
+    }
+    return value
+      .map((item) => String(item || '').trim())
+      .filter(Boolean);
   }
 
   private dedupeIssues(issues: BootstrapRuntimeIssue[]) {

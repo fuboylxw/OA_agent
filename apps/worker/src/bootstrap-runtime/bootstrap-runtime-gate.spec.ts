@@ -7,6 +7,7 @@ import { ModelingAgent } from './agents/modeling.agent';
 import { ModelingToolsService } from './tools/modeling-tools.service';
 import { StructuredGuideToolsService } from './tools/structured-guide-tools.service';
 import { SharedToolsService } from './tools/shared-tools.service';
+import { applyNetworkFieldContractsToPayload } from '@uniflow/shared-types';
 
 describe('bootstrap runtime gate pipeline', () => {
   it('builds runtime evidence from validation results', () => {
@@ -21,9 +22,35 @@ describe('bootstrap runtime gate pipeline', () => {
             success: true,
             submissionId: 'REQ-1001',
           },
+          businessRecordEvidence: {
+            hasBusinessRecord: true,
+            queryConfirmed: true,
+            recordIds: ['REQ-1001'],
+          },
           endpointChecks: [
             { category: 'submit', status: 'passed', usable: true },
             { category: 'query', status: 'passed', usable: true },
+          ],
+          probeSummary: {
+            totalAttempts: 2,
+            submitAttempts: 1,
+            fieldProbeAttempts: 0,
+            statusQueryAttempts: 1,
+            llmAssistUsed: false,
+            confirmedBy: 'declared_query_status',
+          },
+          probeAttempts: [
+            {
+              phase: 'submit',
+              strategy: 'delivery_submit',
+              success: true,
+            },
+            {
+              phase: 'status_query',
+              strategy: 'declared_query_status',
+              success: true,
+              confirmed: true,
+            },
           ],
         },
         {
@@ -46,6 +73,21 @@ describe('bootstrap runtime gate pipeline', () => {
         submitEvidence: true,
         queryEvidence: true,
         usableEndpointCount: 2,
+        probeSummary: expect.objectContaining({
+          totalAttempts: 2,
+          confirmedBy: 'declared_query_status',
+        }),
+        probeAttempts: expect.arrayContaining([
+          expect.objectContaining({
+            phase: 'submit',
+            strategy: 'delivery_submit',
+          }),
+          expect.objectContaining({
+            phase: 'status_query',
+            strategy: 'declared_query_status',
+            confirmed: true,
+          }),
+        ]),
       }),
       expect.objectContaining({
         processCode: 'choice_apply',
@@ -120,6 +162,7 @@ describe('bootstrap runtime gate pipeline', () => {
           processCode: 'choice_apply',
           overall: 'passed',
           submit: {
+            submissionId: 'REQ-choice-apply-1',
             metadata: {
               preflight: {
                 extractedValues: {
@@ -129,6 +172,9 @@ describe('bootstrap runtime gate pipeline', () => {
                       label: '选项组',
                       selector: '#field0053',
                       requestFieldName: 'field0053',
+                      requestedValue: '选项甲',
+                      readbackValue: '选项甲',
+                      readbackVerified: true,
                     },
                   ],
                   resolvedFieldMappings: [
@@ -150,13 +196,63 @@ describe('bootstrap runtime gate pipeline', () => {
                   attachmentFieldMap: {
                     supporting_files: 'field0054',
                   },
+                  fieldOutcomes: {
+                    supporting_files: {
+                      state: 'upload_attached',
+                      actualFieldLabel: '附件材料',
+                      actualFieldSelector: '#field0054',
+                      actualFieldName: 'field0054',
+                      requestFieldName: 'field0054',
+                      requestedValue: '材料.pdf',
+                      readbackValue: '材料.pdf',
+                      readbackVerified: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+          query: {
+            status: 'submitted',
+            statusDetail: {
+              mode: 'url-network',
+              completionKind: 'submitted',
+              businessRecordId: 'REQ-choice-apply-1',
+              request: {
+                method: 'POST',
+                url: 'https://oa.example.com/api/choice/status?requestNo=REQ-choice-apply-1',
+                query: {
+                  requestNo: 'REQ-choice-apply-1',
+                },
+                headers: {
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                  'X-Requested-With': 'XMLHttpRequest',
+                },
+                body: {
+                  requestNo: 'REQ-choice-apply-1',
+                },
+              },
+              response: {
+                status: 200,
+                data: {
+                  found: true,
+                  data: {
+                    requestNo: 'REQ-choice-apply-1',
+                    status: 'submitted',
+                  },
                 },
               },
             },
           },
           endpointChecks: [
             { category: 'submit', status: 'passed', usable: true },
+            { category: 'query', status: 'passed', usable: true },
           ],
+          businessRecordEvidence: {
+            hasBusinessRecord: true,
+            queryConfirmed: true,
+            recordIds: ['REQ-choice-apply-1'],
+          },
         },
       ],
       flowModels,
@@ -171,7 +267,7 @@ describe('bootstrap runtime gate pipeline', () => {
           runtimeBinding: expect.objectContaining({
             fieldKey: 'choice_type',
             requestFieldName: 'field0053',
-            evidence: expect.arrayContaining(['dom_binding', 'request_binding', 'option_binding']),
+            evidence: expect.arrayContaining(['dom_binding', 'request_binding', 'option_binding', 'readback_verified']),
           }),
         }),
       }),
@@ -183,11 +279,72 @@ describe('bootstrap runtime gate pipeline', () => {
           runtimeBinding: expect.objectContaining({
             fieldKey: 'supporting_files',
             requestFieldName: 'field0054',
-            evidence: expect.arrayContaining(['request_binding', 'upload_binding']),
+            evidence: expect.arrayContaining(['request_binding', 'upload_binding', 'readback_verified']),
           }),
         }),
       }),
     ]));
+    expect(runtimePatches[0].runtimePatches).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        patchType: 'network_field_contracts',
+        fields: expect.arrayContaining([
+          expect.objectContaining({
+            fieldKey: 'choice_type',
+            inputMode: 'network_patch',
+            requestPatches: expect.arrayContaining([
+              expect.objectContaining({
+                scope: 'body',
+                path: 'field0053',
+              }),
+            ]),
+            optionValueMap: expect.objectContaining({
+              '选项甲': '1',
+            }),
+          }),
+          expect.objectContaining({
+            fieldKey: 'supporting_files',
+            inputMode: 'upload_network',
+            requestPatches: expect.arrayContaining([
+              expect.objectContaining({
+                scope: 'body',
+                path: 'field0054',
+              }),
+            ]),
+          }),
+        ]),
+      }),
+    ]));
+    const networkPatch = runtimePatches[0].runtimePatches.find((patch) =>
+      patch.patchType === 'network_field_contracts');
+    const patchedPayload = applyNetworkFieldContractsToPayload({
+      payloadTemplate: {
+        body: {
+          field0053: '',
+          field0054: '',
+        },
+      },
+      fieldContracts: networkPatch?.fields || [],
+      values: {
+        choice_type: '选项甲',
+        supporting_files: 'UPLOAD_TOKEN_1',
+      },
+    });
+    expect(patchedPayload.body).toEqual(expect.objectContaining({
+      field0053: '1',
+      field0054: 'UPLOAD_TOKEN_1',
+    }));
+    expect(runtimePatches[0].runtimeModelPatch).toEqual(expect.objectContaining({
+      statusStrategy: 'network_status',
+      learnedQueryRuntime: expect.objectContaining({
+        deliveryPath: 'url',
+        matchedRecordIds: expect.arrayContaining(['REQ-choice-apply-1']),
+        networkStatus: expect.objectContaining({
+          url: 'https://oa.example.com/api/choice/status?requestNo={{submissionId}}',
+          method: 'POST',
+          completionKind: 'submitted',
+        }),
+      }),
+    }));
 
     const updatedFlowModels = runtimeAgent.applyRuntimePatches({
       flowModels,
@@ -209,9 +366,161 @@ describe('bootstrap runtime gate pipeline', () => {
     expect(updatedFlowModels[0].verificationState.semanticOnlyFieldCount).toBe(0);
     expect(updatedFlowModels[0].verificationState.runtimeVerifiedFieldCount).toBe(2);
     expect(updatedFlowModels[0].verificationState.unresolvedItems).toEqual([]);
+    expect(updatedFlowModels[0].runtimeModel).toEqual(expect.objectContaining({
+      statusStrategy: 'network_status',
+      learnedQueryRuntime: expect.objectContaining({
+        deliveryPath: 'url',
+        networkStatus: expect.objectContaining({
+          url: 'https://oa.example.com/api/choice/status?requestNo={{submissionId}}',
+          method: 'POST',
+        }),
+      }),
+    }));
   });
 
-  it('critic only allows passed flows to enter publish set', () => {
+  it('applies network field contracts into nested JSON-string request bodies', () => {
+    const patchedPayload = applyNetworkFieldContractsToPayload({
+      payloadTemplate: {
+        body: {
+          _json_params: JSON.stringify({
+            masterData: {
+              field0008: {
+                value: '',
+              },
+            },
+          }),
+        },
+      },
+      fieldContracts: [
+        {
+          fieldKey: 'start_date',
+          inputMode: 'network_patch',
+          requestPatches: [
+            {
+              scope: 'body',
+              path: '_json_params.masterData.field0008.value',
+            },
+          ],
+          verificationStatus: 'runtime_verified',
+          evidence: ['request_binding', 'readback_verified'],
+        },
+      ],
+      values: {
+        start_date: '2026-06-01',
+      },
+    });
+
+    expect(JSON.parse(String(patchedPayload.body?._json_params || '{}'))).toEqual({
+      masterData: {
+        field0008: {
+          value: '2026-06-01',
+        },
+      },
+    });
+  });
+
+  it('does not verify distinct fields that resolve to the same DOM binding', () => {
+    const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
+    const flowModels: any[] = [{
+      processCode: 'generic_form',
+      processName: '通用表单',
+      fieldSemantics: [
+        {
+          fieldKey: 'description',
+          label: '事项说明',
+          role: 'applicant_input',
+          controlType: 'text',
+          contractStatus: 'semantic_only',
+          contractEvidence: [],
+          expectedRuntimeLearning: ['真实字段定位'],
+          confidence: 0.82,
+          sourceEvidenceRefs: ['description'],
+        },
+        {
+          fieldKey: 'location',
+          label: '发生地点',
+          role: 'applicant_input',
+          controlType: 'text',
+          contractStatus: 'semantic_only',
+          contractEvidence: [],
+          expectedRuntimeLearning: ['真实字段定位'],
+          confidence: 0.82,
+          sourceEvidenceRefs: ['location'],
+        },
+      ],
+      verificationState: {
+        completenessScore: 0.58,
+        fieldCoverageScore: 0.5,
+        controlCoverageScore: 1,
+        tableCoverageScore: 1,
+        branchCoverageScore: 1,
+        submitReliabilityScore: 0.92,
+        businessTruthScore: 0.88,
+        semanticOnlyFieldCount: 2,
+        runtimeVerifiedFieldCount: 0,
+        publishRisk: 'high',
+        unresolvedItems: [],
+      },
+    }];
+
+    const validationResults: any[] = [
+      {
+        processCode: 'generic_form',
+        overall: 'passed',
+        submit: {
+          success: true,
+          metadata: {
+            preflight: {
+              extractedValues: {
+                fieldOutcomes: {
+                  description: {
+                    state: 'filled',
+                    selector: 'div.field > input:nth-of-type(1)',
+                  },
+                  location: {
+                    state: 'filled',
+                    selector: 'div.field > input:nth-of-type(1)',
+                  },
+                },
+              },
+            },
+          },
+        },
+        businessRecordEvidence: {
+          hasBusinessRecord: true,
+          recordIds: ['record-1'],
+        },
+        endpointChecks: [
+          { category: 'submit', status: 'passed', usable: true },
+        ],
+      },
+    ];
+
+    const runtimePatches = runtimeAgent.buildRuntimePatches({
+      validationResults,
+      flowModels,
+    });
+
+    expect(runtimePatches[0].fieldPatches).toEqual([]);
+    expect(runtimePatches[0].verificationUpdates?.unresolvedItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: expect.stringContaining('DOM 绑定不唯一'),
+      }),
+    ]));
+
+    const evidence = runtimeAgent.buildRuntimeValidationEvidence({
+      validationResults,
+      flowModels,
+    });
+
+    expect(evidence.passedFlowCodes).toEqual([]);
+    expect(evidence.partialFlowCodes).toEqual(['generic_form']);
+    expect(evidence.processFindings[0].blockedReasons).toEqual(expect.arrayContaining([
+      expect.stringContaining('DOM 绑定不唯一'),
+    ]));
+  });
+
+  it('critic blocks publish when the batch is not fully validated', () => {
     const critic = new CriticAgent();
 
     const decision = critic.evaluateRuntimeEvidence({
@@ -252,10 +561,10 @@ describe('bootstrap runtime gate pipeline', () => {
       },
     });
 
-    expect(decision.publishable).toBe(true);
-    expect(decision.publishableFlowCodes).toEqual(['leave_request']);
+    expect(decision.publishable).toBe(false);
+    expect(decision.publishableFlowCodes).toEqual([]);
     expect(decision.blockedFlowCodes).toEqual(['expense_apply', 'choice_apply']);
-    expect(decision.decision).toBe('pass');
+    expect(decision.decision).toBe('retry');
   });
 
   it('blocks publish when runtime submit succeeds but a declared field was not filled', () => {
@@ -326,6 +635,64 @@ describe('bootstrap runtime gate pipeline', () => {
     );
   });
 
+  it('does not block publish when an unfilled declared field is only a semantic runtime candidate', () => {
+    const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
+    const evidence = runtimeAgent.buildRuntimeValidationEvidence({
+      validationResults: [
+        {
+          processCode: 'generic_submit',
+          overall: 'passed',
+          submit: {
+            success: true,
+            submissionId: 'REQ-CANDIDATE-1',
+          },
+          businessRecordEvidence: {
+            hasBusinessRecord: true,
+            queryConfirmed: true,
+            recordIds: ['REQ-CANDIDATE-1'],
+          },
+          declaredFieldCoverage: [
+            {
+              fieldKey: 'candidate_note',
+              generated: true,
+              filled: false,
+              runtimeCandidateOnly: true,
+              evidence: ['runtime_candidate_only', 'generated_form_value'],
+            },
+          ],
+          endpointChecks: [
+            { category: 'submit', status: 'passed', usable: true },
+          ],
+        },
+      ],
+      flowModels: [{
+        processCode: 'generic_submit',
+        processName: 'Generic Submit',
+        runtimeModel: {
+          resultVerificationStrategy: 'page_success_only',
+        },
+        fieldSemantics: [],
+        verificationState: {
+          completenessScore: 0.9,
+          fieldCoverageScore: 0.9,
+          controlCoverageScore: 0.9,
+          tableCoverageScore: 1,
+          branchCoverageScore: 1,
+          submitReliabilityScore: 0.9,
+          businessTruthScore: 0.8,
+          semanticOnlyFieldCount: 0,
+          runtimeVerifiedFieldCount: 0,
+          publishRisk: 'low',
+          unresolvedItems: [],
+        },
+      } as any],
+    });
+
+    expect(evidence.passedFlowCodes).toEqual(['generic_submit']);
+    expect(evidence.partialFlowCodes).toEqual([]);
+    expect(evidence.processFindings[0].blockedReasons).toEqual([]);
+  });
+
   it('does not block publish for declared fields resolved as system-derived during runtime probe', () => {
     const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
     const flowModels: any[] = [{
@@ -375,6 +742,11 @@ describe('bootstrap runtime gate pipeline', () => {
           processCode: 'system_generated_submit',
           overall: 'passed',
           submit: { success: true, submissionId: 'SYS-1001' },
+          businessRecordEvidence: {
+            hasBusinessRecord: true,
+            queryConfirmed: true,
+            recordIds: ['SYS-1001'],
+          },
           declaredFieldCoverage: [
             {
               fieldKey: 'generated_owner',
@@ -478,6 +850,7 @@ describe('bootstrap runtime gate pipeline', () => {
           },
           businessRecordEvidence: {
             hasBusinessRecord: true,
+            queryConfirmed: true,
             recordIds: ['REQ-2001'],
           },
           query: {
@@ -541,6 +914,301 @@ describe('bootstrap runtime gate pipeline', () => {
     expect(evidence.processFindings[0].blockedReasons).toEqual(
       expect.arrayContaining(['初始化试跑缺少可验证的业务记录证据']),
     );
+  });
+
+  it('does not upgrade editable fields from request binding alone', () => {
+    const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
+    const flowModels: any[] = [{
+      processCode: 'request_only',
+      processName: '仅请求绑定',
+      runtimeModel: {
+        resultVerificationStrategy: 'business_record_query',
+      },
+      fieldSemantics: [
+        {
+          fieldKey: 'amount',
+          label: '金额',
+          role: 'applicant_input',
+          controlType: 'text',
+          contractStatus: 'semantic_only',
+          confidence: 0.8,
+          expectedRuntimeLearning: ['真实字段回读'],
+          sourceEvidenceRefs: ['amount'],
+        },
+      ],
+      verificationState: {
+        completenessScore: 0.55,
+        fieldCoverageScore: 0.55,
+        controlCoverageScore: 0.7,
+        tableCoverageScore: 1,
+        branchCoverageScore: 1,
+        submitReliabilityScore: 0.8,
+        businessTruthScore: 0.8,
+        semanticOnlyFieldCount: 1,
+        runtimeVerifiedFieldCount: 0,
+        publishRisk: 'high',
+        unresolvedItems: [
+          {
+            issueId: 'field_contract:amount:unverified',
+            severity: 'high',
+            category: 'field',
+            fieldKey: 'amount',
+            message: '字段缺少真实字段契约',
+          },
+        ],
+      },
+    }];
+
+    const runtimePatches = runtimeAgent.buildRuntimePatches({
+      validationResults: [
+        {
+          processCode: 'request_only',
+          overall: 'passed',
+          submit: {
+            success: true,
+            submissionId: 'REQ-REQUEST-ONLY',
+            metadata: {
+              preflight: {
+                extractedValues: {
+                  resolvedFieldBindings: [
+                    {
+                      fieldKey: 'amount',
+                      label: '金额',
+                      requestFieldName: 'amount',
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          businessRecordEvidence: {
+            hasBusinessRecord: true,
+            queryConfirmed: true,
+            recordIds: ['REQ-REQUEST-ONLY'],
+          },
+          endpointChecks: [
+            { category: 'submit', status: 'passed', usable: true },
+            { category: 'query', status: 'passed', usable: true },
+          ],
+        },
+      ],
+      flowModels,
+    });
+
+    expect(runtimePatches[0].fieldPatches).toEqual([]);
+    expect(runtimePatches[0].verificationUpdates?.unresolvedItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        issueId: 'field_contract:amount:unverified',
+      }),
+      expect.objectContaining({
+        message: expect.stringContaining('缺少真实字段契约验证'),
+      }),
+    ]));
+  });
+
+  it('turns field probe gaps into runtime probe queue patches', () => {
+    const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
+    const flowModels: any[] = [{
+      processCode: 'field_probe_flow',
+      processName: '字段探测流程',
+      runtimeModel: {
+        resultVerificationStrategy: 'business_record_query',
+      },
+      fieldSemantics: [
+        {
+          fieldKey: 'amount',
+          label: '金额',
+          role: 'applicant_input',
+          controlType: 'text',
+          contractStatus: 'semantic_only',
+          confidence: 0.8,
+          expectedRuntimeLearning: ['真实字段回读'],
+          sourceEvidenceRefs: ['amount'],
+        },
+      ],
+      verificationState: {
+        completenessScore: 0.75,
+        fieldCoverageScore: 0.7,
+        controlCoverageScore: 0.8,
+        tableCoverageScore: 1,
+        branchCoverageScore: 1,
+        submitReliabilityScore: 0.84,
+        businessTruthScore: 0.84,
+        semanticOnlyFieldCount: 1,
+        runtimeVerifiedFieldCount: 0,
+        publishRisk: 'medium',
+        unresolvedItems: [],
+      },
+    }];
+
+    const validationResults: any[] = [
+      {
+        processCode: 'field_probe_flow',
+        overall: 'partial',
+        failureType: 'param_error',
+        reason: 'field needs probe',
+        runtimeFieldContracts: [
+          {
+            fieldKey: 'amount',
+            label: '金额',
+            selector: '#amount',
+            evidence: ['dom_binding', 'readback_verified'],
+            readbackVerified: true,
+            source: 'field_outcomes',
+          },
+        ],
+        fieldProbeSummary: {
+          totalFields: 1,
+          hardFields: 1,
+          verifiedFields: 0,
+          needsProbeFields: 1,
+          blockedFields: 0,
+          skippedFields: 0,
+          readbackVerifiedFields: 0,
+          requestBoundOnlyFields: 1,
+          unverifiedHardFieldKeys: ['amount'],
+        },
+        fieldProbeResults: [
+          {
+            fieldKey: 'amount',
+            label: '金额',
+            probeStatus: 'needs_probe',
+            blockingReason: 'request_binding_without_readback',
+            nextProbePlan: {
+              objective: 'verify_written_value',
+              needsLlm: false,
+              requiredEvidence: ['readback_verified'],
+              candidateHints: {
+                selector: '#amount',
+                requestFieldName: 'field0001',
+                controlFamily: 'text',
+              },
+            },
+          },
+        ],
+        businessRecordEvidence: {
+          hasBusinessRecord: true,
+          queryConfirmed: true,
+          recordIds: ['REQ-FIELD-PROBE'],
+        },
+        endpointChecks: [
+          { category: 'submit', status: 'passed', usable: true },
+          { category: 'query', status: 'passed', usable: true },
+        ],
+      },
+    ];
+
+    const runtimePatches = runtimeAgent.buildRuntimePatches({
+      validationResults,
+      flowModels,
+    });
+
+    expect(runtimePatches[0].fieldPatches).toEqual([]);
+    expect(runtimePatches[0].runtimePatches).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        patchType: 'validation_summary',
+        fieldProbeSummary: expect.any(Object),
+      }),
+    ]));
+    expect(runtimePatches[0].runtimePatches).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        patchType: 'field_probe_queue',
+      }),
+    ]));
+    expect(runtimePatches[0].verificationUpdates?.unresolvedItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        message: expect.stringContaining('字段需要继续真实字段探测'),
+      }),
+    ]));
+
+    const evidence = runtimeAgent.buildRuntimeValidationEvidence({
+      validationResults,
+      flowModels,
+    });
+    expect(evidence.passedFlowCodes).toEqual([]);
+    expect(evidence.partialFlowCodes).toEqual(['field_probe_flow']);
+    expect(evidence.processFindings[0]).toEqual(expect.objectContaining({
+      fieldProbeSummary: expect.objectContaining({
+        needsProbeFields: 1,
+      }),
+      fieldProbeResults: expect.arrayContaining([
+        expect.objectContaining({
+          fieldKey: 'amount',
+          probeStatus: 'needs_probe',
+        }),
+      ]),
+    }));
+  });
+
+  it('does not learn query runtime into worker patch when query truth is unconfirmed', () => {
+    const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
+    const flowModels: any[] = [{
+      processCode: 'petition_register',
+      processName: '信访登记',
+      runtimeModel: {
+        resultVerificationStrategy: 'business_record_query',
+      },
+      fieldSemantics: [],
+      verificationState: {
+        completenessScore: 0.7,
+        fieldCoverageScore: 0.7,
+        controlCoverageScore: 0.7,
+        tableCoverageScore: 1,
+        branchCoverageScore: 1,
+        submitReliabilityScore: 0.7,
+        businessTruthScore: 0.4,
+        semanticOnlyFieldCount: 0,
+        runtimeVerifiedFieldCount: 0,
+        publishRisk: 'medium',
+        unresolvedItems: [],
+      },
+    }];
+
+    const runtimePatches = runtimeAgent.buildRuntimePatches({
+      validationResults: [
+        {
+          processCode: 'petition_register',
+          overall: 'partial',
+          submit: {
+            success: true,
+            submissionId: 'REQ-UNCONFIRMED-1',
+          },
+          query: {
+            status: 'draft_saved',
+            statusDetail: {
+              mode: 'url-network',
+              request: {
+                method: 'POST',
+                url: 'https://oa.example.com/collaboration.do?action=status',
+              },
+              response: {
+                status: 200,
+                data: {
+                  ok: true,
+                },
+              },
+            },
+          },
+          businessRecordEvidence: {
+            hasBusinessRecord: false,
+            queryConfirmed: false,
+            recordIds: [],
+          },
+          endpointChecks: [
+            { category: 'submit', status: 'passed', usable: true },
+            { category: 'query', status: 'passed', usable: true },
+          ],
+        },
+      ],
+      flowModels,
+    });
+
+    expect(runtimePatches[0].runtimePatches || []).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        patchType: 'learned_query_runtime',
+      }),
+    ]));
+    expect(runtimePatches[0].runtimeModelPatch).toBeUndefined();
   });
 
   it('replaces stale runtime blockers when a later round already has real submit success', () => {
@@ -618,13 +1286,13 @@ describe('bootstrap runtime gate pipeline', () => {
     }];
 
     const validationResults = [
-      {
-        processCode: 'leave_request',
-        overall: 'partial',
-        reason: '系统已自动实测通过，但沿用了上一轮的旧阻断原因。',
-        submit: {
-          success: true,
-          submissionId: 'DRAFT-1001',
+        {
+          processCode: 'leave_request',
+          overall: 'partial',
+          reason: '系统已自动实测通过，但沿用了上一轮的旧阻断原因。',
+          submit: {
+            success: true,
+            submissionId: 'DRAFT-1001',
           metadata: {
             preflight: {
               extractedValues: {
@@ -633,21 +1301,28 @@ describe('bootstrap runtime gate pipeline', () => {
                     fieldKey: 'field_1',
                     label: '请假事由',
                     selector: '#field_1',
+                    requestedValue: '请假事由测试值',
+                    readbackValue: '请假事由测试值',
+                    readbackVerified: true,
                   },
                   {
                     fieldKey: 'field_2',
                     label: '开始日期',
                     selector: '#field_2',
+                    requestedValue: '2026-05-22',
+                    readbackValue: '2026-05-22',
+                    readbackVerified: true,
                   },
                 ],
               },
             },
           },
         },
-        businessRecordEvidence: {
-          hasBusinessRecord: true,
-          recordIds: ['DRAFT-1001'],
-        },
+          businessRecordEvidence: {
+            hasBusinessRecord: true,
+            queryConfirmed: true,
+            recordIds: ['DRAFT-1001'],
+          },
         endpointChecks: [
           { category: 'submit', status: 'passed', usable: false },
         ],
@@ -761,6 +1436,11 @@ describe('bootstrap runtime gate pipeline', () => {
             success: true,
             submissionId: 'REQ-3001',
           },
+          businessRecordEvidence: {
+            hasBusinessRecord: true,
+            queryConfirmed: true,
+            recordIds: ['REQ-3001'],
+          },
           endpointChecks: [{ category: 'submit', status: 'passed', usable: true }],
         },
         {
@@ -773,10 +1453,10 @@ describe('bootstrap runtime gate pipeline', () => {
       ],
     });
 
-    expect(result.publishableFlowCodes).toEqual(['leave_request']);
-    expect(result.blockedFlowCodes).toEqual(['seal_apply']);
+    expect(result.publishableFlowCodes).toEqual([]);
+    expect(result.blockedFlowCodes).toEqual(expect.arrayContaining(['leave_request', 'seal_apply']));
     expect(result.runtimeContract.flowContracts).toEqual([
-      expect.objectContaining({ processCode: 'leave_request', publishable: true }),
+      expect.objectContaining({ processCode: 'leave_request', publishable: false }),
       expect.objectContaining({ processCode: 'seal_apply', publishable: false }),
     ]);
     expect(artifactService.createArtifact).toHaveBeenCalledTimes(7);

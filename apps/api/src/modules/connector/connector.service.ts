@@ -3,6 +3,113 @@ import { PrismaService } from '../common/prisma.service';
 import { CreateConnectorDto, UpdateConnectorDto } from './dto';
 import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
 
+function summarizePublishedUiHints(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+
+  const uiHints = value as Record<string, any>;
+  const pageFlowDefinition = uiHints.pageFlowDefinition;
+  const runtimeManifest = uiHints.runtimeManifest;
+  const rpaDefinition = uiHints.rpaDefinition;
+  const executionMode = uiHints.executionMode;
+  const executionModes = uiHints.executionModes;
+  const accessMode = uiHints.accessMode;
+
+  return {
+    ...(accessMode ? { accessMode } : {}),
+    ...(executionMode ? { executionMode } : {}),
+    ...(executionModes ? { executionModes } : {}),
+    ...(uiHints.bootstrapMode ? { bootstrapMode: uiHints.bootstrapMode } : {}),
+    ...(uiHints.pageFlowSourceType ? { pageFlowSourceType: uiHints.pageFlowSourceType } : {}),
+    ...(uiHints.sourceType ? { sourceType: uiHints.sourceType } : {}),
+    ...(runtimeManifest && typeof runtimeManifest === 'object' && !Array.isArray(runtimeManifest)
+      ? { runtimeManifest: summarizeRuntimeManifest(runtimeManifest as Record<string, any>) }
+      : {}),
+    ...(pageFlowDefinition ? { pageFlowDefinition: summarizePageFlowDefinition(pageFlowDefinition) } : {}),
+    ...(rpaDefinition ? { rpaDefinition: summarizePageFlowDefinition(rpaDefinition) } : {}),
+  };
+}
+
+function summarizeRuntimeManifest(manifest: Record<string, any>) {
+  const definition = manifest.definition;
+  const capabilities = manifest.capabilities;
+  return {
+    ...(manifest.kind ? { kind: manifest.kind } : {}),
+    ...(manifest.accessMode ? { accessMode: manifest.accessMode } : {}),
+    ...(manifest.executionMode ? { executionMode: manifest.executionMode } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(Array.isArray(manifest.endpoints) ? { endpoints: manifest.endpoints } : {}),
+    ...(definition ? { definition: summarizePageFlowDefinition(definition) } : {}),
+  };
+}
+
+function summarizePageFlowDefinition(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+
+  const definition = value as Record<string, any>;
+  return {
+    ...(definition.processCode ? { processCode: definition.processCode } : {}),
+    ...(definition.processName ? { processName: definition.processName } : {}),
+    ...(definition.type ? { type: definition.type } : {}),
+    ...(definition.accessMode ? { accessMode: definition.accessMode } : {}),
+    ...(definition.sourceType ? { sourceType: definition.sourceType } : {}),
+    ...(definition.executionMode ? { executionMode: definition.executionMode } : {}),
+    ...(definition.metadata && typeof definition.metadata === 'object' && !Array.isArray(definition.metadata)
+      ? { metadata: summarizeDefinitionMetadata(definition.metadata as Record<string, any>) }
+      : {}),
+    ...(definition.runtime && typeof definition.runtime === 'object' && !Array.isArray(definition.runtime)
+      ? { runtime: summarizeRuntimeConfig(definition.runtime as Record<string, any>) }
+      : {}),
+    ...(definition.platform && typeof definition.platform === 'object' && !Array.isArray(definition.platform)
+      ? { platform: summarizePlatformConfig(definition.platform as Record<string, any>) }
+      : {}),
+    ...(definition.actions && typeof definition.actions === 'object' && !Array.isArray(definition.actions)
+      ? { actions: summarizeActions(definition.actions as Record<string, any>) }
+      : {}),
+  };
+}
+
+function summarizeDefinitionMetadata(metadata: Record<string, any>) {
+  return {
+    ...(metadata.sourceType ? { sourceType: metadata.sourceType } : {}),
+    ...(metadata.accessMode ? { accessMode: metadata.accessMode } : {}),
+    ...(metadata.bootstrapMode ? { bootstrapMode: metadata.bootstrapMode } : {}),
+  };
+}
+
+function summarizeRuntimeConfig(runtime: Record<string, any>) {
+  return {
+    ...(runtime.submitEndpoint ? { submitEndpoint: true } : {}),
+    ...(runtime.statusEndpoint ? { statusEndpoint: true } : {}),
+    ...(runtime.networkSubmit ? { networkSubmit: true } : {}),
+    ...(runtime.networkStatus ? { networkStatus: true } : {}),
+    ...(runtime.preflight ? { preflight: true } : {}),
+    ...(runtime.method ? { method: runtime.method } : {}),
+  };
+}
+
+function summarizePlatformConfig(platform: Record<string, any>) {
+  return {
+    ...(platform.executorMode ? { executorMode: platform.executorMode } : {}),
+    ...(platform.entryUrl ? { entryUrl: platform.entryUrl } : {}),
+    ...(platform.jumpUrlTemplate ? { jumpUrlTemplate: platform.jumpUrlTemplate } : {}),
+    ...(platform.businessBaseUrl ? { businessBaseUrl: platform.businessBaseUrl } : {}),
+    ...(platform.targetBaseUrl ? { targetBaseUrl: platform.targetBaseUrl } : {}),
+  };
+}
+
+function summarizeActions(actions: Record<string, any>) {
+  const submit = actions.submit;
+  const query = actions.query;
+  return {
+    ...(submit ? { submit: { configured: true } } : {}),
+    ...(query ? { query: { configured: true } } : {}),
+  };
+}
+
 @Injectable()
 export class ConnectorService {
   constructor(
@@ -55,7 +162,7 @@ export class ConnectorService {
   }
 
   async list(tenantId: string) {
-    return this.prisma.connector.findMany({
+    const connectors = await this.prisma.connector.findMany({
       where: {
         tenantId,
         bootstrapJobs: {
@@ -64,16 +171,46 @@ export class ConnectorService {
       },
       include: {
         capability: true,
-        secretRef: true,
+        _count: {
+          select: {
+            processTemplates: {
+              where: { status: 'published' },
+            },
+          },
+        },
         processTemplates: {
           where: { status: 'published' },
+          select: {
+            id: true,
+            processCode: true,
+            processName: true,
+            processCategory: true,
+            version: true,
+            status: true,
+            falLevel: true,
+            uiHints: true,
+            updatedAt: true,
+          },
           orderBy: [
             { updatedAt: 'desc' },
             { version: 'desc' },
           ],
+          take: 3,
         },
       },
       orderBy: { createdAt: 'desc' },
+    });
+
+    return connectors.map((connector) => {
+      const { _count, ...rest } = connector;
+      return {
+        ...rest,
+        processTemplateCount: _count.processTemplates,
+        processTemplates: connector.processTemplates.map((template) => ({
+          ...template,
+          uiHints: summarizePublishedUiHints(template.uiHints),
+        })),
+      };
     });
   }
 

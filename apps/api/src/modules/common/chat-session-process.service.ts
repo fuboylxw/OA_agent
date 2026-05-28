@@ -71,12 +71,12 @@ export class ChatSessionProcessService {
       data: { metadata: nextMetadata },
     });
 
+    const statusChanged = input.previousSubmissionStatus !== submission.status
+      || metadata.processStatus !== nextProcessStatus;
     const shouldCreateStatusMessage = Boolean(
       input.createStatusMessage
-      && nextProcessStatus !== ChatProcessStatus.SUBMITTED
       && (
-        input.previousSubmissionStatus !== submission.status
-        || metadata.processStatus !== nextProcessStatus
+        statusChanged
         || (nextProcessStatus === ChatProcessStatus.REWORK_REQUIRED && reason && metadata.reworkReason !== reason)
       ),
     );
@@ -133,8 +133,18 @@ export class ChatSessionProcessService {
     const submissionLine = input.oaSubmissionId ? `\n申请编号：${input.oaSubmissionId}` : '';
 
     switch (input.processStatus) {
+      case ChatProcessStatus.ACCEPTED:
+        return `${input.processName}已送达业务系统，当前等待业务确认。${submissionLine}`;
+      case ChatProcessStatus.CONFIRMING:
+        return `${input.processName}已送达业务系统，系统正在回查确认是否真实落库。${submissionLine}`;
+      case ChatProcessStatus.DRAFT_UNCONFIRMED:
+        return `${input.processName}已触发保存待发，但系统暂未在业务系统中确认到该记录。${submissionLine}`;
       case ChatProcessStatus.DRAFT_SAVED:
-        return `${input.processName}已保存到 OA 待发箱，尚未正式送审。${submissionLine}`;
+        return `${input.processName}已保存到 OA 待发箱，并已在业务系统确认可见。${submissionLine}`;
+      case ChatProcessStatus.SUBMITTED_UNCONFIRMED:
+        return `${input.processName}已触发提交流程，但系统暂未在业务系统中确认到该记录。${submissionLine}`;
+      case ChatProcessStatus.SUBMITTED:
+        return `${input.processName}已在业务系统确认进入审批流。${submissionLine}`;
       case ChatProcessStatus.COMPLETED:
         return `${input.processName}已在 OA 系统审批通过，当前申请已完成。${submissionLine}`;
       case ChatProcessStatus.CANCELLED:

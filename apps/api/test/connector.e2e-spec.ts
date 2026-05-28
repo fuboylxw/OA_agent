@@ -81,15 +81,7 @@ describe('Connector HTTP E2E', () => {
     mockAuth(['admin']);
   });
 
-  it('validates create payload and forwards enterprise connector config', async () => {
-    connectorService.create.mockResolvedValue({
-      id: 'connector-1',
-      name: 'O2OA Connector',
-      oaType: 'openapi',
-      authType: 'apikey',
-      status: 'active',
-    } as any);
-
+  it('rejects direct connector creation and points callers to initialization center', async () => {
     await request(httpApp)
       .post('/api/v1/connectors')
       .send({
@@ -109,28 +101,12 @@ describe('Connector HTTP E2E', () => {
         oclLevel: 'OCL4',
         falLevel: 'F2',
       })
-      .expect(201)
+      .expect(400)
       .expect(({ body }) => {
-        expect(body.id).toBe('connector-1');
+        expect(body.message).toBe('请在初始化中心创建连接器');
       });
 
-    expect(connectorService.create).toHaveBeenCalledWith({
-      name: 'O2OA Connector',
-      identityScope: 'both',
-      oaType: 'openapi',
-      oaVendor: 'o2oa',
-      oaVersion: 'v8',
-      baseUrl: 'https://oa.example.com',
-      authType: 'apikey',
-      authConfig: {
-        tokenField: 'x-token',
-        secretProvider: 'env',
-        secretPath: 'OA_SECRET_JSON',
-      },
-      healthCheckUrl: 'https://oa.example.com/health',
-      oclLevel: 'OCL4',
-      falLevel: 'F2',
-    }, 'tenant-1');
+    expect(connectorService.create).not.toHaveBeenCalled();
 
     await request(httpApp)
       .post('/api/v1/connectors')

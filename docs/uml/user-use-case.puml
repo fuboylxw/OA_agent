@@ -1,0 +1,70 @@
+@startuml
+title 普通用户用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 80
+skinparam nodesep 50
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "普通用户" as User
+actor "统一认证平台" as OAuthProvider
+actor "外部系统" as ExternalSystem
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "登录/退出\n系统" as UC_Auth
+  usecase "浏览可办理\n流程" as UC_BrowseProcess
+  usecase "智能办事\n对话" as UC_Chat
+  usecase "发起申请" as UC_CreateSubmission
+  usecase "补充申请\n信息" as UC_FillInfo
+  usecase "确认并提交\n申请" as UC_Submit
+  usecase "查看我的\n申请" as UC_MySubmission
+  usecase "查询办理\n进度" as UC_QueryStatus
+  usecase "恢复历史\n对话" as UC_RestoreChat
+  usecase "完成委托\n授权" as UC_DelegatedAuth
+
+  UC_Auth -[hidden]-> UC_BrowseProcess
+  UC_BrowseProcess -[hidden]-> UC_Chat
+  UC_Chat -[hidden]-> UC_MySubmission
+  UC_Chat -[hidden]down-> UC_CreateSubmission
+  UC_CreateSubmission -[hidden]-> UC_FillInfo
+  UC_FillInfo -[hidden]-> UC_Submit
+  UC_MySubmission -[hidden]down-> UC_QueryStatus
+  UC_QueryStatus -[hidden]down-> UC_RestoreChat
+  UC_FillInfo -[hidden]down-> UC_DelegatedAuth
+}
+
+User --> UC_Auth
+User --> UC_BrowseProcess
+User --> UC_Chat
+User --> UC_MySubmission
+
+UC_BrowseProcess ..> UC_Chat : <<include>>
+UC_Chat ..> UC_CreateSubmission : <<include>>
+UC_CreateSubmission ..> UC_FillInfo : <<include>>
+UC_CreateSubmission ..> UC_Submit : <<include>>
+UC_CreateSubmission ..> UC_DelegatedAuth : <<extend>>
+
+UC_MySubmission ..> UC_QueryStatus : <<include>>
+UC_MySubmission ..> UC_RestoreChat : <<extend>>
+UC_RestoreChat ..> UC_Chat : <<include>>
+
+OAuthProvider --> UC_Auth
+OAuthProvider --> UC_DelegatedAuth
+
+ExternalSystem --> UC_Submit
+ExternalSystem --> UC_QueryStatus
+
+@enduml

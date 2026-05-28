@@ -142,6 +142,9 @@ describe('BootstrapRuntimeLearningService', () => {
                     fieldKey: 'seal_type',
                     label: '用印类型',
                     selector: '#sealType',
+                    requestedValue: '党委公章',
+                    readbackValue: '党委公章',
+                    readbackVerified: true,
                     options: [
                       { label: '党委公章', value: 'party' },
                     ],
@@ -167,6 +170,18 @@ describe('BootstrapRuntimeLearningService', () => {
                 ],
                 attachmentFieldMap: {
                   seal_attachment: 'attachmentFile',
+                },
+                fieldOutcomes: {
+                  seal_attachment: {
+                    state: 'upload_attached',
+                    actualFieldLabel: '用印附件',
+                    actualFieldSelector: '#sealAttachment',
+                    actualFieldName: 'attachmentFile',
+                    requestFieldName: 'attachmentFile',
+                    requestedValue: '用印附件.pdf',
+                    readbackValue: '用印附件.pdf',
+                    readbackVerified: true,
+                  },
                 },
                 filledFields: {
                   seal_type: true,
@@ -210,9 +225,43 @@ describe('BootstrapRuntimeLearningService', () => {
           },
         },
         queryResult: {
-          status: 'draft_saved',
-          statusDetail: {
-            businessRecordId: 'OA-DRAFT-2001',
+          packet: {
+            success: true,
+            output: {
+              businessRecordId: 'OA-DRAFT-2001',
+            },
+          },
+          statusResult: {
+            status: 'draft_saved',
+            statusDetail: {
+              businessRecordId: 'OA-DRAFT-2001',
+              mode: 'url-network',
+              completionKind: 'draft',
+              request: {
+                method: 'POST',
+                url: 'https://oa.example.com/api/seal/status?draftId=OA-DRAFT-2001',
+                query: {
+                  draftId: 'OA-DRAFT-2001',
+                },
+                headers: {
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                  'X-Requested-With': 'XMLHttpRequest',
+                },
+                body: {
+                  draftId: 'OA-DRAFT-2001',
+                },
+              },
+              response: {
+                status: 200,
+                data: {
+                  exists: true,
+                  record: {
+                    businessRecordId: 'OA-DRAFT-2001',
+                    status: 'draft_saved',
+                  },
+                },
+              },
+            },
           },
         },
       },
@@ -266,7 +315,28 @@ describe('BootstrapRuntimeLearningService', () => {
         businessRecordIds: expect.arrayContaining(['OA-DRAFT-2001']),
         blockingPostActionSignals: expect.arrayContaining(['dialog']),
       }),
+      expect.objectContaining({
+        patchType: 'learned_query_runtime',
+        deliveryPath: 'url',
+        matchedRecordIds: expect.arrayContaining(['OA-DRAFT-2001']),
+        networkStatus: expect.objectContaining({
+          url: 'https://oa.example.com/api/seal/status?draftId={{submissionId}}',
+          method: 'POST',
+          completionKind: 'draft',
+        }),
+      }),
     ]));
+    expect(runtimePatchCall.data.content.runtimeModelPatch).toEqual(expect.objectContaining({
+      statusStrategy: 'network_status',
+      learnedQueryRuntime: expect.objectContaining({
+        deliveryPath: 'url',
+        matchedRecordIds: expect.arrayContaining(['OA-DRAFT-2001']),
+        networkStatus: expect.objectContaining({
+          url: 'https://oa.example.com/api/seal/status?draftId={{submissionId}}',
+          method: 'POST',
+        }),
+      }),
+    }));
     expect(runtimePatchCall.data.content.fieldPatches).toEqual(expect.arrayContaining([
       expect.objectContaining({
         fieldKey: 'seal_type',
@@ -320,6 +390,17 @@ describe('BootstrapRuntimeLearningService', () => {
           }),
         ]),
       }),
+      runtimeModel: expect.objectContaining({
+        statusStrategy: 'network_status',
+        learnedQueryRuntime: expect.objectContaining({
+          deliveryPath: 'url',
+          networkStatus: expect.objectContaining({
+            url: 'https://oa.example.com/api/seal/status?draftId={{submissionId}}',
+            method: 'POST',
+            completionKind: 'draft',
+          }),
+        }),
+      }),
       tableSchemas: expect.arrayContaining([
         expect.objectContaining({
           tableId: 'seal_apply:table_1',
@@ -362,6 +443,9 @@ describe('BootstrapRuntimeLearningService', () => {
                     fieldKey: 'seal_type',
                     label: '用印类型',
                     selector: '#sealType',
+                    requestedValue: '党委公章',
+                    readbackValue: '党委公章',
+                    readbackVerified: true,
                     options: [
                       { label: '党委公章', value: 'party' },
                     ],
@@ -379,5 +463,101 @@ describe('BootstrapRuntimeLearningService', () => {
       reason: 'bootstrap_artifact_table_missing',
     });
     expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('does not learn query runtime when query execution lacks confirmed business truth', async () => {
+    prisma.bootstrapJob.findFirst.mockResolvedValue({
+      id: 'bootstrap-job-3',
+    });
+    prisma.bootstrapArtifact.findFirst
+      .mockResolvedValueOnce({
+        roundNo: 0,
+        content: {
+          processCode: 'petition_register',
+          processName: '信访登记',
+          fieldSemantics: [
+            {
+              fieldKey: 'title',
+              contractStatus: 'semantic_only',
+              contractEvidence: [],
+              expectedRuntimeLearning: ['需要真实字段契约'],
+              sourceEvidenceRefs: ['draft_ir'],
+              controlType: 'text',
+              confidence: 0.8,
+            },
+          ],
+          verificationState: {
+            completenessScore: 0.5,
+            fieldCoverageScore: 0.5,
+            controlCoverageScore: 0.5,
+            tableCoverageScore: 1,
+            branchCoverageScore: 1,
+            submitReliabilityScore: 0.4,
+            businessTruthScore: 0.2,
+            semanticOnlyFieldCount: 1,
+            runtimeVerifiedFieldCount: 0,
+            publishRisk: 'high',
+            unresolvedItems: [],
+          },
+        },
+      })
+      .mockResolvedValueOnce(null);
+    prisma.bootstrapArtifact.create.mockImplementation(({ data }: any) => data);
+    prisma.$transaction.mockImplementation(async (operations: any[]) => Promise.all(operations));
+
+    await service.learnFromDeliveryProbe({
+      tenantId: 'tenant-1',
+      connectorId: 'connector-1',
+      processCode: 'petition_register',
+      execution: {
+        submitResult: {
+          success: true,
+          metadata: {
+            preflight: {
+              extractedValues: {
+                resolvedFieldBindings: [
+                  {
+                    fieldKey: 'title',
+                    label: '标题',
+                    selector: '#title',
+                  },
+                ],
+              },
+            },
+          },
+        },
+        queryResult: {
+          packet: {
+            success: true,
+            output: {},
+          },
+          statusResult: {
+            status: 'draft_saved',
+            statusDetail: {
+              mode: 'url-network',
+              request: {
+                method: 'POST',
+                url: 'https://oa.example.com/collaboration.do?action=status',
+              },
+              response: {
+                status: 200,
+                data: {
+                  ok: true,
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const runtimePatchCall = prisma.bootstrapArtifact.create.mock.calls[0][0];
+    const runtimePatches = runtimePatchCall.data.content.runtimePatches || [];
+    expect(runtimePatches).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        patchType: 'learned_query_runtime',
+      }),
+    ]));
+    expect(runtimePatchCall.data.content.runtimeModelPatch).toBeUndefined();
   });
 });

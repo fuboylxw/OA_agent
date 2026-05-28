@@ -1,4 +1,11 @@
-import type { PageFlowDefinition } from '@uniflow/shared-types';
+import type {
+  LearnedQueryRuntimeDefinition,
+  PageFlowDefinition,
+  RuntimeFieldContract,
+  NetworkFieldExecutionContract,
+  RuntimeFieldInteractionProtocol,
+  RuntimeFieldReadbackProtocol,
+} from '@uniflow/shared-types';
 
 export type BootstrapAgentName =
   | 'plan_agent'
@@ -179,15 +186,25 @@ export interface BootstrapRuntimeFieldOptionBindingArtifact {
 
 export interface BootstrapRuntimeFieldContractArtifact {
   fieldKey: string;
+  canonicalFieldKey?: string | null;
+  aliases?: string[];
   label?: string | null;
   selector?: string | null;
   id?: string | null;
   name?: string | null;
   placeholder?: string | null;
+  stage?: BootstrapFlowStage;
+  controlFamily?: BootstrapControlType | 'readonly' | 'system_derived';
+  probeStrategy?: 'direct_input' | 'choice_click' | 'upload_attach' | 'picker_select' | 'date_input' | 'date_pick' | 'read_only' | 'system_derived' | 'subtable_row';
+  verifyStrategy?: 'dom_readback' | 'hidden_value' | 'request_binding' | 'uploaded_listing' | 'business_query' | 'choice_state' | 'system_state';
+  interactionProtocol?: RuntimeFieldInteractionProtocol;
+  readbackProtocol?: RuntimeFieldReadbackProtocol;
+  truthLevel?: 'none' | 'located' | 'written' | 'readback_verified' | 'request_verified' | 'business_verified';
+  scopeSignature?: string | null;
   requestFieldName?: string | null;
   requestPatches?: Array<Record<string, any>>;
   options?: BootstrapRuntimeFieldOptionBindingArtifact[];
-  evidence: Array<'dom_binding' | 'request_binding' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>;
+  evidence: Array<'dom_binding' | 'request_binding' | 'readback_verified' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>;
   source:
     | 'runtime_field_contracts'
     | 'resolved_field_bindings'
@@ -197,6 +214,11 @@ export interface BootstrapRuntimeFieldContractArtifact {
     | 'field_outcomes'
     | 'request_capture';
   filled?: boolean | null;
+  requestedValue?: string | null;
+  readbackValue?: string | null;
+  readbackPath?: string | null;
+  readbackVerified?: boolean | null;
+  verificationStatus?: 'located' | 'written' | 'request_verified' | 'readback_verified' | 'business_verified' | 'submit_bound' | 'system_resolved' | null;
 }
 
 export interface BootstrapFieldSemanticArtifact {
@@ -216,7 +238,9 @@ export interface BootstrapFieldSemanticArtifact {
   example?: string | null;
   constraints?: BootstrapFieldConstraint[];
   contractStatus?: 'semantic_only' | 'runtime_verified';
-  contractEvidence?: Array<'dom_binding' | 'request_binding' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>;
+  contractEvidence?: Array<'dom_binding' | 'request_binding' | 'readback_verified' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>;
+  interactionProtocol?: RuntimeFieldInteractionProtocol;
+  readbackProtocol?: RuntimeFieldReadbackProtocol;
   expectedRuntimeLearning?: string[];
   runtimeBinding?: BootstrapRuntimeFieldContractArtifact | null;
   confidence: number;
@@ -308,6 +332,7 @@ export interface BootstrapRuntimeModelArtifact {
   statusStrategy: 'network_status' | 'browser_status' | 'none' | 'unknown';
   resultVerificationStrategy: 'page_success_only' | 'business_record_query' | 'hybrid' | 'unknown';
   fallbackStrategy: 'retry_runtime_probe' | 'manual_review' | 'none';
+  learnedQueryRuntime?: LearnedQueryRuntimeDefinition | null;
 }
 
 export interface BootstrapVerificationIssue {
@@ -388,7 +413,7 @@ export interface BootstrapRuntimePatchFieldChange {
   action: 'add' | 'update' | 'remove' | 'reclassify';
   changes: {
     contractStatus?: 'semantic_only' | 'runtime_verified';
-    contractEvidence?: Array<'dom_binding' | 'request_binding' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>;
+    contractEvidence?: Array<'dom_binding' | 'request_binding' | 'readback_verified' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>;
     expectedRuntimeLearning?: string[];
     runtimeBinding?: BootstrapRuntimeFieldContractArtifact | null;
     sourceEvidenceRefs?: string[];
@@ -406,6 +431,7 @@ export interface BootstrapRuntimePatchArtifact {
   controlPatches: Array<Record<string, any>>;
   branchPatches: Array<Record<string, any>>;
   runtimePatches: Array<Record<string, any>>;
+  runtimeModelPatch?: Partial<BootstrapRuntimeModelArtifact>;
   verificationUpdates?: Partial<BootstrapVerificationStateArtifact>;
   notes: string[];
 }
@@ -449,11 +475,51 @@ export interface BootstrapRuntimeEvidence {
     completenessScore?: number | null;
     publishRisk?: 'low' | 'medium' | 'high' | null;
     blockedReasons?: string[];
+    fieldProbeSummary?: Record<string, any> | null;
+    fieldProbeResults?: Array<Record<string, any>>;
+    probeSummary?: {
+      totalAttempts: number;
+      submitAttempts: number;
+      fieldProbeAttempts: number;
+      statusQueryAttempts: number;
+      llmAssistUsed: boolean;
+      confirmedBy?: 'declared_query_status' | 'dynamic_query_status' | 'field_probe' | null;
+    } | null;
+    probeAttempts?: Array<Record<string, any>>;
   }>;
   notes: string[];
 }
 
+export interface BootstrapRuntimeEvidenceLedgerItem {
+  ref: string;
+  kind: 'field' | 'submit' | 'query_status' | 'business_record';
+  truthLevel: 'none' | 'located' | 'written' | 'readback_verified' | 'request_verified' | 'business_verified';
+  source: string;
+  summary: string;
+  verifiedAt?: string | null;
+  detail?: Record<string, any> | null;
+}
+
+export interface BootstrapFlowExecutionContract {
+  processCode: string;
+  processName: string;
+  accessMode: 'api' | 'url' | 'rpa' | 'unknown';
+  publishable: boolean;
+  overall: string;
+  runtimeVerified: boolean;
+  reason?: string | null;
+  failureType?: string | null;
+  runtimeFieldContracts: RuntimeFieldContract[];
+  networkFieldContracts: NetworkFieldExecutionContract[];
+  learnedQueryRuntime?: LearnedQueryRuntimeDefinition | null;
+  fieldProbeSummary?: Record<string, any> | null;
+  fieldProbeResults?: Array<Record<string, any>> | null;
+  businessRecordEvidence?: Record<string, any> | null;
+  evidenceLedger: BootstrapRuntimeEvidenceLedgerItem[];
+}
+
 export interface BootstrapRuntimeContract {
+  contractVersion?: 'runtime_execution_contract.v1';
   contractSource: string;
   publishableFlowCodes: string[];
   blockedFlowCodes: string[];
@@ -466,6 +532,7 @@ export interface BootstrapRuntimeContract {
     completenessScore?: number | null;
     publishRisk?: 'low' | 'medium' | 'high' | null;
   }>;
+  flowExecutionContracts?: BootstrapFlowExecutionContract[];
   notes: string[];
 }
 

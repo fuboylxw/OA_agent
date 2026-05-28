@@ -1,0 +1,60 @@
+@startuml
+title 流程管理员用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 75
+skinparam nodesep 50
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "流程管理员" as FlowManager
+actor "统一认证平台" as OAuthProvider
+actor "外部系统" as ExternalSystem
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "登录/退出\n系统" as UC_Auth
+  usecase "普通用户\n办事" as UC_UserWork
+  usecase "浏览流程库" as UC_BrowseProcess
+  usecase "管理流程\n模板" as UC_ManageProcess
+  usecase "预览流程\n模板" as UC_PreviewProcess
+  usecase "发布流程\n模板" as UC_PublishProcess
+  usecase "修改流程\n模板" as UC_UpdateProcess
+  usecase "删除流程\n模板" as UC_DeleteProcess
+
+  UC_Auth -[hidden]-> UC_UserWork
+  UC_UserWork -[hidden]-> UC_BrowseProcess
+  UC_BrowseProcess -[hidden]-> UC_ManageProcess
+  UC_PreviewProcess -[hidden]-> UC_PublishProcess
+  UC_PublishProcess -[hidden]-> UC_UpdateProcess
+  UC_UpdateProcess -[hidden]-> UC_DeleteProcess
+  UC_ManageProcess -[hidden]down-> UC_PreviewProcess
+}
+
+FlowManager --> UC_Auth
+FlowManager --> UC_UserWork
+FlowManager --> UC_BrowseProcess
+FlowManager --> UC_ManageProcess
+
+UC_ManageProcess ..> UC_PreviewProcess : <<include>>
+UC_ManageProcess ..> UC_PublishProcess : <<include>>
+UC_ManageProcess ..> UC_UpdateProcess : <<extend>>
+UC_ManageProcess ..> UC_DeleteProcess : <<extend>>
+
+OAuthProvider --> UC_Auth
+
+UC_PublishProcess --> ExternalSystem
+UC_UpdateProcess --> ExternalSystem
+
+@enduml

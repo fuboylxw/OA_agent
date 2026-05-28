@@ -101,6 +101,9 @@ class ProcessCardFieldDto {
   @ApiProperty({ required: false, description: '是否必填' })
   required?: boolean;
 
+  @ApiProperty({ required: false, description: '是否已填写' })
+  filled?: boolean;
+
   @ApiProperty({ required: false, description: '字段解释/填写说明' })
   description?: string;
 
@@ -144,9 +147,9 @@ class ProcessCardDto {
 
   @ApiProperty({
     description: '流程阶段',
-    enum: ['collecting', 'confirming', 'executing', 'draft', 'submitted', 'rework', 'completed', 'failed', 'cancelled'],
+    enum: ['collecting', 'confirming', 'executing', 'accepted', 'draft', 'submitted', 'rework', 'completed', 'failed', 'cancelled'],
   })
-  stage: 'collecting' | 'confirming' | 'executing' | 'draft' | 'submitted' | 'rework' | 'completed' | 'failed' | 'cancelled';
+  stage: 'collecting' | 'confirming' | 'executing' | 'accepted' | 'draft' | 'submitted' | 'rework' | 'completed' | 'failed' | 'cancelled';
 
   @ApiProperty({ description: '卡片操作状态', enum: ['available', 'readonly'] })
   actionState: 'available' | 'readonly';
@@ -168,6 +171,9 @@ class ProcessCardDto {
 
   @ApiProperty({ required: false, type: [MissingFieldDto], description: '待补充字段' })
   missingFields?: MissingFieldDto[];
+
+  @ApiProperty({ required: false, description: '可选字段数量' })
+  optionalFieldCount?: number;
 
   @ApiProperty({ required: false, type: [ActionButtonDto], description: '可用操作按钮' })
   actionButtons?: ActionButtonDto[];
@@ -216,9 +222,9 @@ class SessionStateDto {
   @ApiProperty({
     required: false,
     description: '流程阶段',
-    enum: ['collecting', 'confirming', 'executing', 'draft', 'submitted', 'rework', 'completed', 'failed', 'cancelled'],
+    enum: ['collecting', 'confirming', 'executing', 'accepted', 'draft', 'submitted', 'rework', 'completed', 'failed', 'cancelled'],
   })
-  stage?: 'collecting' | 'confirming' | 'executing' | 'draft' | 'submitted' | 'rework' | 'completed' | 'failed' | 'cancelled';
+  stage?: 'collecting' | 'confirming' | 'executing' | 'accepted' | 'draft' | 'submitted' | 'rework' | 'completed' | 'failed' | 'cancelled';
 
   @ApiProperty({ required: false, description: '返工提示类型', enum: ['supplement', 'modify', 'unknown'] })
   reworkHint?: 'supplement' | 'modify' | 'unknown';

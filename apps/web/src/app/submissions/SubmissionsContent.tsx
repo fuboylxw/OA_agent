@@ -11,8 +11,12 @@ import { getClientSessionToken } from '../lib/client-auth';
 const STATUS_MAP: Record<string, { label: string; bgClass: string; textClass: string }> = {
   editing: { label: '待补充', bgClass: 'bg-sky-100', textClass: 'text-sky-700' },
   draft_saved: { label: '已保存待发', bgClass: 'bg-amber-100', textClass: 'text-amber-700' },
-  pending: { label: '待处理', bgClass: 'bg-orange-100', textClass: 'text-orange-600' },
-  submitted: { label: '已提交', bgClass: 'bg-blue-100', textClass: 'text-blue-600' },
+  draft_unconfirmed: { label: '待人工确认', bgClass: 'bg-orange-100', textClass: 'text-orange-700' },
+  pending: { label: '提交排队中', bgClass: 'bg-orange-100', textClass: 'text-orange-600' },
+  accepted: { label: '已受理，待业务确认', bgClass: 'bg-blue-100', textClass: 'text-blue-700' },
+  confirming: { label: '业务确认中', bgClass: 'bg-indigo-100', textClass: 'text-indigo-700' },
+  submitted_unconfirmed: { label: '待人工确认', bgClass: 'bg-orange-100', textClass: 'text-orange-700' },
+  submitted: { label: '审批中', bgClass: 'bg-blue-100', textClass: 'text-blue-600' },
   approved: { label: '已通过', bgClass: 'bg-green-100', textClass: 'text-green-600' },
   rejected: { label: '已驳回', bgClass: 'bg-red-100', textClass: 'text-red-600' },
   failed: { label: '失败', bgClass: 'bg-red-100', textClass: 'text-red-600' },
@@ -23,7 +27,7 @@ type SubmissionFilter = 'all' | 'processing' | 'completed' | 'failed';
 
 const MOBILE_FILTERS: Array<{ key: SubmissionFilter; label: string }> = [
   { key: 'all', label: '全部' },
-  { key: 'processing', label: '处理中' },
+  { key: 'processing', label: '进行中/待确认' },
   { key: 'completed', label: '已完成' },
   { key: 'failed', label: '失败' },
 ];
@@ -63,7 +67,16 @@ interface Submission {
 }
 
 function isProcessingSubmission(status: string) {
-  return status === 'editing' || status === 'draft_saved' || status === 'pending' || status === 'submitted';
+  return [
+    'editing',
+    'draft_saved',
+    'draft_unconfirmed',
+    'pending',
+    'accepted',
+    'confirming',
+    'submitted_unconfirmed',
+    'submitted',
+  ].includes(status);
 }
 
 function isCompletedSubmission(status: string) {
@@ -185,8 +198,10 @@ export default function SubmissionsContent({
 
   useEffect(() => {
     let cancelled = false;
+    let lastRefreshAt = 0;
 
     const refreshSubmissions = async () => {
+      lastRefreshAt = Date.now();
       try {
         const response = await authFetch(withBrowserApiBase('/api/v1/submissions'), {
           cache: 'no-store',
@@ -202,7 +217,7 @@ export default function SubmissionsContent({
     };
 
     const handleVisibleRefresh = () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && Date.now() - lastRefreshAt > 10000) {
         void refreshSubmissions();
       }
     };
@@ -211,7 +226,9 @@ export default function SubmissionsContent({
       void refreshSubmissions();
     }, 60000);
 
-    void refreshSubmissions();
+    if (initialSubmissions.length === 0) {
+      void refreshSubmissions();
+    }
     window.addEventListener('focus', handleVisibleRefresh);
     document.addEventListener('visibilitychange', handleVisibleRefresh);
 
@@ -252,7 +269,7 @@ export default function SubmissionsContent({
       document.removeEventListener('visibilitychange', handleVisibleRefresh);
       es?.close();
     };
-  }, []);
+  }, [initialSubmissions.length]);
 
   const filterCounts = useMemo(() => ({
     all: submissions.length,
@@ -447,7 +464,7 @@ export default function SubmissionsContent({
             <div className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="text-sm font-medium text-gray-600">待处理</p>
+                  <p className="text-sm font-medium text-gray-600">进行中/待确认</p>
                   <p className="text-2xl font-bold text-orange-600">{filterCounts.processing}</p>
                 </div>
                 <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-orange-100">

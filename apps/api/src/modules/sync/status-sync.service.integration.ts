@@ -5,7 +5,7 @@ import { Prisma } from '@prisma/client';
 import { StatusSyncService } from './status-sync.service';
 import { PrismaService } from '../common/prisma.service';
 import { ChatSessionProcessService } from '../common/chat-session-process.service';
-import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
+import { DeliveryOrchestratorService } from '../delivery-runtime/delivery-orchestrator.service';
 
 
 describe('StatusSyncService Integration', () => {
@@ -46,8 +46,8 @@ describe('StatusSyncService Integration', () => {
 
 
 
-  const mockAdapterRuntimeService = {
-    createAdapterForConnector: jest.fn(),
+  const mockDeliveryOrchestratorService = {
+    queryStatus: jest.fn(),
   };
   const mockChatSessionProcessService = {
     syncSubmissionStatusToSession: jest.fn(),
@@ -66,7 +66,7 @@ describe('StatusSyncService Integration', () => {
         StatusSyncService,
         { provide: PrismaService, useValue: mockPrisma },
         { provide: ChatSessionProcessService, useValue: mockChatSessionProcessService },
-        { provide: AdapterRuntimeService, useValue: mockAdapterRuntimeService },
+        { provide: DeliveryOrchestratorService, useValue: mockDeliveryOrchestratorService },
       ],
     }).compile();
 
@@ -79,7 +79,11 @@ describe('StatusSyncService Integration', () => {
 
   it('persists status events with a fingerprinted remote event id', async () => {
 
-    mockPrisma.processTemplate.findMany.mockResolvedValue([{ id: 'template-1' }]);
+    mockPrisma.processTemplate.findMany.mockResolvedValue([{
+      id: 'template-1',
+      processCode: 'expense_claim',
+      processName: '报销申请',
+    }]);
 
     mockPrisma.submission.findMany.mockResolvedValue([
 
@@ -99,16 +103,11 @@ describe('StatusSyncService Integration', () => {
 
     ]);
 
-    mockAdapterRuntimeService.createAdapterForConnector.mockResolvedValue({
-
-      queryStatus: jest.fn().mockResolvedValue({
-
+    mockDeliveryOrchestratorService.queryStatus.mockResolvedValue({
+      statusResult: {
         status: 'approved',
-
         approver: 'manager-1',
-
-      }),
-
+      },
     });
 
 
@@ -159,7 +158,11 @@ describe('StatusSyncService Integration', () => {
 
   it('treats duplicate polled events as deduplicated instead of failed', async () => {
 
-    mockPrisma.processTemplate.findMany.mockResolvedValue([{ id: 'template-1' }]);
+    mockPrisma.processTemplate.findMany.mockResolvedValue([{
+      id: 'template-1',
+      processCode: 'expense_claim',
+      processName: '报销申请',
+    }]);
 
     mockPrisma.submission.findMany.mockResolvedValue([
 
@@ -179,16 +182,11 @@ describe('StatusSyncService Integration', () => {
 
     ]);
 
-    mockAdapterRuntimeService.createAdapterForConnector.mockResolvedValue({
-
-      queryStatus: jest.fn().mockResolvedValue({
-
+    mockDeliveryOrchestratorService.queryStatus.mockResolvedValue({
+      statusResult: {
         status: 'approved',
-
         approver: 'manager-1',
-
-      }),
-
+      },
     });
 
     mockPrisma.submissionEvent.create.mockRejectedValue(
@@ -219,17 +217,12 @@ describe('StatusSyncService Integration', () => {
 
     expect(mockPrisma.submissionStatus.create).not.toHaveBeenCalled();
 
-    expect(mockPrisma.submission.update).toHaveBeenCalledWith({
-
+    expect(mockPrisma.submission.update).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: 'submission-1' },
-
-      data: {
-
+      data: expect.objectContaining({
         status: 'approved',
-
-      },
-
-    });
+      }),
+    }));
 
     expect(result).toMatchObject({
 
@@ -244,4 +237,3 @@ describe('StatusSyncService Integration', () => {
   });
 
 });
-

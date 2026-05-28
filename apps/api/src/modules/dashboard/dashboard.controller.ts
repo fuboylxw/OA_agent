@@ -26,4 +26,22 @@ export class DashboardController {
     });
     return this.dashboardService.getOverview(auth.tenantId, auth.userId!);
   }
+
+  @Get('home')
+  @ApiOperation({ summary: 'Get dashboard home data' })
+  async getHome(
+    @Req() req: Request,
+    @Query('tenantId') tenantId: string,
+    @Query('userId') userId: string,
+  ) {
+    const auth = await this.requestAuth.resolveUser(req, {
+      tenantId,
+      userId,
+      requireUser: true,
+    });
+    return this.dashboardService.getHome(auth.tenantId, auth.userId!, {
+      identityType: auth.identityType,
+      roles: auth.roles,
+    });
+  }
 }

@@ -221,6 +221,46 @@ describe('ProcessLibraryService', () => {
     ]);
   });
 
+  it('normalizes reserved skipped validation records to pending instead of passed', async () => {
+    prisma.processTemplate.findMany.mockResolvedValue([
+      {
+        id: 'template-skipped-1',
+        connectorId: 'connector-1',
+        processCode: 'leave_request',
+        processName: '请假申请',
+        processCategory: 'hr',
+        version: 1,
+        status: 'published',
+        falLevel: 'F2',
+        uiHints: {
+          validationResult: {
+            status: 'passed',
+            validationSkipped: true,
+            checkedMode: 'bootstrap_validation_reserved',
+            reason: '初始化校验暂未执行：当前按预留校验位处理，流程先发布，后续可重新开启真实校验。',
+          },
+        },
+        createdAt: new Date('2026-05-19T00:00:00.000Z'),
+        updatedAt: new Date('2026-05-19T00:00:00.000Z'),
+        connector: {
+          id: 'connector-1',
+          name: '统一办公',
+          identityScope: 'both',
+          oaType: 'form-page',
+          oclLevel: 'OCL3',
+        },
+      },
+    ]);
+
+    const items = await service.list('tenant-1');
+
+    expect(items[0]?.uiHints?.validationResult).toEqual(expect.objectContaining({
+      status: 'pending',
+      validationSkipped: true,
+      checkedMode: 'bootstrap_validation_reserved',
+    }));
+  });
+
   it('hydrates missing validationResult from bootstrap flow validation metadata', async () => {
     prisma.processTemplate.findMany.mockResolvedValue([
       {
@@ -821,6 +861,7 @@ describe('ProcessLibraryService', () => {
 
     await jest.runOnlyPendingTimersAsync();
 
+    expect(storedUiHints.runtimeManifest.definition.runtime.networkSubmit.completionKind).toBe('submitted');
     expect(bootstrapRuntimeProbeValidationService.validateRuntime).toHaveBeenCalledWith(expect.objectContaining({
       templateId: 'template-probe-1',
       connectorId: 'connector-1',
@@ -829,7 +870,22 @@ describe('ProcessLibraryService', () => {
       tenantId: 'tenant-1',
       userId: 'user-1',
       uiHints: expect.objectContaining({
-        runtimeManifest: expect.any(Object),
+        runtimeManifest: expect.objectContaining({
+          definition: expect.objectContaining({
+            runtime: expect.objectContaining({
+              networkSubmit: expect.objectContaining({
+                completionKind: 'draft',
+              }),
+            }),
+          }),
+        }),
+        pageFlowDefinition: expect.objectContaining({
+          runtime: expect.objectContaining({
+            networkSubmit: expect.objectContaining({
+              completionKind: 'draft',
+            }),
+          }),
+        }),
       }),
       accessMode: 'url',
     }));
@@ -1109,6 +1165,13 @@ describe('ProcessLibraryService', () => {
         submit: ['url'],
         queryStatus: [],
       },
+      definition: expect.objectContaining({
+        runtime: expect.objectContaining({
+          networkSubmit: expect.objectContaining({
+            completionKind: 'submitted',
+          }),
+        }),
+      }),
     }));
     expect(createCall.data.uiHints.pageFlowDefinition.fields).toEqual(expect.arrayContaining([
       expect.objectContaining({
@@ -1117,6 +1180,7 @@ describe('ProcessLibraryService', () => {
         multiple: true,
       }),
     ]));
+    expect(createCall.data.uiHints.pageFlowDefinition.runtime.networkSubmit.completionKind).toBe('submitted');
   });
 
   it('accepts rpa text templates and keeps rpa submit execution mode', async () => {

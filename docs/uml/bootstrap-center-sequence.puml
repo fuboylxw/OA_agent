@@ -1,0 +1,53 @@
+@startuml
+title 初始化中心时序图
+
+actor 系统管理员 as Admin
+participant "Web前端" as Web
+participant "BootstrapController" as Controller
+participant "RequestAuthService" as Auth
+participant "BootstrapService" as Service
+participant "WorkerAvailabilityService" as WorkerAvailability
+database "Prisma" as Prisma
+participant "BootstrapRecoveryService" as Recovery
+queue "Bootstrap Queue" as Queue
+participant "BootstrapProcessor" as Processor
+participant "BootstrapOrchestratorService" as Orchestrator
+
+Admin -> Web : 提交初始化任务
+Web -> Controller : POST /bootstrap/jobs
+Controller -> Auth : resolveUser(req)
+Auth --> Controller : tenantId + userId + roles
+Controller -> Service : createJob(dto + createdByUserId)
+Service -> WorkerAvailability : assertBootstrapWorkerAvailable()
+WorkerAvailability --> Service : ok
+Service -> Prisma : 查询已有连接器/校验参数
+Prisma --> Service : connector?
+Service -> Service : 解析接入方式/标准化材料
+Service -> Prisma : create bootstrapJob(status=CREATED)
+Service -> Prisma : create bootstrapSource*
+Service -> Recovery : enqueueBootstrapJob(jobId, CREATED)
+Recovery -> Prisma : update job(queueJobId/currentStage)
+Recovery -> Queue : add('process', jobData)
+Queue --> Recovery : queued
+Recovery --> Service : ok
+Service --> Controller : job
+Controller --> Web : 创建成功
+
+Queue -> Processor : handleBootstrap(job)
+Processor -> Prisma : loadBootstrapJob(jobId)
+Processor -> Orchestrator : initializeContext(bootstrapJob)
+Orchestrator --> Processor : sourceBundle/plan/modeling artifacts
+Processor -> Processor : DISCOVERING
+Processor -> Processor : PARSING
+Processor -> Processor : AUTH_PROBING
+Processor -> Processor : VALIDATING
+Processor -> Processor : SELF_HEALING / REVALIDATING
+Processor -> Processor : NORMALIZING
+Processor -> Processor : COMPILING
+Processor -> Prisma : update final status
+note over Processor,Web
+管理员通过任务详情页轮询查看
+BootstrapJob.currentStage / status
+end note
+
+@enduml

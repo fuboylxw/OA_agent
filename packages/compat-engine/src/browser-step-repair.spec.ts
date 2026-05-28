@@ -265,6 +265,63 @@ describe('BrowserStepRepairEngine', () => {
     expect(result.repairedStep?.selector).toBe('[name="end_time_frame"]');
     expect((result.repairedStep?.options as any)?.__runtime?.preferredFrameUrl).toBe(childFrameUrl);
   });
+
+  it('allows select-step repair to target a custom picker trigger when target hints carry the field semantics', () => {
+    const result = inferBrowserStepRepairHeuristically({
+      step: {
+        type: 'select',
+        fieldKey: 'field_13',
+        description: '选择 信访人员类别',
+        target: {
+          kind: 'text',
+          value: '信访人员类别',
+          label: '信访人员类别',
+        },
+      },
+      reason: 'pre_execution_scope_alignment',
+      processCode: 'petition_register',
+      processName: '信访登记',
+      fields: [
+        {
+          key: 'field_13',
+          label: '信访人员类别',
+          type: 'select',
+        },
+      ],
+      formData: {
+        field_13: '学生',
+      },
+      snapshot: buildSnapshot([
+        {
+          ref: 'e-picker',
+          role: 'input',
+          selector: '#petitioner_type_trigger',
+          fieldKey: 'field_13_trigger',
+          label: '',
+          text: '',
+          targetHints: [
+            {
+              kind: 'text',
+              value: '信访人员类别',
+              label: '信访人员类别',
+              description: '请选择信访人员类别',
+            },
+          ],
+        },
+        {
+          ref: 'e-noise',
+          role: 'unknown',
+          selector: '#workflowInfo',
+          label: '查看流程',
+          text: '查看流程',
+        },
+      ]),
+    });
+
+    expect(result.canRepair).toBe(true);
+    expect(result.matchedElementRef).toBe('e-picker');
+    expect(result.repairedStep?.selector).toBe('#petitioner_type_trigger');
+  });
 });
 
 function buildSnapshot(elements: BrowserPageSnapshot['interactiveElements']): BrowserPageSnapshot {

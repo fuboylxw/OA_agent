@@ -1,0 +1,44 @@
+@startuml
+title 流程库与工具生成功能时序图
+
+actor 流程管理员 as FlowManager
+participant "Web前端" as Web
+participant "ProcessLibraryController" as Controller
+participant "RequestAuthService" as Auth
+participant "ProcessLibraryService" as LibraryService
+database "Prisma" as Prisma
+participant "ProcessToolRegistryService" as ToolRegistryService
+participant "BootstrapRuntimeProbeValidationService" as ProbeValidation
+
+FlowManager -> Web : 新增/维护流程
+Web -> Controller : POST /process-library
+Controller -> Auth : resolveUser(req)
+Auth --> Controller : tenantId + userId + roles
+Controller -> LibraryService : createManualProcessTemplate(tenantId, dto, actor)
+LibraryService -> Prisma : get connector
+Prisma --> LibraryService : connector
+LibraryService -> LibraryService : buildManualTemplatePayload()
+LibraryService -> Prisma : find latestTemplate
+LibraryService -> Prisma : upsert remoteProcess
+LibraryService -> Prisma : create processTemplate(status=published)
+LibraryService -> Prisma : archive old published versions
+LibraryService -> Prisma : update remoteProcess.latestTemplateId
+LibraryService -> ToolRegistryService : registerPublishedTemplate(template, options)
+ToolRegistryService -> Prisma : find/create toolRegistry
+ToolRegistryService -> Prisma : create toolVersion(status=active)
+ToolRegistryService -> Prisma : update activeVersionId/latestVersionNo
+ToolRegistryService -> Prisma : create verificationLedger
+ToolRegistryService --> LibraryService : registryId + versionId
+LibraryService -> ProbeValidation : scheduleAutoValidation(...)
+ProbeValidation --> LibraryService : async validate
+LibraryService --> Controller : published template
+Controller --> Web : 发布成功
+
+FlowManager -> Web : 预解析流程
+Web -> Controller : POST /process-library/preview
+Controller -> LibraryService : previewManualProcessTemplate()
+LibraryService -> LibraryService : buildManualTemplatePayload()
+LibraryService --> Controller : processCode/processName/accessMode
+Controller --> Web : 预解析结果
+
+@enduml

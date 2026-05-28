@@ -9,13 +9,16 @@ describe('SubmissionService', () => {
   const createService = () => {
     const prisma = {
       submission: {
+        findUnique: jest.fn(),
         findMany: jest.fn(),
         update: jest.fn(),
       },
       processDraft: {
+        findUnique: jest.fn(),
         findMany: jest.fn(),
       },
       processTemplate: {
+        findUnique: jest.fn(),
         findMany: jest.fn(),
       },
       submissionEvent: {
@@ -75,6 +78,7 @@ describe('SubmissionService', () => {
       ),
       prisma,
       adapterRuntimeService,
+      deliveryOrchestrator,
       chatSessionProcessService,
     };
   };
@@ -84,13 +88,7 @@ describe('SubmissionService', () => {
   });
 
   it('keeps submitted workbench items unchanged when status query is not configured', async () => {
-    const { service, prisma, adapterRuntimeService, chatSessionProcessService } = createService();
-    const queryStatus = jest.fn().mockResolvedValue({
-      status: 'error',
-      statusDetail: {
-        error: 'No page-flow status query definition configured',
-      },
-    });
+    const { service, prisma, adapterRuntimeService, deliveryOrchestrator, chatSessionProcessService } = createService();
 
     prisma.submission.findMany.mockResolvedValue([
       {
@@ -120,15 +118,29 @@ describe('SubmissionService', () => {
         schema: { fields: [] },
       },
     ]);
-    adapterRuntimeService.createAdapterForConnector.mockResolvedValue({
-      queryStatus,
+    deliveryOrchestrator.queryStatus.mockResolvedValue({
+      statusResult: {
+        status: 'error',
+        statusDetail: {
+          error: 'No page-flow status query definition configured',
+        },
+      },
+      packet: {
+        success: false,
+      },
     });
     prisma.processDraft.findMany.mockResolvedValue([]);
 
     const result = await service.listSubmissions('tenant-1', 'user-1');
     await flushBackgroundRefresh();
 
-    expect(queryStatus).toHaveBeenCalledWith('oa-123');
+    expect(deliveryOrchestrator.queryStatus).toHaveBeenCalledWith(expect.objectContaining({
+      templateId: 'template-1',
+      connectorId: 'connector-1',
+      processCode: 'leave_request',
+      processName: 'Leave Request',
+      submissionId: 'oa-123',
+    }));
     expect(result).toEqual([
       expect.objectContaining({
         id: 'submission-1',
@@ -141,6 +153,193 @@ describe('SubmissionService', () => {
     expect(prisma.submissionStatus.create).not.toHaveBeenCalled();
     expect(prisma.submission.update).not.toHaveBeenCalled();
     expect(chatSessionProcessService.syncSubmissionStatusToSession).not.toHaveBeenCalled();
+    expect(adapterRuntimeService.createAdapterForConnector).not.toHaveBeenCalled();
+  });
+
+  it('marks a submission as unconfirmed when post-submit business truth is unavailable', async () => {
+    const { service, prisma, adapterRuntimeService, deliveryOrchestrator, chatSessionProcessService } = createService();
+
+    prisma.submission.findUnique
+      .mockResolvedValueOnce({
+        id: 'submission-1',
+        status: 'pending',
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        templateId: 'template-1',
+        formData: { reason: 'annual leave' },
+        template: {
+          schema: { fields: [] },
+        },
+      })
+      .mockResolvedValueOnce({
+        id: 'submission-1',
+        tenantId: 'tenant-1',
+        oaSubmissionId: 'oa-123',
+        submitResult: { success: true },
+        status: 'pending',
+      });
+
+    prisma.processTemplate.findUnique.mockResolvedValue({
+      id: 'template-1',
+      connectorId: 'connector-1',
+      processCode: 'leave_request',
+      processName: 'Leave Request',
+      processCategory: 'HR',
+      schema: { fields: [] },
+    });
+    (service as any).attachmentService.prepareSubmissionPayload.mockResolvedValue({
+      sanitizedFormData: {},
+      adapterAttachments: [],
+    });
+
+    adapterRuntimeService.createAdapterForConnector.mockResolvedValue({
+      queryStatus: jest.fn().mockResolvedValue({
+        status: 'error',
+        statusDetail: {
+          error: 'No page-flow status query definition configured',
+        },
+      }),
+    });
+
+    deliveryOrchestrator.submit.mockResolvedValue({
+      submitResult: {
+        success: true,
+        submissionId: 'oa-123',
+        metadata: {
+          deliveryPath: 'url',
+        },
+      },
+      packet: {
+        success: true,
+      },
+    });
+    deliveryOrchestrator.queryStatus.mockResolvedValue({
+      statusResult: {
+        status: 'error',
+        statusDetail: {
+          error: 'No page-flow status query definition configured',
+        },
+      },
+      packet: {
+        success: false,
+      },
+    });
+
+    await service.executeSubmission({
+      submissionId: 'submission-1',
+      connectorId: 'connector-1',
+      processCode: 'leave_request',
+      processName: 'Leave Request',
+      formData: {},
+      idempotencyKey: 'idem-1',
+      selectedPath: 'url',
+      fallbackPolicy: ['url'],
+    });
+
+    expect(prisma.submission.update).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: { id: 'submission-1' },
+      data: expect.objectContaining({
+        status: 'confirming',
+      }),
+    }));
+    expect(prisma.submission.update).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: { id: 'submission-1' },
+      data: expect.objectContaining({
+        status: 'submitted_unconfirmed',
+      }),
+    }));
+    expect(chatSessionProcessService.syncSubmissionStatusToSession).toHaveBeenCalledWith(expect.objectContaining({
+      externalStatus: 'submitted_unconfirmed',
+    }));
+  });
+
+  it('keeps a submission unconfirmed when queryStatus only returns a generic non-error status', async () => {
+    const { service, prisma, adapterRuntimeService, deliveryOrchestrator, chatSessionProcessService } = createService();
+
+    prisma.submission.findUnique
+      .mockResolvedValueOnce({
+        id: 'submission-2',
+        status: 'pending',
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        templateId: 'template-1',
+        formData: { reason: 'family' },
+        template: {
+          schema: { fields: [] },
+        },
+      })
+      .mockResolvedValueOnce({
+        id: 'submission-2',
+        tenantId: 'tenant-1',
+        oaSubmissionId: 'oa-456',
+        submitResult: { success: true },
+        status: 'pending',
+      });
+
+    prisma.processTemplate.findUnique.mockResolvedValue({
+      id: 'template-1',
+      connectorId: 'connector-1',
+      processCode: 'leave_request',
+      processName: 'Leave Request',
+      processCategory: 'HR',
+      schema: { fields: [] },
+    });
+    (service as any).attachmentService.prepareSubmissionPayload.mockResolvedValue({
+      sanitizedFormData: {},
+      adapterAttachments: [],
+    });
+
+    adapterRuntimeService.createAdapterForConnector.mockResolvedValue({
+      queryStatus: jest.fn(),
+    });
+
+    deliveryOrchestrator.submit.mockResolvedValue({
+      submitResult: {
+        success: true,
+        submissionId: 'oa-456',
+        metadata: {
+          deliveryPath: 'url',
+        },
+      },
+      packet: {
+        success: true,
+      },
+    });
+    deliveryOrchestrator.queryStatus.mockResolvedValue({
+      statusResult: {
+        status: 'submitted',
+        statusDetail: {
+          message: 'query ok',
+        },
+      },
+      packet: {
+        success: true,
+        output: {
+          status: 'submitted',
+        },
+      },
+    });
+
+    await service.executeSubmission({
+      submissionId: 'submission-2',
+      connectorId: 'connector-1',
+      processCode: 'leave_request',
+      processName: 'Leave Request',
+      formData: {},
+      idempotencyKey: 'idem-2',
+      selectedPath: 'url',
+      fallbackPolicy: ['url'],
+    });
+
+    expect(prisma.submission.update).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: { id: 'submission-2' },
+      data: expect.objectContaining({
+        status: 'submitted_unconfirmed',
+      }),
+    }));
+    expect(chatSessionProcessService.syncSubmissionStatusToSession).toHaveBeenCalledWith(expect.objectContaining({
+      externalStatus: 'submitted_unconfirmed',
+    }));
   });
 
   it('filters internal synthetic submission ids when normalizing OA submission ids', async () => {
@@ -152,7 +351,7 @@ describe('SubmissionService', () => {
     expect((service as any).normalizeOaSubmissionId(10086)).toBe('10086');
   });
 
-  it('normalizes historical pending draft-save submissions when listing records', async () => {
+  it('normalizes historical pending draft-save submissions to unconfirmed draft state when accepted', async () => {
     const { service, prisma, adapterRuntimeService } = createService();
 
     prisma.submission.findMany.mockResolvedValue([
@@ -164,6 +363,7 @@ describe('SubmissionService', () => {
         oaSubmissionId: null,
         status: 'pending',
         submitResult: {
+          success: true,
           metadata: {
             request: {
               completionKind: 'draft',
@@ -199,8 +399,8 @@ describe('SubmissionService', () => {
       expect.objectContaining({
         id: 'submission-draft-1',
         sourceType: 'submission',
-        status: 'draft_saved',
-        statusText: '已保存待发',
+        status: 'draft_unconfirmed',
+        statusText: '已受理，待业务确认',
       }),
     ]);
     expect(adapterRuntimeService.createAdapterForConnector).not.toHaveBeenCalled();

@@ -90,6 +90,7 @@ export interface ProcessCardField {
   displayValue: any;
   type: string;
   required?: boolean;
+  filled?: boolean;
   description?: string;
   example?: string;
   multiple?: boolean;
@@ -104,6 +105,7 @@ type ProcessCardStage =
   | 'collecting'
   | 'confirming'
   | 'executing'
+  | 'accepted'
   | 'draft'
   | 'submitted'
   | 'rework'
@@ -136,6 +138,7 @@ interface ProcessCard {
     multiple?: boolean;
     options?: Array<{ label: string; value: string }>;
   }>;
+  optionalFieldCount?: number;
   actionButtons?: ActionButton[];
   needsAttachment?: boolean;
   draftId?: string;
@@ -437,16 +440,35 @@ export class AssistantService {
           }
 
           const meta = (session.metadata || {}) as Record<string, any>;
+          const missingFields = this.buildMissingFieldsFromSchema(
+            schema,
+            currentFormData,
+            processContext.processCode,
+            Object.fromEntries(
+              (((meta.missingFields || []) as any[])
+                .filter((field) => field?.key && typeof field.question === 'string')
+                .map((field) => [field.key, field.question])),
+            ),
+          );
           await this.prisma.chatSession.update({
             where: { id: session.id },
             data: {
               metadata: {
                 ...meta,
                 currentFormData,
+                missingFields,
+                processStatus: processContext.status,
+                processUpdatedAt: new Date().toISOString(),
               },
             },
           });
-          session.metadata = { ...meta, currentFormData };
+          session.metadata = {
+            ...meta,
+            currentFormData,
+            missingFields,
+            processStatus: processContext.status,
+            processUpdatedAt: new Date().toISOString(),
+          };
           await this.attachmentBindingService.bindSessionAttachments({
             tenantId: input.tenantId,
             userId: resolvedUserId,
@@ -947,6 +969,9 @@ export class AssistantService {
       submissionId: currentSubmissionId,
       oaSubmissionId: currentSubmission?.oaSubmissionId || (metadata.currentOaSubmissionId as string | undefined) || null,
       updatedAt: metadata.processUpdatedAt as string | undefined,
+      actionButtons: processStatus === ProcessStatus.PENDING_CONFIRMATION
+        ? this.buildConfirmationActionButtons()
+        : undefined,
       actionState: [ProcessStatus.PENDING_CONFIRMATION, ProcessStatus.AUTH_REQUIRED].includes(processStatus)
         ? 'available'
         : 'readonly',
@@ -1050,6 +1075,7 @@ export class AssistantService {
       formData: params.formData,
       fields,
       missingFields: params.missingFields,
+      optionalFieldCount: fields.filter((field) => !field.required).length,
       actionButtons: params.actionButtons,
       needsAttachment: params.needsAttachment,
       draftId: params.draftId,
@@ -1070,6 +1096,11 @@ export class AssistantService {
         return 'confirming';
       case ProcessStatus.EXECUTING:
         return 'executing';
+      case ProcessStatus.ACCEPTED:
+      case ProcessStatus.CONFIRMING:
+      case ProcessStatus.DRAFT_UNCONFIRMED:
+      case ProcessStatus.SUBMITTED_UNCONFIRMED:
+        return 'accepted';
       case ProcessStatus.DRAFT_SAVED:
         return 'draft';
       case ProcessStatus.SUBMITTED:
@@ -1100,6 +1131,13 @@ export class AssistantService {
         return '待确认提交';
       case ProcessStatus.EXECUTING:
         return '提交执行中';
+      case ProcessStatus.ACCEPTED:
+        return '已受理，待业务确认';
+      case ProcessStatus.CONFIRMING:
+        return '业务确认中';
+      case ProcessStatus.DRAFT_UNCONFIRMED:
+      case ProcessStatus.SUBMITTED_UNCONFIRMED:
+        return '待人工确认';
       case ProcessStatus.DRAFT_SAVED:
         return '已保存待发';
       case ProcessStatus.SUBMITTED:
@@ -1121,6 +1159,14 @@ export class AssistantService {
       default:
         return '处理中';
     }
+  }
+
+  private buildConfirmationActionButtons(): ActionButton[] {
+    return [
+      { label: '确认提交', action: 'confirm', type: 'primary' },
+      { label: '修改内容', action: 'modify', type: 'default' },
+      { label: '取消', action: 'cancel', type: 'danger' },
+    ];
   }
 
   // 提取流程上下文
@@ -1384,6 +1430,87 @@ export class AssistantService {
       : '当前流程';
 
     return `${prefix}，还差 ${missingFields.length} 项信息，请按下方提示补充。`;
+  }
+
+  private buildMissingFieldsFromSchema(
+    schema: any,
+    formData: Record<string, any>,
+    processCode?: string,
+    questionOverrides: Record<string, string> = {},
+  ) {
+    const fields = Array.isArray(schema?.fields) ? schema.fields : [];
+    return fields
+      .filter((field: any) => {
+        if (!field?.required) {
+          return false;
+        }
+        if (isAuthCredentialField({
+          key: field.key,
+          label: field.label || field.key,
+          description: field.description,
+        })) {
+          return false;
+        }
+        return !this.hasMeaningfulFormValue(formData?.[field.key]);
+      })
+      .map((field: any) => this.buildMissingFieldDescriptor(field, processCode, questionOverrides[field.key]));
+  }
+
+  private buildMissingFieldDescriptor(
+    field: any,
+    processCode?: string,
+    questionOverride?: string,
+  ) {
+    const normalizedOptions = this.normalizeFieldOptions(field?.options);
+    const presentation = resolveAssistantFieldPresentation({
+      key: field?.key,
+      label: field?.label || field?.key,
+      type: field?.type,
+      options: normalizedOptions,
+      processCode,
+    });
+    return {
+      key: String(field?.key || '').trim(),
+      label: presentation.label,
+      question: this.buildFallbackMissingQuestion({
+        label: presentation.label,
+        type: presentation.type,
+        multiple: field?.multiple === true,
+        options: normalizedOptions,
+      }, questionOverride),
+      type: presentation.type,
+      description: typeof field?.description === 'string' ? field.description : undefined,
+      example: typeof field?.example === 'string' ? field.example : undefined,
+      multiple: field?.multiple === true,
+      options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
+    };
+  }
+
+  private buildFallbackMissingQuestion(
+    field: {
+      label: string;
+      type?: string;
+      multiple?: boolean;
+      options?: Array<{ label: string; value: string }>;
+    },
+    questionOverride?: string,
+  ) {
+    const normalizedOverride = typeof questionOverride === 'string' ? questionOverride.trim() : '';
+    if (normalizedOverride) {
+      return /[。？！!?]$/.test(normalizedOverride) ? normalizedOverride : `${normalizedOverride}。`;
+    }
+
+    const type = String(field.type || '').trim().toLowerCase();
+    if (type === 'file') {
+      return `还需要上传${field.label}。${field.multiple ? '支持上传多份文件。' : ''}`;
+    }
+
+    const optionLabels = Array.isArray(field.options) ? field.options.map((option) => option.label).filter(Boolean) : [];
+    if (['select', 'radio', 'checkbox'].includes(type) && optionLabels.length > 0) {
+      return `请告诉我${field.label}。可选项有：${optionLabels.join('、')}。`;
+    }
+
+    return `请告诉我${field.label}。`;
   }
 
   private async resolveSubmissionTarget(
@@ -1734,16 +1861,27 @@ export class AssistantService {
         ...modifiedFields,
         ...formResult.extractedFields,
       };
-      const currentFieldOrigins: Record<string, ProcessFieldOrigin> = {
-        ...(((session.metadata || {}) as Record<string, any>).currentFieldOrigins as Record<string, ProcessFieldOrigin> | undefined),
-        ...modifiedFieldOrigins,
-        ...formResult.fieldOrigins,
-      };
+    const currentFieldOrigins: Record<string, ProcessFieldOrigin> = {
+      ...(((session.metadata || {}) as Record<string, any>).currentFieldOrigins as Record<string, ProcessFieldOrigin> | undefined),
+      ...modifiedFieldOrigins,
+      ...formResult.fieldOrigins,
+    };
 
       // 从共享上下文预填充默认值
       this.prefillFromSharedContext(currentFormData, schema, sharedContext, currentFieldOrigins);
+      const missingFields = this.buildMissingFieldsFromSchema(
+        schema,
+        currentFormData,
+        processContext.processCode,
+        Object.fromEntries(
+          formResult.missingFields
+            .filter((field) => field?.key && typeof field.question === 'string')
+            .map((field) => [field.key, field.question]),
+        ),
+      );
+      const isComplete = missingFields.length === 0;
 
-      if (formResult.isComplete) {
+      if (isComplete) {
         const delegatedAuthResponse = await this.ensureDelegatedAuthorization({
           input,
           session,
@@ -1764,8 +1902,8 @@ export class AssistantService {
         currentFieldOrigins,
         currentProcessSummary: null,
         currentInteractionMode: null,
-        missingFields: formResult.isComplete ? [] : formResult.missingFields,
-        processStatus: formResult.isComplete
+        missingFields: isComplete ? [] : missingFields,
+        processStatus: isComplete
           ? ProcessStatus.PENDING_CONFIRMATION
           : ProcessStatus.PARAMETER_COLLECTION,
         processUpdatedAt: new Date().toISOString(),
@@ -1777,10 +1915,10 @@ export class AssistantService {
       session.metadata = updatedMetadata;
 
       // 如果还有缺失字段，一次性列出所有缺失信息
-      if (!formResult.isComplete) {
-        const hasFileField = formResult.missingFields.some(f => f.type === 'file');
+      if (!isComplete) {
+        const hasFileField = missingFields.some(f => f.type === 'file');
         let message = this.buildMissingFieldsPrompt(
-          formResult.missingFields,
+          missingFields,
           this.resolveDisplayProcessName(session, template.processName, processContext.processCode),
         );
         if (Object.keys(modifiedFields).length > 0) {
@@ -1792,7 +1930,7 @@ export class AssistantService {
           intent: ChatIntent.CREATE_SUBMISSION,
           needsInput: true,
           formData: currentFormData,
-          missingFields: formResult.missingFields,
+          missingFields,
           processStatus: ProcessStatus.PARAMETER_COLLECTION,
           needsAttachment: hasFileField,
         };
@@ -2289,17 +2427,11 @@ ${currentFields}
         fieldOrigins: currentFieldOrigins,
         draftId: draft.id,
         actionButtons: [
-          { label: '确认提交', action: 'confirm', type: 'primary' },
-          { label: '修改内容', action: 'modify', type: 'default' },
-          { label: '取消', action: 'cancel', type: 'danger' },
+          ...this.buildConfirmationActionButtons(),
         ],
         canContinue: true,
       }),
-      actionButtons: [
-        { label: '确认提交', action: 'confirm', type: 'primary' },
-        { label: '修改内容', action: 'modify', type: 'default' },
-        { label: '取消', action: 'cancel', type: 'danger' },
-      ],
+      actionButtons: this.buildConfirmationActionButtons(),
       suggestedActions: ['确认提交', '修改内容', '取消'],
       processStatus: ProcessStatus.PENDING_CONFIRMATION,
     };
@@ -2479,12 +2611,20 @@ ${currentFields}
       const pathLabel = this.formatDeliveryPathLabel(selectedPath);
       const submissionRef = submission.oaSubmissionId || submission.id;
       const message = nextProcessStatus === ProcessStatus.DRAFT_SAVED
-        ? `申请内容已通过${pathLabel}通道写入 OA 待发箱，尚未正式送审。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n如需进入审批流，请在流程模板中配置真正的“提交”动作或补充状态查询能力。`
+        ? `申请内容已通过${pathLabel}通道写入 OA 待发箱，并已在业务系统确认可见。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n当前状态：已保存待发。`
         : nextProcessStatus === ProcessStatus.FAILED
           ? `申请处理失败。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n请稍后重试，或联系管理员检查该流程的交付配置。`
-        : nextProcessStatus === ProcessStatus.EXECUTING
-          ? `申请已受理，正在通过${pathLabel}通道提交。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n可稍后查询进度。`
-          : `申请已提交成功，已通过${pathLabel}通道完成交付。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n您可以随时查询申请进度。`;
+          : nextProcessStatus === ProcessStatus.EXECUTING
+            ? `申请已受理，正在通过${pathLabel}通道提交。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n可稍后查询进度。`
+          : nextProcessStatus === ProcessStatus.ACCEPTED
+            ? `申请已通过${pathLabel}通道送达业务系统，但尚未完成业务确认。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n当前状态：已受理，待业务确认。`
+            : nextProcessStatus === ProcessStatus.CONFIRMING
+              ? `申请已送达业务系统，系统正在回查确认是否真实落库。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n当前状态：业务确认中。`
+              : nextProcessStatus === ProcessStatus.DRAFT_UNCONFIRMED
+                ? `申请已触发保存待发动作，但系统暂未在业务系统中确认到该记录。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n当前状态：待人工确认。`
+                : nextProcessStatus === ProcessStatus.SUBMITTED_UNCONFIRMED
+                  ? `申请已触发提交流程，但系统暂未在业务系统中确认到该记录。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n当前状态：待人工确认。`
+                  : `申请已提交成功，且已在业务系统确认可见。\n\n申请编号：${submissionRef}\n流程：${displayProcessName}\n\n您可以随时查询申请进度。`;
 
       return {
         sessionId: session.id,
@@ -2619,7 +2759,7 @@ ${currentFields}
         submitResult: submission.submitResult,
       });
 
-      if (effectiveStatus && effectiveStatus !== 'pending') {
+      if (effectiveStatus && !['pending', 'accepted', 'confirming'].includes(effectiveStatus)) {
         return submission;
       }
 
@@ -2840,6 +2980,17 @@ ${currentFields}
         ...formResult.fieldOrigins,
       };
       this.prefillFromSharedContext(currentFormData, schema, sharedContext, currentFieldOrigins);
+      const missingFields = this.buildMissingFieldsFromSchema(
+        schema,
+        currentFormData,
+        resolution.matchedFlow.processCode,
+        Object.fromEntries(
+          formResult.missingFields
+            .filter((field) => field?.key && typeof field.question === 'string')
+            .map((field) => [field.key, field.question]),
+        ),
+      );
+      const isComplete = missingFields.length === 0;
       const processId = `process_${Date.now()}`;
       const displayProcessName = this.resolveDisplayProcessName(
         session,
@@ -2860,7 +3011,7 @@ ${currentFields}
         },
       });
 
-      if (formResult.isComplete) {
+      if (isComplete) {
         const delegatedAuthResponse = await this.ensureDelegatedAuthorization({
           input,
           session,
@@ -2889,8 +3040,8 @@ ${currentFields}
         currentFieldOrigins,
         currentProcessSummary: null,
         currentInteractionMode: null,
-        missingFields: formResult.isComplete ? [] : formResult.missingFields,
-        processStatus: formResult.isComplete
+        missingFields: isComplete ? [] : missingFields,
+        processStatus: isComplete
           ? ProcessStatus.PENDING_CONFIRMATION
           : ProcessStatus.PARAMETER_COLLECTION,
         processCreatedAt: new Date().toISOString(),
@@ -2903,18 +3054,18 @@ ${currentFields}
       // 同步更新 session 对象，避免后续方法使用旧 metadata
       session.metadata = newMetadata;
 
-      if (!formResult.isComplete) {
-        const hasFileField = formResult.missingFields.some(f => f.type === 'file');
+      if (!isComplete) {
+        const hasFileField = missingFields.some(f => f.type === 'file');
         return {
           sessionId: session.id,
           message: this.buildMissingFieldsPrompt(
-            formResult.missingFields,
+            missingFields,
             resolution.matchedFlow.processName,
           ),
           intent: ChatIntent.CREATE_SUBMISSION,
           needsInput: true,
           formData: currentFormData,
-          missingFields: formResult.missingFields,
+          missingFields,
           processStatus: ProcessStatus.PARAMETER_COLLECTION,
           needsAttachment: hasFileField,
         };
@@ -3963,16 +4114,11 @@ ${currentFields}
     }
 
     const processContext = this.extractProcessContext(session);
-    if (!processContext || processContext.status !== ProcessStatus.PENDING_CONFIRMATION) {
+    if (!processContext || ![ProcessStatus.PARAMETER_COLLECTION, ProcessStatus.PENDING_CONFIRMATION].includes(processContext.status)) {
       throw new BadRequestException('当前阶段暂不支持直接修改表单字段');
     }
 
     const metadata = ((session.metadata || {}) as Record<string, any>) || {};
-    const pendingDraftId = typeof metadata.pendingDraftId === 'string' ? metadata.pendingDraftId.trim() : '';
-    if (!pendingDraftId) {
-      throw new BadRequestException('当前确认表单未找到可更新的草稿');
-    }
-
     const template = await this.findTemplateForResolvedFlow(
       input.tenantId,
       processContext.processCode,
@@ -4013,18 +4159,53 @@ ${currentFields}
       ...((metadata.currentFieldOrigins as Record<string, ProcessFieldOrigin> | undefined) || {}),
       [input.fieldKey]: 'user',
     };
+    const missingFields = this.buildMissingFieldsFromSchema(
+      schema,
+      updatedFormData,
+      processContext.processCode,
+      Object.fromEntries(
+        (((metadata.missingFields || []) as any[])
+          .filter((field) => field?.key && typeof field.question === 'string')
+          .map((field) => [field.key, field.question])),
+      ),
+    );
+    const nextProcessStatus = missingFields.length > 0
+      ? ProcessStatus.PARAMETER_COLLECTION
+      : ProcessStatus.PENDING_CONFIRMATION;
     const updatedSummary = this.buildConfirmationSummary(
       this.resolveDisplayProcessName(session, template.processName, template.processCode),
       updatedFieldOrigins,
     );
+    let pendingDraftId = typeof metadata.pendingDraftId === 'string' ? metadata.pendingDraftId.trim() : '';
+    if (!pendingDraftId && nextProcessStatus === ProcessStatus.PENDING_CONFIRMATION) {
+      const draft = await this.prisma.processDraft.create({
+        data: {
+          tenantId: input.tenantId,
+          userId: input.userId,
+          templateId: template.id,
+          sessionId: session.id,
+          formData: updatedFormData,
+          status: 'ready',
+        },
+      });
+      pendingDraftId = draft.id;
+      await this.attachmentBindingService.syncDraftBindings({
+        tenantId: input.tenantId,
+        userId: input.userId,
+        sessionId: session.id,
+        draftId: draft.id,
+        formData: updatedFormData,
+      });
+    }
     const updatedMetadata = {
       ...metadata,
+      pendingDraftId: pendingDraftId || metadata.pendingDraftId,
       currentFormData: updatedFormData,
       currentFieldOrigins: updatedFieldOrigins,
-      currentProcessSummary: updatedSummary,
+      currentProcessSummary: nextProcessStatus === ProcessStatus.PENDING_CONFIRMATION ? updatedSummary : null,
       currentInteractionMode: null,
-      missingFields: [],
-      processStatus: ProcessStatus.PENDING_CONFIRMATION,
+      missingFields,
+      processStatus: nextProcessStatus,
       processUpdatedAt: new Date().toISOString(),
     };
 
@@ -4035,13 +4216,15 @@ ${currentFields}
       },
     });
 
-    await this.prisma.processDraft.update({
-      where: { id: pendingDraftId },
-      data: {
-        formData: updatedFormData,
-        status: 'ready',
-      },
-    });
+    if (pendingDraftId) {
+      await this.prisma.processDraft.update({
+        where: { id: pendingDraftId },
+        data: {
+          formData: updatedFormData,
+          status: nextProcessStatus === ProcessStatus.PENDING_CONFIRMATION ? 'ready' : 'editing',
+        },
+      });
+    }
 
     return this.getMessages(session.id, input.tenantId, input.userId);
   }
@@ -4779,9 +4962,7 @@ ${currentFields}
           const processCard = (messageMeta.processCard as Record<string, any> | undefined) || undefined;
           return Boolean(
             message.role === 'assistant' &&
-            processCard?.processInstanceId === activeProcessId &&
-            Array.isArray(messageMeta.actionButtons) &&
-            messageMeta.actionButtons.length > 0,
+            processCard?.processInstanceId === activeProcessId,
           );
         })?.id || null
       : null;
@@ -4864,10 +5045,18 @@ ${currentFields}
     const reworkReason = String(input.currentProcessCard?.reworkReason || '').trim();
 
     switch (currentStatus) {
+      case ProcessStatus.ACCEPTED:
+        return `${processName}已送达业务系统，当前等待业务确认。${submissionLine}`;
+      case ProcessStatus.CONFIRMING:
+        return `${processName}已送达业务系统，当前正在回查确认是否真实落库。${submissionLine}`;
+      case ProcessStatus.DRAFT_UNCONFIRMED:
+        return `${processName}已触发保存待发，但系统尚未在业务系统中确认到该记录。${submissionLine}`;
       case ProcessStatus.DRAFT_SAVED:
-        return `${processName}已保存到 OA 待发箱，尚未正式送审。${submissionLine}`;
+        return `${processName}已保存到 OA 待发箱，并已在业务系统确认可见。${submissionLine}`;
+      case ProcessStatus.SUBMITTED_UNCONFIRMED:
+        return `${processName}已触发提交流程，但系统尚未在业务系统中确认到该记录。${submissionLine}`;
       case ProcessStatus.SUBMITTED:
-        return `${processName}已提交成功，当前为审批中。${submissionLine}`;
+        return `${processName}已提交成功，且已在业务系统确认进入审批流。${submissionLine}`;
       case ProcessStatus.COMPLETED:
         return `${processName}已在 OA 系统审批通过，当前申请已完成。${submissionLine}`;
       case ProcessStatus.CANCELLED:
@@ -4933,7 +5122,7 @@ ${currentFields}
     const schema = template?.schema as any;
     const fields: any[] = schema?.fields || [];
     const orderedKeys = [
-      ...fields.map((field: any) => field.key).filter((key: string) => Object.prototype.hasOwnProperty.call(formData, key)),
+      ...fields.map((field: any) => field.key).filter((key: string) => String(key || '').trim()),
       ...Object.keys(formData).filter((key) => !fields.some((field: any) => field.key === key)),
     ].filter((key) => {
       const field = fields.find((item: any) => item.key === key);
@@ -4945,6 +5134,7 @@ ${currentFields}
     });
 
     return orderedKeys.map((key) => {
+      const hasValue = this.hasMeaningfulFormValue(formData[key]);
       const value = this.normalizeAttachmentFieldValue(formData[key]);
       const field = fields.find((item: any) => item.key === key);
       const normalizedOptions = this.normalizeFieldOptions(field?.options);
@@ -4984,6 +5174,7 @@ ${currentFields}
         displayValue,
         type: presentation.type,
         required: Boolean(field?.required),
+        filled: hasValue,
         description: typeof field?.description === 'string' ? field.description : undefined,
         example: typeof field?.example === 'string' ? field.example : undefined,
         multiple: field?.multiple === true,
@@ -5002,6 +5193,22 @@ ${currentFields}
     }
 
     return value.map((item: any) => normalizeAttachmentRef(item) || item);
+  }
+
+  private hasMeaningfulFormValue(value: any) {
+    if (value === null || value === undefined) {
+      return false;
+    }
+    if (typeof value === 'string') {
+      return value.trim().length > 0;
+    }
+    if (Array.isArray(value)) {
+      return value.some((item) => this.hasMeaningfulFormValue(item));
+    }
+    if (typeof value === 'object') {
+      return Object.keys(value).length > 0;
+    }
+    return true;
   }
 
   private normalizeResponseAttachments(attachments: any) {

@@ -1,0 +1,78 @@
+@startuml
+title 系统管理员用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 90
+skinparam nodesep 55
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "系统管理员" as Admin
+actor "统一认证平台" as OAuthProvider
+actor "外部系统" as ExternalSystem
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "登录/退出\n系统" as UC_Auth
+
+  usecase "初始化\n外部系统" as UC_Bootstrap
+  usecase "查看初始化\n任务详情" as UC_ViewBootstrap
+  usecase "重新激活\n初始化任务" as UC_ReactivateBootstrap
+  usecase "删除初始化\n任务" as UC_DeleteBootstrap
+
+  usecase "管理连接器" as UC_ManageConnector
+  usecase "查看连接器\n详情" as UC_ViewConnector
+  usecase "健康检查\n连接器" as UC_CheckConnector
+  usecase "删除连接器" as UC_DeleteConnector
+
+  usecase "管理流程库" as UC_ManageProcessLibrary
+  usecase "上传 API 文档\n生成工具" as UC_ApiUpload
+  usecase "外部系统\n集成同步" as UC_Integration
+
+  UC_Auth -[hidden]-> UC_Bootstrap
+  UC_Bootstrap -[hidden]-> UC_ManageConnector
+  UC_ManageConnector -[hidden]-> UC_ManageProcessLibrary
+  UC_ManageProcessLibrary -[hidden]-> UC_Integration
+  UC_ViewBootstrap -[hidden]-> UC_ReactivateBootstrap
+  UC_ReactivateBootstrap -[hidden]-> UC_DeleteBootstrap
+  UC_ViewConnector -[hidden]-> UC_CheckConnector
+  UC_CheckConnector -[hidden]-> UC_DeleteConnector
+  UC_Bootstrap -[hidden]down-> UC_ViewBootstrap
+  UC_ManageConnector -[hidden]down-> UC_ViewConnector
+  UC_ManageProcessLibrary -[hidden]down-> UC_ApiUpload
+}
+
+Admin --> UC_Auth
+Admin --> UC_Bootstrap
+Admin --> UC_ManageConnector
+Admin --> UC_ManageProcessLibrary
+Admin --> UC_ApiUpload
+
+UC_Bootstrap ..> UC_ViewBootstrap : <<include>>
+UC_Bootstrap ..> UC_ReactivateBootstrap : <<extend>>
+UC_Bootstrap ..> UC_DeleteBootstrap : <<extend>>
+
+UC_ManageConnector ..> UC_ViewConnector : <<include>>
+UC_ManageConnector ..> UC_CheckConnector : <<extend>>
+UC_ManageConnector ..> UC_DeleteConnector : <<extend>>
+
+UC_Bootstrap --> UC_Integration
+UC_ManageConnector --> UC_Integration
+UC_ManageProcessLibrary --> UC_Integration
+UC_ApiUpload --> UC_Integration
+
+OAuthProvider --> UC_Auth
+ExternalSystem --> UC_Integration
+
+@enduml

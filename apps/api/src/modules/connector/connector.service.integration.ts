@@ -278,17 +278,118 @@ describe('ConnectorService Integration', () => {
       },
       include: {
         capability: true,
-        secretRef: true,
+        _count: {
+          select: {
+            processTemplates: {
+              where: { status: 'published' },
+            },
+          },
+        },
         processTemplates: {
           where: { status: 'published' },
+          select: {
+            id: true,
+            processCode: true,
+            processName: true,
+            processCategory: true,
+            version: true,
+            status: true,
+            falLevel: true,
+            uiHints: true,
+            updatedAt: true,
+          },
           orderBy: [
             { updatedAt: 'desc' },
             { version: 'desc' },
           ],
+          take: 3,
         },
       },
       orderBy: { createdAt: 'desc' },
     });
+  });
+
+  it('returns lightweight connector list templates for access-mode display', async () => {
+    mockPrisma.connector.findMany.mockResolvedValue([
+      {
+        id: 'connector-1',
+        name: '统一办公',
+        _count: {
+          processTemplates: 12,
+        },
+        processTemplates: [
+          {
+            id: 'template-1',
+            processCode: 'flow_a',
+            processName: '流程A',
+            processCategory: '办公',
+            version: 2,
+            status: 'published',
+            falLevel: 'F2',
+            updatedAt: new Date('2026-05-13T00:00:00.000Z'),
+            uiHints: {
+              accessMode: 'direct_link',
+              runtimeManifest: {
+                capabilities: {
+                  submit: ['url'],
+                  queryStatus: [],
+                },
+                definition: {
+                  processCode: 'flow_a',
+                  processName: '流程A',
+                  runtime: {
+                    networkSubmit: {
+                      request: {
+                        url: 'https://oa.example.com/save',
+                        headers: { veryLarge: 'not-needed-on-list' },
+                      },
+                    },
+                  },
+                  actions: {
+                    submit: {
+                      steps: new Array(20).fill({ type: 'click' }),
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      },
+    ] as any);
+
+    const result = await service.list('tenant-default');
+
+    expect(result[0]).toEqual(expect.objectContaining({
+      id: 'connector-1',
+      processTemplateCount: 12,
+      processTemplates: [
+        expect.objectContaining({
+          id: 'template-1',
+          uiHints: {
+            accessMode: 'direct_link',
+            runtimeManifest: {
+              capabilities: {
+                submit: ['url'],
+                queryStatus: [],
+              },
+              definition: {
+                processCode: 'flow_a',
+                processName: '流程A',
+                runtime: {
+                  networkSubmit: true,
+                },
+                actions: {
+                  submit: {
+                    configured: true,
+                  },
+                },
+              },
+            },
+          },
+        }),
+      ],
+    }));
   });
 
   it('gets only a connector that comes from initialization center', async () => {

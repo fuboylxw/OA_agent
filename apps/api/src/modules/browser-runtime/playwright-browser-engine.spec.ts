@@ -186,6 +186,103 @@ describe('PlaywrightBrowserEngineAdapter', () => {
     expect(page.getByLabel).not.toHaveBeenCalled();
   });
 
+  it('records actual DOM identity for resolved input controls instead of reusing semantic field keys as DOM ids', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const locator = {
+      fill: jest.fn().mockResolvedValue(undefined),
+    };
+    jest.spyOn(engine as any, 'resolveLocatorForInput').mockResolvedValue(locator);
+    jest.spyOn(engine as any, 'describeLocatorControl').mockResolvedValue({
+      tagName: 'input',
+      role: 'textbox',
+      type: 'text',
+      className: '',
+      ariaChecked: '',
+      ariaHaspopup: '',
+      contenteditable: '',
+      disabled: false,
+      readonly: false,
+      visible: true,
+    });
+    jest.spyOn(engine as any, 'readLocatorValue').mockResolvedValue('');
+    jest.spyOn(engine as any, 'normalizeInputValue').mockResolvedValue('2026-04-09');
+    jest.spyOn(engine as any, 'readLocatorFieldMetadata').mockResolvedValue({
+      actualFieldKey: 'field0001',
+      actualFieldId: 'field0001_id',
+      actualFieldName: 'field0001',
+      actualFieldSelector: '#field0001_id',
+      actualControlRole: 'textbox',
+      actualControlType: 'input:text',
+      actualComponentType: 'input:text',
+    });
+
+    const tab = {
+      formValues: {},
+      extractedValues: {},
+    } as any;
+
+    const outcome = await engine.input(
+      { sessionId: 'session-dom-metadata' } as any,
+      tab,
+      {
+        ref: 'captured-input',
+        role: 'input',
+        fieldKey: 'start_date',
+        label: '开始日期',
+        selector: 'div.cap-field > input:nth-of-type(1)',
+      } as any,
+      '2026-04-09',
+    );
+
+    expect(outcome).toEqual(expect.objectContaining({
+      actualFieldKey: 'field0001',
+      actualFieldId: 'field0001_id',
+      actualFieldName: 'field0001',
+      actualFieldSelector: '#field0001_id',
+      requestFieldKey: 'start_date',
+      requestFieldSelector: 'div.cap-field > input:nth-of-type(1)',
+    }));
+    expect((tab.extractedValues as any).fieldOutcomes.start_date).toEqual(expect.objectContaining({
+      actualFieldId: 'field0001_id',
+      actualFieldName: 'field0001',
+      actualFieldSelector: '#field0001_id',
+      requestFieldKey: 'start_date',
+    }));
+  });
+
+  it('reads selected option text from custom selectable containers', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const locator = {
+      evaluate: jest.fn(async (fn: any) => fn({
+        tagName: 'SECTION',
+        textContent: '访件来源',
+        querySelectorAll: (selector: string) => selector.includes('[aria-selected="true"]')
+          ? [{
+              textContent: '来电信访',
+              getAttribute: (name: string) => name === 'aria-label' ? '' : '',
+              value: '',
+            }]
+          : [],
+      })),
+    };
+
+    jest.spyOn(engine as any, 'resolveLocator').mockResolvedValue(locator);
+
+    const value = await engine.extract(
+      { sessionId: 'session-custom-select-readback' } as any,
+      { extractedValues: {} } as any,
+      {
+        ref: 'custom-select',
+        role: 'select',
+        fieldKey: 'field_12',
+        label: '访件来源',
+        selector: '.cap4-select',
+      } as any,
+    );
+
+    expect(value).toBe('来电信访');
+  });
+
   it('anchors text targets to nearby editable controls for input steps', async () => {
     const engine = new PlaywrightBrowserEngineAdapter();
     const inferredLocator = {
@@ -242,6 +339,251 @@ describe('PlaywrightBrowserEngineAdapter', () => {
     expect(page.evaluate).toHaveBeenCalled();
     expect(inferredLocator.fill).toHaveBeenCalledWith('外出开会');
     expect(textLocator.fill).not.toHaveBeenCalled();
+  });
+
+  it('passes semantic target hints into inferred editable control lookup', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const inferredLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      evaluate: jest.fn()
+        .mockResolvedValueOnce({
+          tagName: 'input',
+          role: 'textbox',
+          type: 'text',
+          className: '',
+          ariaChecked: '',
+          ariaHaspopup: '',
+          contenteditable: '',
+          disabled: false,
+          readonly: false,
+          visible: true,
+        })
+        .mockResolvedValueOnce('')
+        .mockResolvedValueOnce({
+          actualFieldKey: 'field0005',
+          actualFieldLabel: '请假开始时间',
+          actualFieldId: 'field0005',
+          actualFieldName: 'field0005',
+          actualFieldSelector: '#field0005',
+          actualControlRole: 'textbox',
+          actualControlType: 'input:text',
+          actualComponentType: 'input:text',
+        }),
+      fill: jest.fn().mockResolvedValue(undefined),
+    };
+    const emptyLocator = {
+      count: jest.fn().mockResolvedValue(0),
+      fill: jest.fn(),
+    };
+    const page = {
+      locator: jest.fn(() => ({
+        first: () => emptyLocator,
+      })),
+      getByText: jest.fn(() => ({
+        first: () => emptyLocator,
+      })),
+      getByLabel: jest.fn(() => ({
+        first: () => emptyLocator,
+      })),
+    };
+
+    (engine as any).sessions.set('session-semantic-input', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    const findInferredControlLocator = jest
+      .spyOn(engine as any, 'findInferredControlLocator')
+      .mockResolvedValue(inferredLocator);
+    jest.spyOn(engine as any, 'normalizeInputValue').mockResolvedValue('2026-04-20');
+
+    await engine.input(
+      { sessionId: 'session-semantic-input' } as any,
+      { formValues: {}, extractedValues: {} } as any,
+      {
+        ref: 'adhoc-field-2',
+        role: 'input',
+        fieldKey: 'field_2',
+        label: '开始日期',
+        text: '开始日期',
+        targetHints: [
+          { kind: 'text', value: '开始日期', label: '开始日期' },
+          { kind: 'text', value: '请假开始日期', label: '请假开始日期', description: 'semantic_field_hint' },
+        ],
+      } as any,
+      '2026-04-20',
+    );
+
+    expect(findInferredControlLocator).toHaveBeenCalledWith(
+      expect.any(Array),
+      'editable',
+      expect.arrayContaining(['field_2', '开始日期', '请假开始日期', 'semantic_field_hint']),
+    );
+    expect(inferredLocator.fill).toHaveBeenCalledWith('2026-04-20');
+  });
+
+  it('records an observed non-editable business control instead of failing ad-hoc input locator resolution', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const observedControl = {
+      count: jest.fn().mockResolvedValue(1),
+      evaluate: jest.fn()
+        .mockResolvedValueOnce({
+          tagName: 'section',
+          role: '',
+          type: '',
+          className: 'business-people-picker field-content-wrapper',
+          ariaChecked: '',
+          ariaHaspopup: '',
+          contenteditable: '',
+          disabled: false,
+          readonly: true,
+          visible: true,
+          componentType: 'people_picker',
+        })
+        .mockResolvedValueOnce('System User'),
+      fill: jest.fn().mockRejectedValue(new Error('should not fill non-editable business controls')),
+    };
+    const emptyLocator = {
+      count: jest.fn().mockResolvedValue(0),
+    };
+    const page = {
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === '#business-picker' ? observedControl : emptyLocator,
+      })),
+      getByText: jest.fn(() => ({
+        first: () => emptyLocator,
+      })),
+      getByLabel: jest.fn(() => ({
+        first: () => emptyLocator,
+      })),
+      evaluate: jest.fn((_fn: any, arg: any) => {
+        if (arg?.executionInput?.hints) {
+          return Promise.resolve('#business-picker');
+        }
+        if (arg?.currentIntent === 'editable') {
+          return Promise.resolve(null);
+        }
+        if (Array.isArray(arg?.hints)) {
+          return Promise.resolve('#business-picker');
+        }
+        return Promise.resolve(null);
+      }),
+    };
+    const tab = {
+      formValues: {},
+      extractedValues: {},
+    };
+
+    (engine as any).sessions.set('session-observed-business-control', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    const outcome = await engine.input(
+      { sessionId: 'session-observed-business-control' } as any,
+      tab as any,
+      {
+        ref: 'adhoc-field',
+        role: 'input',
+        fieldKey: 'field_1',
+        text: '申请人',
+        targetHints: [{ kind: 'text', value: '申请人' }],
+      } as any,
+      '张三',
+    );
+
+    expect(outcome.state).toBe('system_derived');
+    expect(observedControl.fill).not.toHaveBeenCalled();
+    expect((tab.extractedValues as any).fieldOutcomes.field_1.state).toBe('system_derived');
+  });
+
+  it('falls back to an observed selectable business control when ad-hoc select locator resolution fails', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const observedToggle = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest.fn()
+        .mockResolvedValueOnce({
+          tagName: 'div',
+          role: 'radio',
+          type: '',
+          className: 'field-content-wrapper radio-group',
+          ariaChecked: '',
+          ariaHaspopup: '',
+          contenteditable: '',
+          disabled: false,
+          readonly: false,
+          visible: true,
+          componentType: 'radio_group',
+        })
+        .mockResolvedValueOnce({
+          signature: 'before',
+          confident: false,
+          enabled: false,
+        })
+        .mockResolvedValueOnce({
+          signature: 'after',
+          confident: true,
+          enabled: false,
+        }),
+    };
+    const emptyLocator = {
+      count: jest.fn().mockResolvedValue(0),
+      first: jest.fn().mockReturnThis(),
+      nth: jest.fn().mockReturnThis(),
+      locator: jest.fn().mockReturnThis(),
+      evaluate: jest.fn().mockResolvedValue(''),
+    };
+    const page = {
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === '#business-toggle' ? observedToggle : emptyLocator,
+      })),
+      getByText: jest.fn(() => ({
+        first: () => emptyLocator,
+      })),
+      getByLabel: jest.fn(() => ({
+        first: () => emptyLocator,
+      })),
+      evaluate: jest.fn((_fn: any, arg: any) => {
+        if (arg?.executionInput?.hints) {
+          return Promise.resolve('#business-toggle');
+        }
+        if (arg?.currentIntent === 'toggle') {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve(null);
+      }),
+    };
+
+    (engine as any).sessions.set('session-observed-select-control', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    const tab = {
+      formValues: {},
+      extractedValues: {},
+    } as any;
+
+    const outcome = await engine.select(
+      { sessionId: 'session-observed-select-control' } as any,
+      tab,
+      {
+        ref: 'adhoc-field-6',
+        role: 'radio',
+        fieldKey: 'field_6',
+        text: '是否匿名',
+        targetHints: [{ kind: 'text', value: '是否匿名' }],
+      } as any,
+      '否',
+    );
+
+    expect(page.locator).toHaveBeenCalledWith('#business-toggle');
+    expect(outcome.state).toBe('choice_selected');
+    expect((tab.extractedValues as any).fieldOutcomes.field_6.state).toBe('choice_selected');
   });
 
   it('rejects hidden or readonly inferred controls for editable intents', async () => {
@@ -316,6 +658,225 @@ describe('PlaywrightBrowserEngineAdapter', () => {
     expect(inferredLocator.selectOption).toHaveBeenCalledWith('线上办理');
   });
 
+  it('does not infer an entity picker when an adjacent select-like control matches the same field row', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+
+    const createElement = (
+      tagName: string,
+      options: {
+        id?: string;
+        textContent?: string;
+        className?: string;
+        attributes?: Record<string, string>;
+        left?: number;
+        top?: number;
+        width?: number;
+        height?: number;
+      } = {},
+    ) => {
+      const element: any = {
+        nodeType: 1,
+        tagName: tagName.toUpperCase(),
+        id: options.id || '',
+        textContent: options.textContent || '',
+        className: options.className || '',
+        parentElement: null,
+        previousElementSibling: null,
+        nextElementSibling: null,
+        children: [] as any[],
+        matches(selector: string) {
+          return selector.split(',').some((item) => {
+            const candidate = item.trim();
+            if (!candidate) {
+              return false;
+            }
+            if (/^[a-z]+$/i.test(candidate)) {
+              return tagName.toLowerCase() === candidate.toLowerCase();
+            }
+            if (candidate.startsWith('.')) {
+              const className = candidate.slice(1);
+              return String(this.className || '').split(/\s+/g).includes(className);
+            }
+            if (candidate.startsWith('[class*="') || candidate.startsWith("[class*='")) {
+              const fragment = candidate.match(/\[class\*=["']([^"']+)["']\]/)?.[1] || '';
+              return Boolean(fragment) && String(this.className || '').includes(fragment);
+            }
+            if (candidate.startsWith('[role="') || candidate.startsWith("[role='")) {
+              const role = candidate.match(/\[role=["']([^"']+)["']\]/)?.[1] || '';
+              return this.getAttribute('role') === role;
+            }
+            if (candidate === '[aria-haspopup="listbox"]') {
+              return this.getAttribute('aria-haspopup') === 'listbox';
+            }
+            if (candidate === '[aria-checked]') {
+              return Boolean(this.getAttribute('aria-checked'));
+            }
+            if (candidate.startsWith('input')) {
+              return tagName.toLowerCase() === 'input';
+            }
+            return false;
+          });
+        },
+        getAttribute(name: string) {
+          if (name === 'id') return this.id || null;
+          if (name === 'class') return this.className || null;
+          return options.attributes?.[name] ?? null;
+        },
+        hasAttribute(name: string) {
+          return this.getAttribute(name) !== null;
+        },
+        getBoundingClientRect() {
+          const left = options.left ?? 0;
+          const top = options.top ?? 0;
+          return {
+            left,
+            top,
+            width: options.width ?? 100,
+            height: options.height ?? 30,
+            x: left,
+            y: top,
+          };
+        },
+        closest(selector: string) {
+          let current: any = this;
+          while (current) {
+            if (current.matches?.(selector)) {
+              return current;
+            }
+            current = current.parentElement;
+          }
+          return null;
+        },
+        contains(target: any) {
+          let current = target;
+          while (current) {
+            if (current === this) {
+              return true;
+            }
+            current = current.parentElement;
+          }
+          return false;
+        },
+        querySelector(selector: string) {
+          return this.querySelectorAll(selector)[0] || null;
+        },
+        querySelectorAll(selector: string) {
+          const results: any[] = [];
+          const visit = (node: any) => {
+            for (const child of node.children || []) {
+              if (child.matches?.(selector)) {
+                results.push(child);
+              }
+              visit(child);
+            }
+          };
+          visit(this);
+          return results;
+        },
+      };
+
+      Object.defineProperty(element, 'classList', {
+        get() {
+          return String(element.className || '')
+            .split(/\s+/g)
+            .map((token) => token.trim())
+            .filter(Boolean);
+        },
+      });
+
+      return element;
+    };
+
+    const appendChild = (parent: any, child: any) => {
+      const previous = parent.children[parent.children.length - 1] || null;
+      child.parentElement = parent;
+      child.previousElementSibling = previous;
+      if (previous) {
+        previous.nextElementSibling = child;
+      }
+      parent.children.push(child);
+    };
+
+    const table = createElement('table', { left: 0, top: 0, width: 720, height: 120 });
+    const row = createElement('tr', { left: 0, top: 0, width: 720, height: 40 });
+    const unrelatedLabelCell = createElement('td', { textContent: '对象字段', left: 20, top: 0 });
+    const unrelatedValueCell = createElement('td', { left: 140, top: 0 });
+    const targetLabelCell = createElement('td', { textContent: '办理类别', left: 300, top: 0 });
+    const targetValueCell = createElement('td', { left: 430, top: 0 });
+    const entityPicker = createElement('div', {
+      id: 'entity-picker',
+      className: 'person-select-picker',
+      left: 150,
+      top: 0,
+    });
+    const targetSelect = createElement('div', {
+      id: 'target-select',
+      className: 'generic-select-trigger',
+      left: 440,
+      top: 0,
+    });
+
+    appendChild(table, row);
+    appendChild(row, unrelatedLabelCell);
+    appendChild(row, unrelatedValueCell);
+    appendChild(row, targetLabelCell);
+    appendChild(row, targetValueCell);
+    appendChild(unrelatedValueCell, entityPicker);
+    appendChild(targetValueCell, targetSelect);
+
+    const allNodes = [
+      table,
+      row,
+      unrelatedLabelCell,
+      unrelatedValueCell,
+      targetLabelCell,
+      targetValueCell,
+      entityPicker,
+      targetSelect,
+    ];
+    const scope = {
+      evaluate: jest.fn(async (fn: any, arg: any) => {
+        const previousWindow = (global as any).window;
+        const previousDocument = (global as any).document;
+
+        (global as any).window = {
+          getComputedStyle: () => ({
+            display: 'block',
+            visibility: 'visible',
+            opacity: '1',
+          }),
+        };
+        (global as any).document = {
+          querySelectorAll(selector: string) {
+            return allNodes.filter((node) => node.matches?.(selector));
+          },
+        };
+
+        try {
+          return fn(arg);
+        } finally {
+          (global as any).window = previousWindow;
+          (global as any).document = previousDocument;
+        }
+      }),
+      locator: jest.fn((selector: string) => ({
+        first: () => ({
+          count: jest.fn().mockResolvedValue(selector === '#target-select' ? 1 : 0),
+        }),
+      })),
+    };
+
+    const selector = await (engine as any).findInferredControlLocator(
+      [{ scope, description: 'page' }],
+      'selectable',
+      ['办理类别'],
+    );
+
+    expect(scope.locator).toHaveBeenCalledWith('#target-select');
+    expect(scope.locator).not.toHaveBeenCalledWith('#entity-picker');
+    expect(selector).toBeTruthy();
+  });
+
   it('toggles checkbox-like controls when select steps resolve to a checkbox target', async () => {
     const engine = new PlaywrightBrowserEngineAdapter();
     const checkboxLocator = {
@@ -374,6 +935,512 @@ describe('PlaywrightBrowserEngineAdapter', () => {
 
     expect(checkboxLocator.check).toHaveBeenCalled();
     expect(checkboxLocator.uncheck).not.toHaveBeenCalled();
+  });
+
+  it('clicks and selects options for custom select containers instead of using native selectOption', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const customSelectSelector = '#custom-select';
+    const optionSelector = '#custom-option-a';
+    const customSelectLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      selectOption: jest.fn().mockRejectedValue(new Error('should not use native selectOption on custom controls')),
+      evaluate: jest.fn((_fn: any, arg?: any) => {
+        if (Array.isArray(arg)) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve({
+          tagName: 'div',
+          role: '',
+          type: '',
+          className: 'common_selectbox_wrap custom-picker',
+          ariaChecked: '',
+          ariaHaspopup: '',
+          contenteditable: '',
+          disabled: false,
+          readonly: false,
+          visible: true,
+          componentType: '',
+        });
+      }),
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === 'select'
+          ? {
+              count: jest.fn().mockResolvedValue(0),
+            }
+          : {
+              count: jest.fn().mockResolvedValue(0),
+            },
+      })),
+    };
+    const optionLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest
+        .fn()
+        .mockResolvedValueOnce({
+          tagName: 'div',
+          role: 'option',
+          ariaChecked: '',
+        })
+        .mockResolvedValueOnce({
+          signature: 'before',
+          confident: false,
+          enabled: false,
+        })
+        .mockResolvedValueOnce({
+          signature: 'after',
+          confident: true,
+          enabled: true,
+        }),
+    };
+    let anchoredAttemptCount = 0;
+    const page = {
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === customSelectSelector
+          ? customSelectLocator
+          : selector === optionSelector
+            ? optionLocator
+            : {
+                count: jest.fn().mockResolvedValue(0),
+              },
+      })),
+      evaluate: jest.fn((_fn: any, arg: any) => {
+        if (Array.isArray(arg?.anchors) && Array.isArray(arg?.values)) {
+          anchoredAttemptCount += 1;
+          return Promise.resolve(anchoredAttemptCount === 1 ? null : [optionSelector]);
+        }
+        if (Array.isArray(arg?.values)) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve(null);
+      }),
+    };
+
+    (engine as any).sessions.set('session-custom-select', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    await engine.select(
+      { sessionId: 'session-custom-select' } as any,
+      { formValues: {} } as any,
+      {
+        ref: 'custom-select',
+        role: 'select',
+        label: '办理方式',
+        selector: customSelectSelector,
+      } as any,
+      '线上办理',
+    );
+
+    expect(customSelectLocator.click).toHaveBeenCalled();
+    expect(optionLocator.click).toHaveBeenCalled();
+    expect(customSelectLocator.selectOption).not.toHaveBeenCalled();
+  });
+
+  it('uses generic visible option fallback for non-native selectable fields without select-like classes', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const fieldSelector = '#field-choice';
+    const optionSelector = '#choice-option';
+    const fieldLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      selectOption: jest.fn().mockRejectedValue(new Error('should not use native selectOption on non-native selectable fields')),
+      evaluate: jest.fn((_fn: any, arg?: any) => {
+        if (Array.isArray(arg)) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve({
+          tagName: 'div',
+          role: '',
+          type: '',
+          className: 'field-content-wrapper',
+          ariaChecked: '',
+          ariaHaspopup: 'listbox',
+          contenteditable: '',
+          disabled: false,
+          readonly: false,
+          visible: true,
+          componentType: '',
+        });
+      }),
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === 'select'
+          ? {
+              count: jest.fn().mockResolvedValue(0),
+            }
+          : {
+              count: jest.fn().mockResolvedValue(0),
+            },
+      })),
+    };
+    const optionLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'label',
+        role: 'radio',
+        ariaChecked: 'false',
+      }),
+      check: jest.fn().mockRejectedValue(new Error('not a native radio')),
+      uncheck: jest.fn().mockRejectedValue(new Error('not a native radio')),
+      isChecked: jest.fn().mockRejectedValue(new Error('not a native radio')),
+    };
+    const page = {
+      waitForTimeout: jest.fn().mockResolvedValue(undefined),
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === fieldSelector
+          ? fieldLocator
+          : selector === optionSelector
+            ? optionLocator
+            : {
+                count: jest.fn().mockResolvedValue(0),
+              },
+      })),
+      evaluate: jest.fn((_fn: any, arg: any) => {
+        if (Array.isArray(arg?.anchors) && Array.isArray(arg?.values)) {
+          return Promise.resolve(null);
+        }
+        if (arg?.candidateMode === 'visible_choice' && Array.isArray(arg?.values)) {
+          return Promise.resolve([optionSelector]);
+        }
+        if (Array.isArray(arg?.values)) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve(null);
+      }),
+    };
+
+    (engine as any).sessions.set('session-generic-visible-option', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    await engine.select(
+      { sessionId: 'session-generic-visible-option' } as any,
+      { formValues: {} } as any,
+      {
+        ref: 'generic-selectable-field',
+        role: 'select',
+        selector: fieldSelector,
+        label: '选择字段',
+      } as any,
+      '目标选项',
+    );
+
+    expect(fieldLocator.click).toHaveBeenCalled();
+    expect(page.waitForTimeout).toHaveBeenCalledWith(750);
+    expect(optionLocator.click).toHaveBeenCalled();
+    expect(fieldLocator.selectOption).not.toHaveBeenCalled();
+  });
+
+  it('sets a hidden native select through DOM when selectOption cannot complete on a non-visible control', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const containerLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'div',
+        role: '',
+        type: '',
+        className: 'common_selectbox_wrap common_txtbox_wrap comp_select_ctl',
+        ariaChecked: '',
+        ariaHaspopup: '',
+        contenteditable: '',
+        disabled: false,
+        readonly: false,
+        visible: true,
+        componentType: '',
+      }),
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === 'select' ? selectLocator : {
+          count: jest.fn().mockResolvedValue(0),
+        },
+      })),
+    };
+    const selectLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      selectOption: jest.fn().mockRejectedValue(new Error('element is not visible')),
+      evaluate: jest
+        .fn()
+        .mockResolvedValueOnce({
+          tagName: 'select',
+          role: '',
+          type: '',
+          className: 'comp comp_select',
+          ariaChecked: '',
+          ariaHaspopup: '',
+          contenteditable: '',
+          disabled: false,
+          readonly: false,
+          visible: false,
+          componentType: 'CtpUiComSelect',
+        })
+        .mockResolvedValueOnce([
+          { value: '', label: '请选择', text: '请选择' },
+          { value: 'important', label: '重要', text: '重要' },
+        ])
+        .mockResolvedValueOnce(true),
+    };
+    const page = {
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === '#importantLevel_wrap'
+          ? containerLocator
+          : selector === '#importantLevel_select'
+            ? selectLocator
+            : {
+                count: jest.fn().mockResolvedValue(0),
+              },
+      })),
+      getByText: jest.fn(() => ({
+        first: () => ({
+          count: jest.fn().mockResolvedValue(0),
+        }),
+      })),
+      getByLabel: jest.fn(() => ({
+        first: () => ({
+          count: jest.fn().mockResolvedValue(0),
+        }),
+      })),
+      evaluate: jest.fn().mockResolvedValue(null),
+    };
+
+    (engine as any).sessions.set('session-hidden-native-select', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    await engine.select(
+      { sessionId: 'session-hidden-native-select' } as any,
+      { formValues: {} } as any,
+      {
+        ref: 'important-level',
+        role: 'select',
+        selector: '#importantLevel_wrap',
+        label: '重要程度',
+      } as any,
+      '重要',
+    );
+
+    expect(selectLocator.selectOption).not.toHaveBeenCalled();
+    expect(selectLocator.evaluate).toHaveBeenCalledTimes(3);
+    expect(containerLocator.locator).toHaveBeenCalledWith('select');
+  });
+
+  it('falls back to visible custom options when a hidden backing select has no matching option', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const containerSelector = '#custom-with-hidden-select';
+    const optionSelector = '#visible-option';
+    const hiddenSelectLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      selectOption: jest.fn().mockRejectedValue(new Error('should not wait on hidden select visibility')),
+      evaluate: jest
+        .fn()
+        .mockResolvedValueOnce({
+          tagName: 'select',
+          role: '',
+          type: '',
+          className: 'native-backing-select',
+          ariaChecked: '',
+          ariaHaspopup: '',
+          contenteditable: '',
+          disabled: false,
+          readonly: false,
+          visible: false,
+          componentType: '',
+        })
+        .mockResolvedValueOnce([
+          { value: 'one', label: '选项一', text: '选项一' },
+        ])
+        .mockResolvedValueOnce(false),
+    };
+    const containerLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest.fn((_fn: any, arg?: any) => {
+        if (Array.isArray(arg)) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve({
+          tagName: 'div',
+          role: '',
+          type: '',
+          className: 'common_selectbox_wrap custom-picker',
+          ariaChecked: '',
+          ariaHaspopup: '',
+          contenteditable: '',
+          disabled: false,
+          readonly: false,
+          visible: true,
+          componentType: '',
+        });
+      }),
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === 'select'
+          ? hiddenSelectLocator
+          : {
+              count: jest.fn().mockResolvedValue(0),
+            },
+      })),
+    };
+    const optionLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest
+        .fn()
+        .mockResolvedValueOnce({
+          tagName: 'div',
+          role: 'option',
+          ariaChecked: '',
+        })
+        .mockResolvedValueOnce({
+          signature: 'before',
+          confident: false,
+          enabled: false,
+        })
+        .mockResolvedValueOnce({
+          signature: 'after',
+          confident: true,
+          enabled: true,
+        }),
+    };
+    let anchorAttemptCount = 0;
+    const page = {
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === containerSelector
+          ? containerLocator
+          : selector === optionSelector
+            ? optionLocator
+            : {
+                count: jest.fn().mockResolvedValue(0),
+              },
+      })),
+      evaluate: jest.fn((_fn: any, arg: any) => {
+        if (Array.isArray(arg?.anchors) && Array.isArray(arg?.values)) {
+          anchorAttemptCount += 1;
+          return Promise.resolve(anchorAttemptCount === 1 ? null : [optionSelector]);
+        }
+        if (Array.isArray(arg?.values)) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve(null);
+      }),
+    };
+
+    (engine as any).sessions.set('session-hidden-select-click-fallback', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    await engine.select(
+      { sessionId: 'session-hidden-select-click-fallback' } as any,
+      { formValues: {} } as any,
+      {
+        ref: 'custom-select-with-hidden',
+        role: 'select',
+        selector: containerSelector,
+        label: '选择字段',
+      } as any,
+      '目标选项',
+    );
+
+    expect(containerLocator.click).toHaveBeenCalled();
+    expect(optionLocator.click).toHaveBeenCalled();
+    expect(hiddenSelectLocator.selectOption).not.toHaveBeenCalled();
+  });
+
+  it('clicks visible global overlay options after opening a custom selectable control', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const containerSelector = '#custom-select-overlay';
+    const optionSelector = '#overlay-option';
+    const containerLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest.fn((_fn: any, arg?: any) => {
+        if (Array.isArray(arg)) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve({
+          tagName: 'div',
+          role: '',
+          type: '',
+          className: 'custom-select-trigger',
+          ariaChecked: '',
+          ariaHaspopup: 'listbox',
+          contenteditable: '',
+          disabled: false,
+          readonly: false,
+          visible: true,
+          componentType: '',
+        });
+      }),
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === 'select'
+          ? {
+              count: jest.fn().mockResolvedValue(0),
+            }
+          : {
+              count: jest.fn().mockResolvedValue(0),
+            },
+      })),
+    };
+    const optionLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'li',
+        role: 'option',
+        ariaChecked: '',
+      }),
+    };
+    const page = {
+      waitForTimeout: jest.fn().mockResolvedValue(undefined),
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === containerSelector
+          ? containerLocator
+          : selector === optionSelector
+            ? optionLocator
+            : {
+                count: jest.fn().mockResolvedValue(0),
+              },
+      })),
+      evaluate: jest.fn((_fn: any, arg: any) => {
+        if (Array.isArray(arg?.anchors) && Array.isArray(arg?.values)) {
+          return Promise.resolve(null);
+        }
+        if (arg?.candidateMode === 'visible_choice' && Array.isArray(arg?.values)) {
+          return Promise.resolve([optionSelector]);
+        }
+        return Promise.resolve(null);
+      }),
+    };
+
+    (engine as any).sessions.set('session-custom-select-overlay', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    await engine.select(
+      { sessionId: 'session-custom-select-overlay' } as any,
+      { formValues: {} } as any,
+      {
+        ref: 'custom-select-overlay',
+        role: 'select',
+        selector: containerSelector,
+        label: '选择字段',
+      } as any,
+      '目标选项',
+    );
+
+    expect(containerLocator.click).toHaveBeenCalled();
+    expect(page.waitForTimeout).toHaveBeenCalledWith(750);
+    expect(optionLocator.click).toHaveBeenCalled();
   });
 
   it('selects grouped checkbox options near an anchored label before falling back to native select logic', async () => {
@@ -1103,9 +2170,26 @@ describe('PlaywrightBrowserEngineAdapter', () => {
 
   it('falls back to the only file input across frames for upload steps', async () => {
     const engine = new PlaywrightBrowserEngineAdapter();
+    const uploadNode: any = {
+      nodeType: 1,
+      tagName: 'INPUT',
+      type: 'file',
+      name: 'field_2',
+      id: 'field_2',
+      getAttribute: (attr: string) => {
+        if (attr === 'type') return 'file';
+        if (attr === 'name') return 'field_2';
+        if (attr === 'id') return 'field_2';
+        return '';
+      },
+      parentElement: { textContent: '用印附件 上传' },
+      closest: () => ({ textContent: '用印附件 上传' }),
+      previousElementSibling: { textContent: '用印附件' },
+      nextElementSibling: { textContent: '' },
+    };
     const uploadLocator = {
       setInputFiles: jest.fn().mockResolvedValue(undefined),
-      evaluate: jest.fn().mockResolvedValue(''),
+      evaluate: jest.fn((fn: any) => Promise.resolve(fn(uploadNode))),
     };
     const emptyLocator = {
       count: jest.fn().mockResolvedValue(0),
@@ -1175,9 +2259,26 @@ describe('PlaywrightBrowserEngineAdapter', () => {
 
   it('accepts attachment payloads with content buffers for upload steps', async () => {
     const engine = new PlaywrightBrowserEngineAdapter();
+    const uploadNode: any = {
+      nodeType: 1,
+      tagName: 'INPUT',
+      type: 'file',
+      name: 'field_2',
+      id: 'field_2',
+      getAttribute: (attr: string) => {
+        if (attr === 'type') return 'file';
+        if (attr === 'name') return 'field_2';
+        if (attr === 'id') return 'field_2';
+        return '';
+      },
+      parentElement: { textContent: '用印附件 上传' },
+      closest: () => ({ textContent: '用印附件 上传' }),
+      previousElementSibling: { textContent: '用印附件' },
+      nextElementSibling: { textContent: '' },
+    };
     const uploadLocator = {
       setInputFiles: jest.fn().mockResolvedValue(undefined),
-      evaluate: jest.fn().mockResolvedValue(''),
+      evaluate: jest.fn((fn: any) => Promise.resolve(fn(uploadNode))),
     };
     const emptyLocator = {
       count: jest.fn().mockResolvedValue(0),
@@ -1343,6 +2444,218 @@ describe('PlaywrightBrowserEngineAdapter', () => {
 
     expect(frameUploadLocator.setInputFiles).toHaveBeenCalledWith(['/tmp/frame-upload.pdf']);
     expect(mainUploadLocator.setInputFiles).not.toHaveBeenCalled();
+  });
+
+  it('uploads through a triggered dialog frame when the field only exposes an attachment picker', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const triggerLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest.fn()
+        .mockResolvedValueOnce({
+          actualFieldKey: 'field_3',
+          actualFieldLabel: '材料附件',
+          actualFieldId: 'field_3',
+          actualFieldName: 'field_3',
+          actualFieldSelector: '#field_3',
+          actualControlRole: 'upload',
+          actualControlType: 'div',
+          actualComponentType: 'attach_picker',
+        })
+        .mockResolvedValue('材料附件 test-upload.pdf (20B)'),
+    };
+    const dialogInputLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      setInputFiles: jest.fn().mockResolvedValue(undefined),
+      evaluate: jest.fn()
+        .mockResolvedValueOnce('')
+        .mockResolvedValueOnce({
+          actualFieldKey: undefined,
+          actualFieldLabel: undefined,
+          actualFieldId: 'file1',
+          actualFieldName: 'file1',
+          actualFieldSelector: '#file1',
+          actualControlRole: 'upload',
+          actualControlType: 'file',
+          actualComponentType: 'input:file',
+        }),
+    };
+    const confirmLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      click: jest.fn().mockResolvedValue(undefined),
+    };
+    const emptyLocator = {
+      count: jest.fn().mockResolvedValue(0),
+      first: jest.fn().mockReturnThis(),
+      nth: jest.fn().mockReturnThis(),
+      locator: jest.fn().mockReturnThis(),
+      evaluate: jest.fn().mockResolvedValue(''),
+    };
+    const formFrame = {
+      locator: jest.fn((selector: string) => {
+        if (selector === '#attachment-picker') {
+          return { first: () => triggerLocator };
+        }
+        if (selector === 'input[type="file"]') {
+          return {
+            count: jest.fn().mockResolvedValue(0),
+            first: jest.fn().mockReturnValue(emptyLocator),
+          };
+        }
+        return emptyLocator;
+      }),
+      evaluate: jest.fn((_fn?: any, arg?: any) => {
+        if (arg?.executionInput?.hints) {
+          return Promise.resolve('#attachment-picker');
+        }
+        return Promise.resolve(null);
+      }),
+      url: jest.fn(() => 'https://example.com/form-frame'),
+    };
+    const dialogFrame = {
+      locator: jest.fn((selector: string) => {
+        if (selector === 'input[type="file"]') {
+          return {
+            count: jest.fn().mockResolvedValue(1),
+            first: jest.fn().mockReturnValue(dialogInputLocator),
+          };
+        }
+        if (selector === '#confirm-upload') {
+          return { first: () => confirmLocator };
+        }
+        return emptyLocator;
+      }),
+      evaluate: jest.fn((_fn?: any, arg?: any) => {
+        if (arg?.scriptSource && String(arg.scriptSource).includes('hasUploadSemantics')) {
+          return Promise.resolve({
+            title: '上传本地文件',
+            bodyPreview: '选择您要上传的文件 添加 确定 取消',
+            hasUploadSemantics: true,
+          });
+        }
+        if (arg?.scriptSource && String(arg.scriptSource).includes('button, a, input[type="button"]')) {
+          return Promise.resolve('#confirm-upload');
+        }
+        return Promise.resolve(null);
+      }),
+      url: jest.fn(() => 'https://example.com/fileUpload.do?id=1'),
+    };
+    const mainFrame = {};
+    const page = {
+      locator: jest.fn((selector: string) => {
+        if (selector === 'input[type="file"]') {
+          return {
+            count: jest.fn().mockResolvedValue(0),
+            first: jest.fn().mockReturnValue(emptyLocator),
+          };
+        }
+        return emptyLocator;
+      }),
+      getByLabel: jest.fn(() => emptyLocator),
+      waitForTimeout: jest.fn().mockResolvedValue(undefined),
+      frames: jest.fn(() => [mainFrame, formFrame, dialogFrame]),
+      mainFrame: jest.fn(() => mainFrame),
+    };
+
+    (engine as any).sessions.set('session-upload-dialog', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    const tab = {
+      uploads: [],
+      extractedValues: {},
+    } as any;
+
+    await engine.upload(
+      { sessionId: 'session-upload-dialog' } as any,
+      tab,
+      {
+        ref: 'upload-dialog',
+        role: 'upload',
+        fieldKey: 'field_3',
+        label: '材料附件',
+        targetHints: [
+          { kind: 'text', value: '材料附件' },
+          { kind: 'url', value: 'https://example.com/form-frame', label: 'scope:frame' },
+        ],
+      } as any,
+      '/tmp/test-upload.pdf',
+    );
+
+    expect(triggerLocator.click).toHaveBeenCalled();
+    expect(dialogInputLocator.setInputFiles).toHaveBeenCalledWith(['/tmp/test-upload.pdf']);
+    expect(confirmLocator.click).toHaveBeenCalled();
+    expect((tab.extractedValues as any).fieldOutcomes.field_3.state).toBe('upload_attached');
+    expect((tab.extractedValues as any).attachmentFieldMap).toBeUndefined();
+  });
+
+  it('does not accept a unique file input as upload target when it lacks attachment semantics', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const uploadNode: any = {
+      nodeType: 1,
+      tagName: 'INPUT',
+      type: 'file',
+      name: 'field0001',
+      id: 'field0001',
+      getAttribute: (attr: string) => {
+        if (attr === 'type') return 'file';
+        if (attr === 'name') return 'field0001';
+        if (attr === 'id') return 'field0001';
+        return '';
+      },
+      parentElement: { textContent: '制单日期' },
+      closest: () => ({ textContent: '制单日期' }),
+      previousElementSibling: { textContent: '制单日期' },
+      nextElementSibling: { textContent: '' },
+    };
+    const fileLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      evaluate: jest.fn((fn: any) => Promise.resolve(fn(uploadNode))),
+      setInputFiles: jest.fn().mockResolvedValue(undefined),
+    };
+    const emptyLocator = {
+      count: jest.fn().mockResolvedValue(0),
+      first: jest.fn().mockReturnThis(),
+      nth: jest.fn().mockReturnThis(),
+      evaluate: jest.fn().mockResolvedValue(''),
+    };
+    const page = {
+      locator: jest.fn((selector: string) => {
+        if (selector === 'input[type="file"]') {
+          return {
+            count: jest.fn().mockResolvedValue(1),
+            nth: jest.fn().mockReturnValue(fileLocator),
+            first: jest.fn().mockReturnValue(fileLocator),
+          };
+        }
+        return emptyLocator;
+      }),
+      getByLabel: jest.fn(() => emptyLocator),
+      evaluate: jest.fn().mockResolvedValue([]),
+      waitForTimeout: jest.fn().mockResolvedValue(undefined),
+      frames: jest.fn(() => []),
+      mainFrame: jest.fn(() => ({})),
+    };
+
+    (engine as any).sessions.set('session-upload-guard', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    await expect(engine.upload(
+      { sessionId: 'session-upload-guard' } as any,
+      { uploads: [], extractedValues: {} } as any,
+      {
+        ref: 'upload-guard',
+        role: 'upload',
+        fieldKey: 'field_2',
+        label: '用印附件',
+      } as any,
+      '/tmp/guard.pdf',
+    )).rejects.toThrow(/Unable to resolve upload locator/);
   });
 
   it('merges accessible child-frame captures into the page snapshot', async () => {

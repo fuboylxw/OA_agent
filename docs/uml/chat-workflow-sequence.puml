@@ -1,0 +1,62 @@
+@startuml
+title 对话办理功能时序图
+
+actor 普通用户 as User
+participant "Web前端" as Web
+participant "AssistantController" as Controller
+participant "RequestAuthService" as Auth
+participant "AssistantService" as AssistantService
+participant "IntentAgent" as IntentAgent
+participant "FlowAgent" as FlowAgent
+participant "FormAgent" as FormAgent
+participant "ProcessLibraryService" as ProcessLibraryService
+database "Prisma(ChatSession/Message/Draft)" as Prisma
+participant "AuthBindingService" as AuthBindingService
+
+User -> Web : 发送办理消息
+Web -> Controller : POST /assistant/chat
+Controller -> Auth : resolveUser(req)
+Auth --> Controller : tenantId + userId
+Controller -> AssistantService : chat(input)
+AssistantService -> Prisma : getOrCreateSession()
+Prisma --> AssistantService : session
+AssistantService -> Prisma : create user chatMessage
+
+alt 存在进行中的流程上下文
+  AssistantService -> AssistantService : extractProcessContext(session)
+  alt AUTH_REQUIRED
+    AssistantService -> AuthBindingService : hasUsableBinding()
+    AuthBindingService --> AssistantService : authorized?/challenge
+    AssistantService --> Controller : authChallenge
+  else PARAMETER_COLLECTION / REWORK_REQUIRED
+    AssistantService -> FormAgent : extractFields / extractModifications
+    FormAgent --> AssistantService : formData / missingFields
+    AssistantService -> AssistantService : continueParameterCollection()
+    alt 字段已齐全
+      AssistantService -> Prisma : create ProcessDraft(status=ready)
+      AssistantService --> Controller : 待确认响应
+    else 仍缺字段
+      AssistantService --> Controller : 继续补充响应
+    end
+  else PENDING_CONFIRMATION
+    AssistantService -> AssistantService : handleConfirmation()
+    AssistantService --> Controller : 确认/修改/取消响应
+  end
+else 新流程
+  AssistantService -> IntentAgent : detectIntent(message)
+  IntentAgent --> AssistantService : intent
+  AssistantService -> ProcessLibraryService : list(tenantId,...)
+  ProcessLibraryService --> AssistantService : candidateFlows
+  AssistantService -> FlowAgent : matchFlow(intent, message, candidates)
+  FlowAgent --> AssistantService : matchedFlow
+  AssistantService -> FormAgent : extractFields(message, schema)
+  FormAgent --> AssistantService : formData / missingFields
+  AssistantService --> Controller : 初始办理响应
+end
+
+Controller -> AssistantService : enrichChatResponse()
+AssistantService -> Prisma : save assistant chatMessage
+AssistantService --> Controller : ChatResponse
+Controller --> Web : 对话卡片/按钮/缺失字段
+
+@enduml

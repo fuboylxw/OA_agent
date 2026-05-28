@@ -1,0 +1,72 @@
+@startuml
+title UniFlow 智能流程办理系统总用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 80
+skinparam nodesep 55
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "普通用户" as User
+actor "流程管理员" as FlowManager
+actor "系统管理员" as Admin
+actor "统一认证平台" as OAuthProvider
+actor "外部系统" as ExternalSystem
+
+FlowManager --|> User
+Admin --|> FlowManager
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "用户认证" as UC_Auth
+  usecase "智能办事\n对话" as UC_Chat
+  usecase "发起与办理\n申请" as UC_Submission
+  usecase "查看申请\n进度" as UC_Status
+  usecase "管理流程库" as UC_ProcessLibrary
+  usecase "初始化\n外部系统" as UC_Bootstrap
+  usecase "管理连接器" as UC_Connector
+  usecase "外部系统\n集成同步" as UC_Integration
+
+  UC_Auth -[hidden]-> UC_Chat
+  UC_Chat -[hidden]-> UC_Submission
+  UC_Submission -[hidden]-> UC_Status
+  UC_ProcessLibrary -[hidden]-> UC_Bootstrap
+  UC_Bootstrap -[hidden]-> UC_Connector
+  UC_Connector -[hidden]-> UC_Integration
+  UC_Auth -[hidden]down-> UC_ProcessLibrary
+  UC_Chat -[hidden]down-> UC_Bootstrap
+  UC_Submission -[hidden]down-> UC_Connector
+  UC_Status -[hidden]down-> UC_Integration
+}
+
+User --> UC_Auth
+User --> UC_Chat
+User --> UC_Submission
+User --> UC_Status
+
+FlowManager --> UC_ProcessLibrary
+
+Admin --> UC_Bootstrap
+Admin --> UC_Connector
+Admin --> UC_Integration
+
+OAuthProvider --> UC_Auth
+
+ExternalSystem --> UC_Integration
+UC_Submission --> UC_Integration
+UC_Status --> UC_Integration
+UC_Bootstrap --> UC_Integration
+UC_Connector --> UC_Integration
+
+@enduml

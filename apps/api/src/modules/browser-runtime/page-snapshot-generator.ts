@@ -1,14 +1,16 @@
 import { randomUUID } from 'crypto';
-import type {
-  BrowserPageSnapshot,
-  BrowserSnapshotElement,
-  BrowserSnapshotElementRole,
-  BrowserSnapshotForm,
-  BrowserSnapshotFormField,
-  BrowserSnapshotRegion,
-  PageActionDefinition,
-  PageFieldBinding,
-  PageStepDefinition,
+import {
+  collectExecutablePageFieldKeys,
+  isRuntimeCandidateOnlyPageField,
+  type BrowserPageSnapshot,
+  type BrowserSnapshotElement,
+  type BrowserSnapshotElementRole,
+  type BrowserSnapshotForm,
+  type BrowserSnapshotFormField,
+  type BrowserSnapshotRegion,
+  type PageActionDefinition,
+  type PageFieldBinding,
+  type PageStepDefinition,
 } from '@uniflow/shared-types';
 import { BrowserSecurityPolicy } from './browser-security-policy';
 import { ElementRefCache } from './element-ref-cache';
@@ -75,9 +77,13 @@ export class PageSnapshotGenerator {
   private buildInteractiveElements(tab: BrowserTabRecord, mainRegionId: string, statusRegionId: string) {
     const merged = new Map<string, BrowserSnapshotElement>();
     const actionDefinition = this.getActionDefinition(tab);
+    const executableFieldKeys = collectExecutablePageFieldKeys(tab.flow as unknown as Record<string, any>);
 
     for (const field of tab.flow.fields || []) {
       const step = actionDefinition?.steps.find((candidate) => candidate.fieldKey === field.key);
+      if (!step && isRuntimeCandidateOnlyPageField(field, executableFieldKeys)) {
+        continue;
+      }
       this.registerElement(
         merged,
         this.buildFieldElement(field, step, mainRegionId, tab),

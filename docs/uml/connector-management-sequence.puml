@@ -1,0 +1,50 @@
+@startuml
+title 连接器管理功能时序图
+
+actor 系统管理员 as Admin
+participant "Web前端" as Web
+participant "ConnectorController" as Controller
+participant "RequestAuthService" as Auth
+participant "ConnectorService" as Service
+database "Prisma" as Prisma
+participant "AdapterRuntimeService" as AdapterRuntime
+participant "适配器" as Adapter
+
+Admin -> Web : 进入连接器管理
+Web -> Controller : GET /connectors
+Controller -> Auth : resolveTenant(req)
+Auth --> Controller : tenantId + roles
+Controller -> Service : list(tenantId)
+Service -> Prisma : findMany(connectors + capability + processTemplates)
+Prisma --> Service : connectors
+Service --> Controller : connectorList
+Controller --> Web : 列表数据
+
+Admin -> Web : 修改连接器配置
+Web -> Controller : PUT /connectors/{id}
+Controller -> Auth : resolveTenant(req)
+Auth --> Controller : tenantId + roles
+Controller -> Service : update(id, tenantId, dto)
+Service -> Prisma : findFirst(connector)
+Prisma --> Service : existing
+Service -> Prisma : update connector
+Service -> Prisma : upsert/delete secretRef
+Service -> Prisma : upsert capability
+Prisma --> Service : updated
+Service --> Controller : connector
+Controller --> Web : 更新成功
+
+Admin -> Web : 执行健康检查
+Web -> Controller : POST /connectors/{id}/health-check
+Controller -> Service : healthCheck(id, tenantId)
+Service -> Prisma : get connector
+Prisma --> Service : connector
+Service -> AdapterRuntime : createAdapterForConnector(id, [])
+AdapterRuntime --> Service : adapter
+Service -> Adapter : healthCheck()
+Adapter --> Service : result
+Service -> Prisma : update lastHealthCheck
+Service --> Controller : result
+Controller --> Web : 健康检查结果
+
+@enduml

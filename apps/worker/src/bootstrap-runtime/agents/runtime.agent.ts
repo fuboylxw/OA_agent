@@ -1,8 +1,17 @@
 import { Injectable } from '@nestjs/common';
 import {
+  buildNetworkFieldExecutionContractsFromRuntimeContracts,
   buildRuntimeFieldContractsFromPreflight,
+  expandRuntimeFieldIdentityAliases,
   extractPreflightValuesFromExecutionPayload,
+  inferLearnedQueryRuntimeFromStatusResult,
   normalizeRuntimeFieldContract,
+  runtimeFieldIdentitiesMatch,
+} from '@uniflow/shared-types';
+import type {
+  RuntimeFieldContract,
+  RuntimeFieldInteractionProtocol,
+  RuntimeFieldReadbackProtocol,
 } from '@uniflow/shared-types';
 import type {
   BootstrapFlowModelArtifact,
@@ -35,7 +44,18 @@ export class RuntimeAgent {
       query?: unknown;
       runtimeFieldContracts?: BootstrapRuntimeFieldContractArtifact[];
       declaredFieldCoverage?: Array<Record<string, any>>;
+      fieldProbeResults?: Array<Record<string, any>>;
+      fieldProbeSummary?: Record<string, any>;
       businessRecordEvidence?: Record<string, any>;
+      probeAttempts?: Array<Record<string, any>>;
+      probeSummary?: {
+        totalAttempts: number;
+        submitAttempts: number;
+        fieldProbeAttempts: number;
+        statusQueryAttempts: number;
+        llmAssistUsed: boolean;
+        confirmedBy?: 'declared_query_status' | 'dynamic_query_status' | 'field_probe' | null;
+      };
       endpointChecks?: Array<{
         category?: string;
         status?: string;
@@ -58,6 +78,12 @@ export class RuntimeAgent {
         && (endpoint.status === 'passed' || endpoint.usable === true),
       ) || Boolean(result.query);
       const runtimeVerificationStrategy = flowModel?.runtimeModel?.resultVerificationStrategy || 'unknown';
+      const learnedQueryRuntime = this.hasBusinessRecordEvidence(result.businessRecordEvidence, result.submit)
+        ? inferLearnedQueryRuntimeFromStatusResult({
+            queryStatusResult: result.query,
+            submitResult: result.submit,
+          })
+        : null;
       const submitEvidenceAligned = submitEvidence && (
         runtimeVerificationStrategy === 'page_success_only'
         || runtimeVerificationStrategy === 'unknown'
@@ -68,8 +94,18 @@ export class RuntimeAgent {
       );
       const baseVerification = flowModel?.verificationState;
       const baseRisk = baseVerification?.publishRisk || 'medium';
-      const unfilledDeclaredFields = this.resolveUnfilledDeclaredFields(result.declaredFieldCoverage);
+      const unverifiedFieldProbeResults = this.resolveUnverifiedFieldProbeResults(result.fieldProbeResults);
+      const unfilledDeclaredFields = unverifiedFieldProbeResults.length > 0
+        ? []
+        : this.resolveUnfilledDeclaredFields(result.declaredFieldCoverage);
       const hasBusinessRecordEvidence = this.hasBusinessRecordEvidence(result.businessRecordEvidence, result.submit);
+      const conflictingDomBindingFieldCount = this.resolveConflictingDomBindingFieldKeys(
+        flowModel,
+        this.extractRuntimeFieldContracts(result),
+      ).size;
+      const networkFieldContracts = buildNetworkFieldExecutionContractsFromRuntimeContracts(
+        this.extractRuntimeFieldContracts(result),
+      );
       const fieldPatches = this.buildFieldContractPatches(flowModel, result);
       const resolvedFieldKeys = new Set(
         fieldPatches
@@ -124,8 +160,14 @@ export class RuntimeAgent {
       if (semanticOnlyFieldCount > 0) {
         blockedReasons.push(`仍有 ${semanticOnlyFieldCount} 个字段缺少真实字段契约验证`);
       }
+      if (conflictingDomBindingFieldCount > 0) {
+        blockedReasons.push(`仍有 ${conflictingDomBindingFieldCount} 个字段的 DOM 绑定不唯一，需要重新实测到稳定字段定位`);
+      }
       if (unfilledDeclaredFields.length > 0) {
         blockedReasons.push(`仍有 ${unfilledDeclaredFields.length} 个声明字段未在初始化实测中确认填写成功`);
+      }
+      if (unverifiedFieldProbeResults.length > 0) {
+        blockedReasons.push(`仍有 ${unverifiedFieldProbeResults.length} 个字段需要继续真实字段探测`);
       }
       if (observedRuntime.overall === 'passed' && blockedByCompleteness) {
         blockedReasons.push('运行期提交已通过，但初始化模型仍有高风险未解决项。');
@@ -149,8 +191,40 @@ export class RuntimeAgent {
             submitEvidence,
             queryEvidence,
             businessRecordEvidence: hasBusinessRecordEvidence,
+            probeSummary: result.probeSummary || null,
+            probeAttempts: Array.isArray(result.probeAttempts) ? result.probeAttempts : [],
+            fieldProbeSummary: result.fieldProbeSummary || null,
+            networkFieldContractCount: networkFieldContracts.length,
           },
+          ...(networkFieldContracts.length > 0
+            ? [{
+                patchType: 'network_field_contracts',
+                fields: networkFieldContracts,
+              }]
+            : []),
+          ...(this.collectRuntimeFieldProtocols(fieldPatches).length > 0
+            ? [{
+                patchType: 'field_interaction_protocols',
+                fields: this.collectRuntimeFieldProtocols(fieldPatches),
+              }]
+            : []),
+          ...(learnedQueryRuntime
+            ? [{
+                patchType: 'learned_query_runtime',
+                deliveryPath: learnedQueryRuntime.deliveryPath,
+                matchedRecordIds: learnedQueryRuntime.matchedRecordIds,
+                networkStatus: learnedQueryRuntime.networkStatus,
+              }]
+            : []),
         ],
+        ...(learnedQueryRuntime
+          ? {
+              runtimeModelPatch: {
+                statusStrategy: 'network_status',
+                learnedQueryRuntime,
+              },
+            }
+          : {}),
         verificationUpdates: {
           submitReliabilityScore: nextSubmitReliability,
           businessTruthScore: nextBusinessTruth,
@@ -179,9 +253,15 @@ export class RuntimeAgent {
           queryEvidence
             ? '已获取状态/结果查询证据'
             : '未获取状态/结果查询证据',
+          learnedQueryRuntime
+            ? '已从真实状态查询执行中学习到可复用的 queryStatus 链路'
+            : '本次未学习到新的 queryStatus 运行时链路',
           semanticOnlyFieldCount > 0
             ? `仍有 ${semanticOnlyFieldCount} 个字段缺少真实字段契约，后续 runtime probe 应优先学习这些字段的 DOM/请求绑定`
             : '当前字段契约未再检测到 semantic-only 缺口',
+          Array.isArray(result.fieldProbeResults) && result.fieldProbeResults.length > 0
+            ? `字段级 Prober 已输出 ${result.fieldProbeResults.length} 条字段探测结论`
+            : '字段级 Prober 未输出字段探测结论',
           blockedByCompleteness
             ? '运行期证据表明还不能绕过 draft IR 的高风险缺口'
             : '当前运行期证据未发现额外 completeness 阻断',
@@ -236,11 +316,18 @@ export class RuntimeAgent {
           : nextUnresolved.length > 0 || nextCompleteness < 0.78
             ? 'medium'
             : 'low');
+      const runtimeModelPatch = patch.runtimeModelPatch && typeof patch.runtimeModelPatch === 'object'
+        ? patch.runtimeModelPatch
+        : {};
 
       const updated = flowModelByCode.get(flowModel.processCode) || flowModel;
       return {
         ...updated,
         fieldSemantics: nextFieldSemantics,
+        runtimeModel: {
+          ...updated.runtimeModel,
+          ...(runtimeModelPatch as Record<string, any>),
+        },
         verificationState: {
           ...updated.verificationState,
           fieldCoverageScore: nextFieldCoverageScore,
@@ -266,7 +353,18 @@ export class RuntimeAgent {
       query?: unknown;
       runtimeFieldContracts?: BootstrapRuntimeFieldContractArtifact[];
       declaredFieldCoverage?: Array<Record<string, any>>;
+      fieldProbeResults?: Array<Record<string, any>>;
+      fieldProbeSummary?: Record<string, any>;
       businessRecordEvidence?: Record<string, any>;
+      probeAttempts?: Array<Record<string, any>>;
+      probeSummary?: {
+        totalAttempts: number;
+        submitAttempts: number;
+        fieldProbeAttempts: number;
+        statusQueryAttempts: number;
+        llmAssistUsed: boolean;
+        confirmedBy?: 'declared_query_status' | 'dynamic_query_status' | 'field_probe' | null;
+      };
       endpointChecks?: Array<{
         category?: string;
         status?: string;
@@ -307,7 +405,10 @@ export class RuntimeAgent {
       );
       const usableEndpointCount = endpointChecks.filter((endpoint) => endpoint.usable === true || endpoint.status === 'passed').length;
       const flowModel = flowModelByCode.get(result.processCode);
-      const unfilledDeclaredFields = this.resolveUnfilledDeclaredFields(result.declaredFieldCoverage);
+      const unverifiedFieldProbeResults = this.resolveUnverifiedFieldProbeResults(result.fieldProbeResults);
+      const unfilledDeclaredFields = unverifiedFieldProbeResults.length > 0
+        ? []
+        : this.resolveUnfilledDeclaredFields(result.declaredFieldCoverage);
       const hasBusinessRecordEvidence = this.hasBusinessRecordEvidence(result.businessRecordEvidence, result.submit);
       const blockedReasons = [
         ...((flowModel?.verificationState.unresolvedItems || [])
@@ -323,6 +424,9 @@ export class RuntimeAgent {
       const dedupedBlockedReasons = this.dedupeStrings(blockedReasons);
       if (unfilledDeclaredFields.length > 0) {
         dedupedBlockedReasons.push(`仍有 ${unfilledDeclaredFields.length} 个声明字段未在初始化实测中确认填写成功`);
+      }
+      if (unverifiedFieldProbeResults.length > 0) {
+        dedupedBlockedReasons.push(`仍有 ${unverifiedFieldProbeResults.length} 个字段需要继续真实字段探测`);
       }
 
       const effectiveOverall = observedRuntime.overall === 'passed'
@@ -369,6 +473,10 @@ export class RuntimeAgent {
         completenessScore: flowModel?.verificationState.completenessScore || null,
         publishRisk: flowModel?.verificationState.publishRisk || null,
         blockedReasons: dedupedBlockedReasons,
+        probeSummary: result.probeSummary || null,
+        probeAttempts: Array.isArray(result.probeAttempts) ? result.probeAttempts : [],
+        fieldProbeSummary: result.fieldProbeSummary || null,
+        fieldProbeResults: Array.isArray(result.fieldProbeResults) ? result.fieldProbeResults : [],
       };
     });
 
@@ -402,7 +510,15 @@ export class RuntimeAgent {
   ) {
     const next = [...existing];
     if (result.overall === 'passed') {
-      return next;
+      for (const reason of blockedReasons) {
+        next.push({
+          issueId: `runtime:${result.processCode}:blocked:${reason}`,
+          severity: 'high',
+          category: 'runtime',
+          message: reason,
+        });
+      }
+      return this.dedupeIssues(next);
     }
     next.push({
       issueId: `runtime:${result.processCode}:${result.failureType || result.overall}`,
@@ -446,6 +562,7 @@ export class RuntimeAgent {
       query?: unknown;
       runtimeFieldContracts?: BootstrapRuntimeFieldContractArtifact[];
       declaredFieldCoverage?: Array<Record<string, any>>;
+      fieldProbeResults?: Array<Record<string, any>>;
     },
   ): BootstrapRuntimePatchArtifact['fieldPatches'] {
     if (!flowModel) {
@@ -453,24 +570,30 @@ export class RuntimeAgent {
     }
 
     const runtimeContracts = this.extractRuntimeFieldContracts(result);
-    const runtimeContractByFieldKey = new Map(
-      runtimeContracts.map((contract) => [contract.fieldKey, contract]),
-    );
+    const runtimeContractByIdentity = this.buildRuntimeContractIdentityIndex(runtimeContracts);
+    const conflictingDomBindingFieldKeys = this.resolveConflictingDomBindingFieldKeys(flowModel, runtimeContracts);
     const filledCoverageKeys = new Set(
       (Array.isArray(result.declaredFieldCoverage) ? result.declaredFieldCoverage : [])
-        .filter((item) => item?.filled === true)
+        .filter((item) => item?.runtimeCandidateOnly !== true && item?.filled === true)
         .map((item) => String(item?.fieldKey || '').trim())
         .filter(Boolean),
     );
+    const fieldProbeByFieldKey = this.buildFieldProbeResultIndex(result.fieldProbeResults);
 
     return flowModel.fieldSemantics
       .filter((field) => this.requiresRuntimeFieldContract(field.role) && field.contractStatus === 'semantic_only')
       .map((field) => {
-        const runtimeBinding = runtimeContractByFieldKey.get(field.fieldKey);
-        const coverageFilled = filledCoverageKeys.has(field.fieldKey);
-        if ((!runtimeBinding || runtimeBinding.evidence.length === 0) && !coverageFilled) {
+        const fieldProbe = fieldProbeByFieldKey.get(field.fieldKey);
+        if (fieldProbe && String(fieldProbe.probeStatus || '').trim() !== 'verified') {
           return null;
         }
+        const matchedRuntimeBinding = this.findRuntimeContractForField(runtimeContractByIdentity, field);
+        const hasDomBindingConflict = conflictingDomBindingFieldKeys.has(field.fieldKey);
+        const runtimeBinding = this.removeConflictingDomEvidence(
+          matchedRuntimeBinding,
+          hasDomBindingConflict,
+        );
+        const coverageFilled = filledCoverageKeys.has(field.fieldKey) && !hasDomBindingConflict;
 
         const coverage = Array.isArray(result.declaredFieldCoverage)
           ? result.declaredFieldCoverage.find((item) => String(item?.fieldKey || '').trim() === field.fieldKey)
@@ -495,16 +618,26 @@ export class RuntimeAgent {
               filled: true,
             }
           : null;
+      const runtimeBindingPublishable = this.isRuntimeFieldContractPublishable(runtimeBinding);
+      const coveragePublishable = Boolean(
+        coverageRuntimeBinding
+        && (fallbackContractEvidence.includes('system_derived') || fallbackContractEvidence.includes('readonly')),
+      );
+        if (!runtimeBindingPublishable && !coveragePublishable) {
+          return null;
+        }
 
         return {
           fieldKey: field.fieldKey,
           action: 'reclassify' as const,
           changes: {
             contractStatus: 'runtime_verified' as const,
-            contractEvidence: runtimeBinding?.evidence?.length
+            contractEvidence: runtimeBindingPublishable && runtimeBinding?.evidence?.length
               ? runtimeBinding.evidence
               : fallbackContractEvidence,
-            runtimeBinding: runtimeBinding || coverageRuntimeBinding,
+            runtimeBinding: runtimeBindingPublishable ? runtimeBinding : coverageRuntimeBinding,
+            interactionProtocol: this.resolveRuntimeFieldInteractionProtocol(runtimeBinding, coverage, fieldProbe),
+            readbackProtocol: this.resolveRuntimeFieldReadbackProtocol(runtimeBinding, coverage, fieldProbe),
             role: runtimeSystemDerived
               ? 'system_derived'
               : runtimeReadonly
@@ -522,6 +655,192 @@ export class RuntimeAgent {
         };
       })
       .filter((patch): patch is NonNullable<typeof patch> => Boolean(patch));
+  }
+
+  private resolveConflictingDomBindingFieldKeys(
+    flowModel: BootstrapFlowModelArtifact | undefined,
+    runtimeContracts: RuntimeFieldContract[],
+  ) {
+    if (!flowModel || runtimeContracts.length === 0) {
+      return new Set<string>();
+    }
+
+    const declaredFields = (flowModel.fieldSemantics || [])
+      .filter((field) => this.requiresRuntimeFieldContract(field.role))
+      .map((field) => ({
+        fieldKey: String(field.fieldKey || '').trim(),
+        identities: this.getDeclaredFieldIdentities(field),
+      }))
+      .filter((field) => field.fieldKey && field.identities.length > 0);
+    if (declaredFields.length === 0) {
+      return new Set<string>();
+    }
+
+    const ownersByBinding = new Map<string, Set<string>>();
+    for (const contract of runtimeContracts) {
+      if (!Array.isArray(contract.evidence) || !contract.evidence.includes('dom_binding')) {
+        continue;
+      }
+      const bindingKey = this.normalizeDomBindingKey(contract);
+      if (!bindingKey) {
+        continue;
+      }
+      const contractIdentities = this.getRuntimeContractIdentities(contract);
+      const matchedFieldKeys = declaredFields
+        .filter((field) => this.identitiesIntersect(field.identities, contractIdentities))
+        .map((field) => field.fieldKey);
+      if (matchedFieldKeys.length === 0) {
+        continue;
+      }
+      const owners = ownersByBinding.get(bindingKey) || new Set<string>();
+      for (const fieldKey of matchedFieldKeys) {
+        owners.add(fieldKey);
+      }
+      ownersByBinding.set(bindingKey, owners);
+    }
+
+    const conflicts = new Set<string>();
+    for (const owners of ownersByBinding.values()) {
+      if (owners.size <= 1) {
+        continue;
+      }
+      for (const fieldKey of owners) {
+        conflicts.add(fieldKey);
+      }
+    }
+    return conflicts;
+  }
+
+  private buildRuntimeContractIdentityIndex(
+    runtimeContracts: RuntimeFieldContract[],
+  ) {
+    const index = new Map<string, RuntimeFieldContract[]>();
+    for (const contract of runtimeContracts) {
+      for (const identity of this.getRuntimeContractIdentities(contract)) {
+        const existing = index.get(identity) || [];
+        existing.push(contract);
+        index.set(identity, existing);
+      }
+    }
+    return index;
+  }
+
+  private findRuntimeContractForField(
+    runtimeContractByIdentity: Map<string, RuntimeFieldContract[]>,
+    field: BootstrapFlowModelArtifact['fieldSemantics'][number],
+  ) {
+    const identities = this.getDeclaredFieldIdentities(field);
+    const candidates = identities.flatMap((identity) => runtimeContractByIdentity.get(identity) || []);
+    if (candidates.length > 0) {
+      return this.selectBestRuntimeContract(candidates);
+    }
+
+    const fuzzyCandidates: RuntimeFieldContract[] = [];
+    for (const [identity, contracts] of runtimeContractByIdentity.entries()) {
+      if (identities.some((candidate) => runtimeFieldIdentitiesMatch(candidate, identity))) {
+        fuzzyCandidates.push(...contracts);
+      }
+    }
+    return this.selectBestRuntimeContract(fuzzyCandidates);
+  }
+
+  private selectBestRuntimeContract(
+    contracts: RuntimeFieldContract[],
+  ): RuntimeFieldContract | undefined {
+    const deduped = this.dedupeRuntimeContracts(contracts);
+    return deduped.find((contract) => this.isRuntimeFieldContractPublishable(contract))
+      || deduped[0];
+  }
+
+  private dedupeRuntimeContracts(
+    contracts: RuntimeFieldContract[],
+  ) {
+    const seen = new Set<string>();
+    const deduped: RuntimeFieldContract[] = [];
+    for (const contract of contracts) {
+      const key = [
+        String(contract.fieldKey || '').trim(),
+        String(contract.selector || '').trim(),
+        String(contract.id || '').trim(),
+        String(contract.name || '').trim(),
+        String(contract.requestFieldName || '').trim(),
+      ].join('::');
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      deduped.push(contract);
+    }
+    return deduped;
+  }
+
+  private getDeclaredFieldIdentities(
+    field: BootstrapFlowModelArtifact['fieldSemantics'][number],
+  ) {
+    return [
+      field.fieldKey,
+      field.label,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private getRuntimeContractIdentities(contract: BootstrapRuntimeFieldContractArtifact) {
+    return [
+      contract.fieldKey,
+      contract.label,
+      contract.id,
+      contract.name,
+      contract.selector,
+      contract.requestFieldName,
+      contract.placeholder,
+    ]
+      .flatMap((value) => this.expandFieldIdentities(value))
+      .filter(Boolean);
+  }
+
+  private identitiesIntersect(left: string[], right: string[]) {
+    return left.some((leftIdentity) =>
+      right.some((rightIdentity) => runtimeFieldIdentitiesMatch(leftIdentity, rightIdentity)));
+  }
+
+  private expandFieldIdentities(value: unknown) {
+    return expandRuntimeFieldIdentityAliases(value);
+  }
+
+  private normalizeDomBindingKey(contract: BootstrapRuntimeFieldContractArtifact) {
+    const selector = String(contract.selector || '').replace(/\s+/g, ' ').trim();
+    if (selector) {
+      return `selector:${selector}`;
+    }
+    const id = String(contract.id || '').trim();
+    if (id) {
+      return `id:${id}`;
+    }
+    const name = String(contract.name || '').trim();
+    if (name) {
+      return `name:${name}`;
+    }
+    return '';
+  }
+
+  private removeConflictingDomEvidence(
+    contract: RuntimeFieldContract | undefined,
+    hasConflict: boolean,
+  ): RuntimeFieldContract | undefined {
+    if (!contract || !hasConflict) {
+      return contract;
+    }
+
+    const evidence = (contract.evidence || []).filter((item) => item !== 'dom_binding');
+    return {
+      ...contract,
+      selector: undefined,
+      id: undefined,
+      name: undefined,
+      placeholder: undefined,
+      evidence,
+    };
   }
 
   private applyFieldPatches(
@@ -551,6 +870,8 @@ export class RuntimeAgent {
           : field.editable,
         contractStatus: patch.changes.contractStatus || field.contractStatus,
         contractEvidence: nextEvidence,
+        interactionProtocol: patch.changes.interactionProtocol || field.interactionProtocol,
+        readbackProtocol: patch.changes.readbackProtocol || field.readbackProtocol,
         expectedRuntimeLearning: Array.isArray(patch.changes.expectedRuntimeLearning)
           ? patch.changes.expectedRuntimeLearning
           : field.expectedRuntimeLearning,
@@ -567,6 +888,26 @@ export class RuntimeAgent {
     });
   }
 
+  private isRuntimeFieldContractPublishable(contract?: RuntimeFieldContract | null) {
+    if (!contract) {
+      return false;
+    }
+    const evidence = Array.isArray(contract.evidence)
+      ? contract.evidence.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+    const status = String(contract.verificationStatus || '').trim();
+    const truthLevel = String(contract.truthLevel || '').trim();
+    return contract.readbackVerified === true
+      || status === 'readback_verified'
+      || status === 'business_verified'
+      || status === 'system_resolved'
+      || truthLevel === 'readback_verified'
+      || truthLevel === 'business_verified'
+      || evidence.includes('readback_verified')
+      || evidence.includes('system_derived')
+      || evidence.includes('readonly');
+  }
+
   private requiresRuntimeFieldContract(role: unknown) {
     const normalized = String(role || '').trim().toLowerCase();
     if (!normalized) {
@@ -577,6 +918,157 @@ export class RuntimeAgent {
       || normalized === 'picker'
       || normalized === 'subtable_input'
       || normalized === 'user_input';
+  }
+
+  private buildRuntimeFieldProtocolIndex(runtimeContracts: RuntimeFieldContract[]) {
+    return runtimeContracts
+      .map((contract) => {
+        const fieldKey = String(contract.fieldKey || '').trim();
+        if (!fieldKey) {
+          return null;
+        }
+        return {
+          fieldKey,
+          interactionProtocol: this.resolveRuntimeFieldInteractionProtocol(contract, undefined, undefined),
+          readbackProtocol: this.resolveRuntimeFieldReadbackProtocol(contract, undefined, undefined),
+        };
+      })
+      .filter((item): item is {
+        fieldKey: string;
+        interactionProtocol: RuntimeFieldInteractionProtocol;
+        readbackProtocol: RuntimeFieldReadbackProtocol;
+      } => Boolean(item));
+  }
+
+  private collectRuntimeFieldProtocols(fieldPatches: BootstrapRuntimePatchArtifact['fieldPatches']) {
+    return (fieldPatches || [])
+      .map((patch) => ({
+        fieldKey: patch.fieldKey,
+        interactionProtocol: patch.changes.interactionProtocol || null,
+        readbackProtocol: patch.changes.readbackProtocol || null,
+      }))
+      .filter((item) => Boolean(item.interactionProtocol || item.readbackProtocol));
+  }
+
+  private resolveRuntimeFieldInteractionProtocol(
+    runtimeBinding: RuntimeFieldContract | undefined,
+    coverage: Record<string, any> | undefined,
+    fieldProbe: Record<string, any> | undefined,
+  ): RuntimeFieldInteractionProtocol {
+    const explicit = String(runtimeBinding?.interactionProtocol || '').trim();
+    if (this.isRuntimeFieldInteractionProtocol(explicit)) {
+      return explicit as RuntimeFieldInteractionProtocol;
+    }
+    const fromProbe = String(fieldProbe?.interactionProtocol || '').trim();
+    if (this.isRuntimeFieldInteractionProtocol(fromProbe)) {
+      return fromProbe as RuntimeFieldInteractionProtocol;
+    }
+    const fromCoverage = String(coverage?.interactionProtocol || '').trim();
+    if (this.isRuntimeFieldInteractionProtocol(fromCoverage)) {
+      return fromCoverage as RuntimeFieldInteractionProtocol;
+    }
+    const evidence = Array.isArray(runtimeBinding?.evidence)
+      ? runtimeBinding.evidence
+      : [];
+    const controlFamily = String(runtimeBinding?.controlFamily || fieldProbe?.controlFamily || coverage?.controlFamily || '').trim();
+    const probeStrategy = String(runtimeBinding?.probeStrategy || fieldProbe?.strategyTried || coverage?.probeStrategy || '').trim();
+    const role = String(coverage?.role || fieldProbe?.role || '').trim();
+    const pickerType = String(coverage?.pickerType || '').trim();
+    if (evidence.includes('system_derived') || controlFamily === 'system_derived' || role === 'system_derived') {
+      return 'system_derived';
+    }
+    if (evidence.includes('readonly') || controlFamily === 'readonly' || role === 'readonly') {
+      return 'readonly';
+    }
+    if (evidence.includes('upload_binding') || controlFamily === 'file' || probeStrategy === 'upload_attach') {
+      return 'file_attachment';
+    }
+    if (controlFamily === 'picker' || pickerType || probeStrategy === 'picker_select' || role === 'picker') {
+      return 'picker_dialog';
+    }
+    if (controlFamily === 'date' || probeStrategy === 'date_input' || probeStrategy === 'date_pick') {
+      return 'date_with_format';
+    }
+    if (controlFamily === 'select' || controlFamily === 'radio' || controlFamily === 'checkbox' || probeStrategy === 'choice_click') {
+      return 'choice_group';
+    }
+    if (controlFamily === 'table_cell' || role === 'subtable_input' || probeStrategy === 'subtable_row') {
+      return 'table_cell';
+    }
+    return 'direct_input';
+  }
+
+  private resolveRuntimeFieldReadbackProtocol(
+    runtimeBinding: RuntimeFieldContract | undefined,
+    coverage: Record<string, any> | undefined,
+    fieldProbe: Record<string, any> | undefined,
+  ): RuntimeFieldReadbackProtocol {
+    const explicit = String(runtimeBinding?.readbackProtocol || '').trim();
+    if (this.isRuntimeFieldReadbackProtocol(explicit)) {
+      return explicit as RuntimeFieldReadbackProtocol;
+    }
+    const fromProbe = String(fieldProbe?.readbackProtocol || '').trim();
+    if (this.isRuntimeFieldReadbackProtocol(fromProbe)) {
+      return fromProbe as RuntimeFieldReadbackProtocol;
+    }
+    const fromCoverage = String(coverage?.readbackProtocol || '').trim();
+    if (this.isRuntimeFieldReadbackProtocol(fromCoverage)) {
+      return fromCoverage as RuntimeFieldReadbackProtocol;
+    }
+    const evidence = Array.isArray(runtimeBinding?.evidence)
+      ? runtimeBinding.evidence
+      : [];
+    const controlFamily = String(runtimeBinding?.controlFamily || fieldProbe?.controlFamily || coverage?.controlFamily || '').trim();
+    const verifyStrategy = String(runtimeBinding?.verifyStrategy || fieldProbe?.verifyStrategy || '').trim();
+    if (evidence.includes('system_derived') || controlFamily === 'system_derived' || verifyStrategy === 'system_state') {
+      return 'system_state';
+    }
+    if (evidence.includes('readonly') || controlFamily === 'readonly' || verifyStrategy === 'none') {
+      return 'none';
+    }
+    if (evidence.includes('upload_binding') || controlFamily === 'file' || verifyStrategy === 'uploaded_listing') {
+      return 'structured_value';
+    }
+    if (controlFamily === 'select' || controlFamily === 'radio' || controlFamily === 'checkbox' || verifyStrategy === 'choice_state') {
+      return 'structured_choice';
+    }
+    if (controlFamily === 'date') {
+      return 'structured_value';
+    }
+    if (verifyStrategy === 'hidden_value') {
+      return 'hidden_value';
+    }
+    if (verifyStrategy === 'business_query') {
+      return 'business_query';
+    }
+    return 'structured_value';
+  }
+
+  private isRuntimeFieldInteractionProtocol(value: string) {
+    return [
+      'direct_input',
+      'date_with_format',
+      'picker_dialog',
+      'choice_group',
+      'table_cell',
+      'file_attachment',
+      'readonly',
+      'system_derived',
+      'unknown',
+    ].includes(value);
+  }
+
+  private isRuntimeFieldReadbackProtocol(value: string) {
+    return [
+      'structured_value',
+      'structured_choice',
+      'structured_toggle',
+      'hidden_value',
+      'ocr_visual',
+      'business_query',
+      'system_state',
+      'none',
+    ].includes(value);
   }
 
   private countRelevantSemanticOnlyFields(
@@ -599,9 +1091,38 @@ export class RuntimeAgent {
     }
     return declaredFieldCoverage.filter((item) =>
       String(item?.fieldKey || '').trim()
+      && item?.runtimeCandidateOnly !== true
       && item?.generated === true
       && item?.filled !== true,
     );
+  }
+
+  private resolveUnverifiedFieldProbeResults(fieldProbeResults: Array<Record<string, any>> | undefined) {
+    if (!Array.isArray(fieldProbeResults) || fieldProbeResults.length === 0) {
+      return [];
+    }
+    return fieldProbeResults.filter((item) => {
+      const fieldKey = String(item?.fieldKey || '').trim();
+      if (!fieldKey) {
+        return false;
+      }
+      const status = String(item?.probeStatus || '').trim();
+      return status === 'needs_probe' || status === 'blocked';
+    });
+  }
+
+  private buildFieldProbeResultIndex(fieldProbeResults: Array<Record<string, any>> | undefined) {
+    const index = new Map<string, Record<string, any>>();
+    if (!Array.isArray(fieldProbeResults)) {
+      return index;
+    }
+    for (const result of fieldProbeResults) {
+      const fieldKey = String(result?.fieldKey || '').trim();
+      if (fieldKey) {
+        index.set(fieldKey, result);
+      }
+    }
+    return index;
   }
 
   private computeFieldCoverageScore(fields: BootstrapFlowModelArtifact['fieldSemantics']) {
@@ -620,7 +1141,7 @@ export class RuntimeAgent {
   }
 
   private dedupeEvidence(
-    evidence: Array<'dom_binding' | 'request_binding' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>,
+    evidence: Array<'dom_binding' | 'request_binding' | 'readback_verified' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>,
   ) {
     return [...new Set(evidence)];
   }
@@ -715,25 +1236,7 @@ export class RuntimeAgent {
 
   private hasBusinessRecordEvidence(evidence: unknown, submitResult: unknown) {
     const evidenceRecord = this.asRecord(evidence);
-    if (evidenceRecord.hasBusinessRecord === true) {
-      return true;
-    }
-    const recordIds = Array.isArray(evidenceRecord.recordIds)
-      ? evidenceRecord.recordIds
-      : [];
-    if (recordIds.some((value) => String(value || '').trim())) {
-      return true;
-    }
-    const submitRecord = this.asRecord(submitResult);
-    const metadata = this.asRecord(submitRecord.metadata);
-    return Boolean(
-      String(submitRecord.submissionId || '').trim()
-      || String(submitRecord.businessRecordId || '').trim()
-      || String(submitRecord.recordId || '').trim()
-      || String(metadata.submissionId || '').trim()
-      || String(metadata.businessRecordId || '').trim()
-      || String(metadata.recordId || '').trim()
-    );
+    return evidenceRecord.queryConfirmed === true;
   }
 
   private hasSuccessfulSubmit(submitResult: unknown) {
@@ -745,14 +1248,14 @@ export class RuntimeAgent {
     submit?: unknown;
     query?: unknown;
     runtimeFieldContracts?: BootstrapRuntimeFieldContractArtifact[];
-  }): BootstrapRuntimeFieldContractArtifact[] {
+  }): RuntimeFieldContract[] {
     const directContracts = Array.isArray(input.runtimeFieldContracts)
       ? input.runtimeFieldContracts
       : [];
     if (directContracts.length > 0) {
       return directContracts
         .map((contract) => normalizeRuntimeFieldContract(contract))
-        .filter((contract): contract is BootstrapRuntimeFieldContractArtifact => Boolean(contract));
+        .filter((contract): contract is RuntimeFieldContract => Boolean(contract));
     }
 
     const extracted = extractPreflightValuesFromExecutionPayload(input.submit)
@@ -762,7 +1265,7 @@ export class RuntimeAgent {
     }
 
     return buildRuntimeFieldContractsFromPreflight(extracted)
-      .filter((contract): contract is BootstrapRuntimeFieldContractArtifact => Boolean(contract));
+      .filter((contract): contract is RuntimeFieldContract => Boolean(contract));
   }
 
   private asRecord(value: unknown) {

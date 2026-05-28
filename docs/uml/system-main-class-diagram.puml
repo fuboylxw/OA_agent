@@ -1,0 +1,258 @@
+@startuml
+title 系统主要类图
+
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam classAttributeIconSize 0
+
+package "核心实体" {
+  class Tenant {
+    +id: String
+    +name: String
+  }
+
+  class User {
+    +id: String
+    +username: String
+    +displayName: String
+    +roles: String[]
+    +identityType: String
+  }
+
+  class Connector {
+    +id: String
+    +name: String
+    +oaType: String
+    +baseUrl: String
+    +authType: String
+    +oclLevel: String
+    +falLevel: String
+    +status: String
+  }
+
+  class ConnectorCapability {
+    +supportsDiscovery: boolean
+    +supportsStatusPull: boolean
+    +supportsWebhook: boolean
+    +supportsCancel: boolean
+    +supportsIdempotency: boolean
+  }
+
+  class AuthBinding {
+    +id: String
+    +ownerType: String
+    +authMode: String
+    +status: String
+    +isDefault: boolean
+  }
+
+  class AuthSessionAsset {
+    +id: String
+    +assetType: String
+    +status: String
+    +issuedAt: DateTime
+    +expiresAt: DateTime
+  }
+
+  class BootstrapJob {
+    +id: String
+    +status: String
+    +currentStage: String
+    +queueJobId: String
+    +oaUrl: String
+  }
+
+  class ProcessTemplate {
+    +id: String
+    +processCode: String
+    +processName: String
+    +processCategory: String
+    +version: int
+    +status: String
+    +falLevel: String
+  }
+
+  class ProcessDraft {
+    +id: String
+    +status: String
+    +formData: Json
+  }
+
+  class Submission {
+    +id: String
+    +idempotencyKey: String
+    +oaSubmissionId: String
+    +status: String
+    +submittedAt: DateTime
+  }
+
+  class SubmissionStatus {
+    +id: String
+    +status: String
+    +source: String
+    +createdAt: DateTime
+  }
+
+  class SubmissionEvent {
+    +id: String
+    +eventType: String
+    +source: String
+    +createdAt: DateTime
+  }
+
+  class ChatSession {
+    +id: String
+    +title: String
+    +status: String
+    +metadata: Json
+  }
+
+  class ChatMessage {
+    +id: String
+    +role: String
+    +content: Text
+    +createdAt: DateTime
+  }
+
+  class AttachmentAsset {
+    +id: String
+    +fileName: String
+    +mimeType: String
+    +previewStatus: String
+  }
+
+  class AttachmentBinding {
+    +id: String
+    +bindScope: String
+    +fieldKey: String
+    +phase: String
+  }
+}
+
+package "关键业务服务" {
+  class AssistantService {
+    +chat()
+    +generateConfirmation()
+    +executePendingAction()
+  }
+
+  class ProcessLibraryService {
+    +list()
+    +publishManualProcessTemplate()
+    +getById()
+  }
+
+  class AuthBindingService {
+    +createBinding()
+    +beginDelegatedAuth()
+    +resolveExecutionAuth()
+  }
+
+  class SubmissionService {
+    +submit()
+    +executeSubmission()
+  }
+
+  class StatusService {
+    +queryStatus()
+  }
+
+  class ChatSessionProcessService {
+    +syncSubmissionStateToSession()
+    +appendAssistantStatusMessage()
+  }
+
+  class DeliveryOrchestratorService {
+    +submit()
+    +queryStatus()
+  }
+
+  class AdapterRuntimeService {
+    +createAdapterForConnector()
+    +resolveExecutionAuth()
+  }
+
+  class BootstrapService {
+    +createJob()
+    +reactivateJob()
+  }
+
+  class BootstrapProcessor {
+    +handleBootstrap()
+    +runValidation()
+    +runCompiling()
+  }
+}
+
+Tenant "1" -- "*" User
+Tenant "1" -- "*" Connector
+Tenant "1" -- "*" BootstrapJob
+
+Connector "1" -- "0..1" ConnectorCapability
+Connector "1" -- "*" AuthBinding
+AuthBinding "1" -- "*" AuthSessionAsset
+Connector "0..1" -- "*" BootstrapJob
+
+Connector "1" -- "*" ProcessTemplate
+User "1" -- "*" ProcessDraft
+ProcessTemplate "1" -- "*" ProcessDraft
+ProcessTemplate "1" -- "*" Submission
+
+User "1" -- "*" ChatSession
+ChatSession "1" -- "*" ChatMessage
+ChatSession "0..1" -- "*" ProcessDraft
+ProcessDraft "0..1" -- "*" Submission
+
+Submission "1" -- "*" SubmissionStatus
+Submission "1" -- "*" SubmissionEvent
+
+AttachmentAsset "1" -- "*" AttachmentBinding
+ChatSession "0..1" -- "*" AttachmentBinding
+ProcessDraft "0..1" -- "*" AttachmentBinding
+Submission "0..1" -- "*" AttachmentBinding
+
+AssistantService ..> ProcessLibraryService
+AssistantService ..> AuthBindingService
+AssistantService ..> SubmissionService
+AssistantService ..> ChatSession
+AssistantService ..> ProcessDraft
+
+SubmissionService ..> DeliveryOrchestratorService
+SubmissionService ..> Submission
+SubmissionService ..> SubmissionEvent
+
+StatusService ..> DeliveryOrchestratorService
+StatusService ..> SubmissionStatus
+StatusService ..> SubmissionEvent
+
+ChatSessionProcessService ..> Submission
+ChatSessionProcessService ..> ChatSession
+
+DeliveryOrchestratorService ..> AdapterRuntimeService
+AdapterRuntimeService ..> Connector
+AdapterRuntimeService ..> AuthBinding
+
+BootstrapService ..> BootstrapJob
+BootstrapProcessor ..> BootstrapJob
+BootstrapProcessor ..> Connector
+BootstrapProcessor ..> ProcessTemplate
+
+note bottom of Submission
+核心业务对象：
+表示一次正式提交，
+关联草稿、流程模板、状态与事件
+end note
+
+note bottom of ChatSession
+对话上下文对象：
+承载当前办理状态、
+流程元数据与消息历史
+end note
+
+note bottom of DeliveryOrchestratorService
+交付编排核心：
+负责 API / URL / Vision
+三种执行路径路由
+end note
+
+@enduml

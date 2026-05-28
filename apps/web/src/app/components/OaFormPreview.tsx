@@ -9,6 +9,7 @@ export interface OaFormField {
   displayValue: any;
   type: string;
   required?: boolean;
+  filled?: boolean;
   description?: string;
   example?: string;
   multiple?: boolean;
@@ -153,6 +154,26 @@ function isInlineEditableField(field: OaFormField) {
   return field.type !== 'file' && field.type !== 'json';
 }
 
+function hasDisplayableFieldValue(field: OaFormField) {
+  if (field.filled !== undefined) {
+    return field.filled;
+  }
+  const value = field.value ?? field.displayValue;
+  if (value === null || value === undefined) {
+    return false;
+  }
+  if (typeof value === 'string') {
+    return value.trim().length > 0;
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0;
+  }
+  if (typeof value === 'object') {
+    return Object.keys(value).length > 0;
+  }
+  return true;
+}
+
 export default function OaFormPreview({
   title,
   subtitle,
@@ -164,6 +185,7 @@ export default function OaFormPreview({
   editable = false,
   editingDisabled = false,
   onCommitFieldEdit,
+  onUploadField,
 }: {
   title?: string;
   subtitle?: string;
@@ -175,6 +197,7 @@ export default function OaFormPreview({
   editable?: boolean;
   editingDisabled?: boolean;
   onCommitFieldEdit?: (field: OaFormField, nextValue: string) => Promise<void> | void;
+  onUploadField?: (field: OaFormField) => void;
 }) {
   const toneClasses = TONE_CLASS_MAP[tone] || TONE_CLASS_MAP.gray;
   const [editingFieldKey, setEditingFieldKey] = useState<string | null>(null);
@@ -201,6 +224,9 @@ export default function OaFormPreview({
     setDraftValue(toEditableValue(field));
     setEditError('');
   };
+
+  const canUploadField = (field: OaFormField) =>
+    editable && !editingDisabled && field.type === 'file' && Boolean(onUploadField);
 
   const cancelEditing = () => {
     if (savingFieldKey) {
@@ -264,6 +290,8 @@ export default function OaFormPreview({
             {fields.map((field) => {
               const isEditing = editingFieldKey === field.key;
               const canEdit = editable && !editingDisabled && Boolean(onCommitFieldEdit) && isInlineEditableField(field);
+              const canUpload = canUploadField(field);
+              const fieldFilled = hasDisplayableFieldValue(field);
               const isSaving = savingFieldKey === field.key;
               return (
                 <div
@@ -271,7 +299,7 @@ export default function OaFormPreview({
                   className={`rounded-2xl border bg-white px-4 py-4 transition-colors ${
                     field.type === 'json' || field.type === 'textarea' ? 'md:col-span-2' : ''
                   } ${
-                    canEdit
+                    canEdit || canUpload
                       ? 'cursor-text border-sky-200 hover:border-sky-300 hover:bg-sky-50/30'
                       : 'border-slate-200'
                   } ${isEditing ? 'border-sky-400 ring-2 ring-sky-100' : ''}`}
@@ -290,6 +318,16 @@ export default function OaFormPreview({
                         必填
                       </span>
                     )}
+                    {!field.required && (
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-500">
+                        选填
+                      </span>
+                    )}
+                    {!fieldFilled && (
+                      <span className="rounded-full bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-500">
+                        未填写
+                      </span>
+                    )}
                     {field.tagLabel && (
                       <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${getFieldTagClass(field.tagTone)}`}>
                         {field.tagLabel}
@@ -299,6 +337,18 @@ export default function OaFormPreview({
                       <span className="rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700">
                         点击可改
                       </span>
+                    ) : null}
+                    {canUpload ? (
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onUploadField?.(field);
+                        }}
+                        className="rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 transition-colors hover:bg-sky-100"
+                      >
+                        上传文件
+                      </button>
                     ) : null}
                   </div>
 
@@ -385,6 +435,19 @@ export default function OaFormPreview({
                       renderFieldValue(field)
                     )}
                   </div>
+                  {canUpload ? (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onUploadField?.(field);
+                      }}
+                      className="mt-3 inline-flex items-center rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-100"
+                    >
+                      <i className="fas fa-cloud-upload-alt mr-2 text-[10px]"></i>
+                      上传{field.label}
+                    </button>
+                  ) : null}
                   {field.description ? (
                     <div className="mt-2 text-xs leading-5 text-slate-600">
                       说明：{field.description}

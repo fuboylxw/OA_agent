@@ -238,4 +238,171 @@ describe('PageFlowDeliveryService', () => {
       },
     ]);
   });
+
+
+  it('propagates confirmed business record evidence from browser status readback', async () => {
+    const urlNetworkSubmitService = {
+      execute: jest.fn(),
+    };
+    const service = new PageFlowDeliveryService(urlNetworkSubmitService as any);
+    const browserExecutor = {
+      execute: jest.fn().mockResolvedValue({
+        success: true,
+        status: 'draft_saved',
+        message: 'business readback ok',
+        exists: true,
+        found: true,
+        recordExists: true,
+        businessRecordExists: true,
+        businessRecordId: 'BUSINESS-2002',
+        submissionId: 'BUSINESS-2002',
+        businessRecordIds: ['BUSINESS-2002'],
+        executedSteps: [],
+        snapshots: [],
+        extractedValues: {
+          readbackEvidence: [
+            {
+              source: 'document.text',
+              recordId: 'BUSINESS-2002',
+            },
+          ],
+        },
+      }),
+    };
+    (service as any).browserExecutor = browserExecutor;
+
+    const result = await service.queryStatus({
+      path: 'url',
+      connectorId: 'connector-1',
+      processCode: 'generic_apply',
+      processName: 'Generic Apply',
+      taskId: 'task-1',
+      submissionId: 'BUSINESS-2002',
+      context: {
+        path: 'url',
+        action: 'queryStatus',
+        authConfig: {},
+        ticket: {
+          jumpUrl: 'https://oa.example.com/query',
+        },
+        runtime: {
+          executorMode: 'browser',
+          browserProvider: 'playwright',
+        },
+        navigation: {},
+        pageFlow: {
+          processCode: 'generic_apply',
+          processName: 'Generic Apply',
+          definition: {
+            processCode: 'generic_apply',
+            processName: 'Generic Apply',
+            actions: {
+              queryStatus: {
+                steps: [],
+              },
+            },
+          },
+        },
+      } as any,
+    });
+
+    expect(browserExecutor.execute).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'queryStatus',
+      payload: expect.objectContaining({
+        submissionId: 'BUSINESS-2002',
+      }),
+    }));
+    expect(result.statusResult).toEqual(expect.objectContaining({
+      status: 'draft_saved',
+      exists: true,
+      found: true,
+      recordExists: true,
+      businessRecordExists: true,
+      businessRecordId: 'BUSINESS-2002',
+      submissionId: 'BUSINESS-2002',
+      businessRecordIds: ['BUSINESS-2002'],
+    }));
+    expect(result.packet.output).toEqual(expect.objectContaining({
+      status: 'draft_saved',
+      businessRecordExists: true,
+      businessRecordId: 'BUSINESS-2002',
+      submissionId: 'BUSINESS-2002',
+      businessRecordIds: ['BUSINESS-2002'],
+    }));
+  });
+
+  it('propagates confirmed business record evidence from internal network status queries', async () => {
+    const urlNetworkSubmitService = {
+      execute: jest.fn().mockResolvedValue({
+        statusResult: {
+          status: 'draft_saved',
+          exists: true,
+          found: true,
+          recordExists: true,
+          businessRecordExists: true,
+          businessRecordId: 'BUSINESS-1001',
+          submissionId: 'BUSINESS-1001',
+          businessRecordIds: ['BUSINESS-1001', 'BUSINESS-ALT-1001'],
+          statusDetail: {
+            message: 'record found',
+            businessRecordIds: ['BUSINESS-1001'],
+          },
+          timeline: [],
+        },
+        artifactRefs: [],
+        summary: 'status ok',
+      }),
+    };
+    const service = new PageFlowDeliveryService(urlNetworkSubmitService as any);
+
+    const result = await service.queryStatus({
+      path: 'url',
+      connectorId: 'connector-1',
+      processCode: 'generic_apply',
+      processName: 'Generic Apply',
+      taskId: 'task-1',
+      submissionId: 'BUSINESS-1001',
+      context: {
+        path: 'url',
+        action: 'queryStatus',
+        authConfig: {},
+        ticket: {
+          jumpUrl: 'https://oa.example.com/form/generic',
+        },
+        runtime: {
+          networkStatus: {
+            url: 'https://oa.example.com/api/status',
+          },
+        },
+        navigation: {},
+        pageFlow: {
+          processCode: 'generic_apply',
+          processName: 'Generic Apply',
+          definition: {
+            processCode: 'generic_apply',
+            processName: 'Generic Apply',
+          },
+        },
+      } as any,
+    });
+
+    expect(urlNetworkSubmitService.execute).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'queryStatus',
+      payload: {
+        submissionId: 'BUSINESS-1001',
+      },
+    }));
+    expect(result.packet.success).toBe(true);
+    expect(result.packet.output).toEqual(expect.objectContaining({
+      status: 'draft_saved',
+      message: 'record found',
+      exists: true,
+      found: true,
+      recordExists: true,
+      businessRecordExists: true,
+      businessRecordId: 'BUSINESS-1001',
+      submissionId: 'BUSINESS-1001',
+      businessRecordIds: ['BUSINESS-1001', 'BUSINESS-ALT-1001'],
+    }));
+  });
 });

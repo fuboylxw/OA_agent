@@ -10,7 +10,7 @@ import {
   type SetStateAction,
 } from 'react';
 import Link from 'next/link';
-import { apiClient } from '../lib/api-client';
+import { apiClient, extractApiErrorMessage } from '../lib/api-client';
 import {
   ACCESS_MODE_META,
   type AccessModeKey as AccessMode,
@@ -64,6 +64,8 @@ type BootstrapJob = {
   status: string;
   connectorId?: string | null;
   authConfig?: Record<string, any> | null;
+  stalledReason?: string | null;
+  lastError?: string | null;
 };
 
 type ConnectorOption = {
@@ -177,10 +179,10 @@ function formatDate(value?: string | null) {
 }
 
 function getStatusMeta(job: BootstrapJob) {
-  const effective = ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(job.status) && !job.connectorId ? 'CONNECTOR_DELETED' : job.status;
+  const effective = ['PUBLISHED'].includes(job.status) && !job.connectorId ? 'CONNECTOR_DELETED' : job.status;
   const map: Record<string, { label: string; tone: string }> = {
     PUBLISHED: { label: '已发布', tone: 'bg-green-100 text-green-700' },
-    PARTIALLY_PUBLISHED: { label: '部分发布', tone: 'bg-yellow-100 text-yellow-800' },
+    PARTIALLY_PUBLISHED: { label: '部分通过（未发布）', tone: 'bg-amber-100 text-amber-800' },
     AUTH_PENDING: { label: '待认证', tone: 'bg-amber-100 text-amber-800' },
     FAILED: { label: '失败', tone: 'bg-red-100 text-red-700' },
     VALIDATION_FAILED: { label: '校验失败', tone: 'bg-red-100 text-red-700' },
@@ -188,6 +190,13 @@ function getStatusMeta(job: BootstrapJob) {
     CONNECTOR_DELETED: { label: '连接器已删除', tone: 'bg-slate-100 text-slate-600' },
   };
   return { code: effective, ...(map[effective] || { label: effective, tone: 'bg-blue-100 text-blue-700' }) };
+}
+
+function getBootstrapFailureMessage(job: BootstrapJob) {
+  if (!['FAILED', 'VALIDATION_FAILED', 'PARTIALLY_PUBLISHED', 'MANUAL_REVIEW', 'AUTH_PENDING'].includes(job.status)) {
+    return '';
+  }
+  return String(job.stalledReason || job.lastError || '').trim();
 }
 
 function ModeCards({ value, onChange }: { value: AccessMode; onChange: (mode: AccessMode) => void }) {
@@ -583,9 +592,15 @@ function FlowFields({
   );
 }
 
-export default function BootstrapContent({ initialJobs }: { initialJobs: BootstrapJob[] }) {
+export default function BootstrapContent({
+  initialJobs,
+  initialConnectors = [],
+}: {
+  initialJobs: BootstrapJob[];
+  initialConnectors?: ConnectorOption[];
+}) {
   const [jobs, setJobs] = useState<BootstrapJob[]>(initialJobs);
-  const [connectors, setConnectors] = useState<ConnectorOption[]>([]);
+  const [connectors, setConnectors] = useState<ConnectorOption[]>(initialConnectors);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [formData, setFormData] = useState(createEmptyFormState());
   const [uploadFileName, setUploadFileName] = useState('');
@@ -624,21 +639,29 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
   }, []);
 
   useEffect(() => {
-    void loadJobs();
-    void loadConnectors();
-  }, [loadJobs, loadConnectors]);
+    if (initialJobs.length === 0) {
+      void loadJobs();
+    }
+    if (initialConnectors.length === 0) {
+      void loadConnectors();
+    }
+  }, [initialConnectors.length, initialJobs.length, loadJobs, loadConnectors]);
 
   useEffect(() => {
     if (!jobs.some((job) => !TERMINAL_STATUSES.includes(job.status))) return undefined;
-    const id = window.setInterval(() => { void loadJobs(); }, 5000);
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadJobs();
+      }
+    }, 5000);
     return () => window.clearInterval(id);
   }, [jobs, loadJobs]);
 
   const stats = useMemo(() => ({
     total: jobs.length,
     running: jobs.filter((job) => !TERMINAL_STATUSES.includes(job.status)).length,
-    published: jobs.filter((job) => ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(job.status)).length,
-    failed: jobs.filter((job) => ['FAILED', 'VALIDATION_FAILED', 'MANUAL_REVIEW', 'AUTH_PENDING'].includes(job.status)).length,
+    published: jobs.filter((job) => job.status === 'PUBLISHED').length,
+    failed: jobs.filter((job) => ['FAILED', 'VALIDATION_FAILED', 'PARTIALLY_PUBLISHED', 'MANUAL_REVIEW', 'AUTH_PENDING'].includes(job.status)).length,
   }), [jobs]);
 
   const createValidationMessage = getBootstrapValidationMessage(formData);
@@ -691,8 +714,7 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
       closeCreateModal();
       await loadJobs();
     } catch (error: any) {
-      const message = error.response?.data?.message || error.message || '创建初始化任务失败';
-      setCreateError(typeof message === 'string' ? message : JSON.stringify(message));
+      setCreateError(extractApiErrorMessage(error, '创建初始化任务失败'));
     } finally {
       setCreating(false);
     }
@@ -738,8 +760,7 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
       closeReactivateModal();
       await loadJobs();
     } catch (error: any) {
-      const message = error.response?.data?.message || error.message || '重新激活初始化任务失败';
-      setReactivateError(typeof message === 'string' ? message : JSON.stringify(message));
+      setReactivateError(extractApiErrorMessage(error, '重新激活初始化任务失败'));
     } finally {
       setReactivating(false);
     }
@@ -773,14 +794,24 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
                 const status = getStatusMeta(job);
                 const accessMode = resolveAccessModeFromJob(job);
                 const displayAccessMode = resolveDisplayAccessModeFromJob(job);
+                const failureMessage = getBootstrapFailureMessage(job);
                 const canReactivate = ['FAILED', 'VALIDATION_FAILED', 'PARTIALLY_PUBLISHED', 'MANUAL_REVIEW', 'CONNECTOR_DELETED', 'AUTH_PENDING'].includes(status.code);
-                const canDelete = ['FAILED', 'VALIDATION_FAILED', 'MANUAL_REVIEW', 'CONNECTOR_DELETED', 'AUTH_PENDING'].includes(status.code)
-                  || (['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(status.code) && !job.connectorId);
+                const canDelete = ['FAILED', 'VALIDATION_FAILED', 'PARTIALLY_PUBLISHED', 'MANUAL_REVIEW', 'CONNECTOR_DELETED', 'AUTH_PENDING'].includes(status.code)
+                  || (status.code === 'PUBLISHED' && !job.connectorId);
                 return (
                   <tr key={job.id}>
                     <td className="px-4 py-3"><div className="text-sm font-medium text-gray-900">{job.name || `任务 #${job.id.substring(0, 8)}`}</div><div className="text-xs text-gray-500">{job.oaUrl || job.openApiUrl || '-'}{` · ${IDENTITY_SCOPE_META[normalizeIdentityScope(job.identityScope)].badge}`}</div></td>
                     <td className="hidden px-4 py-3 sm:table-cell"><span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">{RESOLVED_ACCESS_MODE_META[displayAccessMode].badge}</span></td>
-                    <td className="px-4 py-3"><span className={`rounded-full px-2 py-0.5 text-xs font-medium ${status.tone}`}>{status.label}</span></td>
+                    <td className="px-4 py-3">
+                      <div className="space-y-1">
+                        <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${status.tone}`}>{status.label}</span>
+                        {failureMessage && (
+                          <div className="max-w-xs whitespace-normal break-words text-xs leading-5 text-red-600">
+                            {failureMessage}
+                          </div>
+                        )}
+                      </div>
+                    </td>
                     <td className="hidden px-4 py-3 text-xs text-gray-500 md:table-cell">{formatDate(job.createdAt)}</td>
                     <td className="px-4 py-3 text-right"><div className="flex items-center justify-end gap-2"><Link href={`/bootstrap/${job.id}`} className="text-xs font-medium text-blue-600 hover:text-blue-800">详情</Link>{canReactivate && <button onClick={() => openReactivateModal(job)} className="text-xs font-medium text-orange-600 hover:text-orange-800">重新激活</button>}{canDelete && <button onClick={() => setDeleteConfirm(job)} className="text-xs font-medium text-red-600 hover:text-red-800">删除</button>}</div></td>
                   </tr>
@@ -794,7 +825,7 @@ export default function BootstrapContent({ initialJobs }: { initialJobs: Bootstr
 
         {reactivateJob && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl bg-white shadow-xl"><div className="flex items-center justify-between border-b border-gray-200 px-8 py-5"><div><h2 className="text-xl font-bold text-gray-900">重新激活初始化任务</h2><p className="mt-0.5 text-sm text-gray-500">{reactivateJob.name || `任务 #${reactivateJob.id.substring(0, 8)}`}</p></div><button onClick={closeReactivateModal} className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-gray-100"><i className="fas fa-times text-gray-500"></i></button></div><div className="flex-1 space-y-6 overflow-y-auto px-8 py-6">{reactivateError && <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">{reactivateError}</div>}<div className="rounded-lg border border-blue-100 bg-blue-50/80 px-4 py-3 text-xs leading-5 text-blue-800">重新激活会重新创建该任务对应的连接器，并恢复这条初始化任务导入的流程。</div><div className="space-y-3"><label className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${reactivateMode === 'reuse' ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:bg-gray-50'}`} onClick={() => setReactivateMode('reuse')}><input type="radio" checked={reactivateMode === 'reuse'} readOnly className="mt-0.5" /><div><p className="text-sm font-medium text-gray-900">复用历史材料</p><p className="mt-0.5 text-xs text-gray-500">沿用这条初始化任务上次的材料，恢复它原先导入的流程。</p></div></label><label className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${reactivateMode === 'new' ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:bg-gray-50'}`} onClick={() => setReactivateMode('new')}><input type="radio" checked={reactivateMode === 'new'} readOnly className="mt-0.5" /><div><p className="text-sm font-medium text-gray-900">换新材料</p><p className="mt-0.5 text-xs text-gray-500">切换接入方式或重新上传新的初始化内容。</p></div></label></div><ModeCards value={reactivateDoc.accessMode} onChange={(accessMode) => setReactivateDoc((prev) => ({ ...prev, accessMode }))} /><BasicFields state={reactivateDoc} onChange={setReactivateDoc} />{reactivateMode === 'new' && (reactivateDoc.accessMode === 'backend_api' ? <ApiDocFields uploadFileName={reactivateFileName} onFileUpload={(event) => handleFileUpload(event, setReactivateDoc, 'apiDocContent', setReactivateFileName)} /> : <FlowFields state={reactivateDoc} onChange={setReactivateDoc} uploadFileName={reactivateFlowFileName} onFileUpload={(event) => handleFileUpload(event, setReactivateDoc, 'pageFlowContent', setReactivateFlowFileName)} />)}<AdvancedFields state={reactivateDoc} onChange={setReactivateDoc} showPlatformFields={reactivateDoc.accessMode !== 'backend_api'} /></div><div className="flex items-center gap-3 border-t border-gray-200 bg-gray-50 px-8 py-5"><button onClick={closeReactivateModal} className="rounded-lg border border-gray-300 px-5 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-100">取消</button><div className="flex-1">{reactivateValidationMessage && <p className="text-xs text-amber-700">{reactivateValidationMessage}</p>}</div><button onClick={handleReactivate} disabled={reactivating || (reactivateMode === 'new' && Boolean(reactivateValidationMessage))} title={reactivateValidationMessage || undefined} className="rounded-lg bg-blue-600 px-6 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">{reactivating ? '处理中...' : '重新激活'}</button></div></div></div>}
 
-        {deleteConfirm && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><div className="w-full max-w-sm rounded-2xl bg-white shadow-xl"><div className="px-6 py-5"><h3 className="text-base font-bold text-gray-900">删除初始化任务</h3><p className="mt-2 text-sm text-gray-600">{deleteConfirm.connectorId && ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(deleteConfirm.status) ? '要彻底删除这个系统，请先在连接器管理中删除连接器。连接器删除后，其关联流程会一并删除；然后才能回来删除这条初始化记录。' : '这会永久删除当前初始化任务及其相关产物。'}</p></div><div className="flex gap-3 border-t border-gray-200 px-6 py-4"><button onClick={() => setDeleteConfirm(null)} className="flex-1 rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50">关闭</button>{!(deleteConfirm.connectorId && ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(deleteConfirm.status)) && <button onClick={async () => { if (!deleteConfirm) return; setDeleting(true); try { await apiClient.delete(`/bootstrap/jobs/${deleteConfirm.id}`); setDeleteConfirm(null); await loadJobs(); } catch { /* deletion failed — keep dialog open so user can retry */ } finally { setDeleting(false); } }} disabled={deleting} className="flex-1 rounded-lg bg-red-600 py-2.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50">{deleting ? '删除中...' : '删除'}</button>}</div></div></div>}
+        {deleteConfirm && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"><div className="w-full max-w-sm rounded-2xl bg-white shadow-xl"><div className="px-6 py-5"><h3 className="text-base font-bold text-gray-900">删除初始化任务</h3><p className="mt-2 text-sm text-gray-600">{deleteConfirm.connectorId && deleteConfirm.status === 'PUBLISHED' ? '要彻底删除这个系统，请先在连接器管理中删除连接器。连接器删除后，其关联流程会一并删除；然后才能回来删除这条初始化记录。' : '这会永久删除当前初始化任务及其相关产物。'}</p></div><div className="flex gap-3 border-t border-gray-200 px-6 py-4"><button onClick={() => setDeleteConfirm(null)} className="flex-1 rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50">关闭</button>{!(deleteConfirm.connectorId && deleteConfirm.status === 'PUBLISHED') && <button onClick={async () => { if (!deleteConfirm) return; setDeleting(true); try { await apiClient.delete(`/bootstrap/jobs/${deleteConfirm.id}`); setDeleteConfirm(null); await loadJobs(); } catch { /* deletion failed — keep dialog open so user can retry */ } finally { setDeleting(false); } }} disabled={deleting} className="flex-1 rounded-lg bg-red-600 py-2.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50">{deleting ? '删除中...' : '删除'}</button>}</div></div></div>}
       </div>
     </main>
   );

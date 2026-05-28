@@ -1,0 +1,42 @@
+@startuml
+title 登录认证功能状态图
+
+left to right direction
+hide empty description
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 75
+skinparam nodesep 45
+skinparam ArrowFontSize 11
+skinparam stateFontSize 12
+
+state "未登录" as LoggedOut
+state "跳转认证\n中心" as Redirecting
+state "认证中" as Authenticating
+state "授权码回调" as Callback
+state "校验状态\n参数" as VerifyState
+state "交换访问\n令牌" as ExchangeToken
+state "获取用户\n信息" as FetchProfile
+state "同步本地\n用户" as SyncUser
+state "签发本地\n会话" as IssueSession
+state "已登录" as LoggedIn
+state "认证失败" as AuthFailed
+
+[*] --> LoggedOut
+LoggedOut --> Redirecting : 发起统一认证
+Redirecting --> Authenticating : 跳转到第三方认证页
+Authenticating --> Callback : 认证成功 /\n返回 code、state
+Authenticating --> AuthFailed : 取消登录或认证失败
+Callback --> VerifyState : 提交授权码
+VerifyState --> ExchangeToken : [state\n合法]
+VerifyState --> AuthFailed : [state\n非法]
+ExchangeToken --> FetchProfile : [令牌交换\n成功]
+ExchangeToken --> AuthFailed : [令牌交换\n失败]
+FetchProfile --> SyncUser : 获取用户资料\n成功
+FetchProfile --> AuthFailed : 获取用户资料\n失败
+SyncUser --> IssueSession : upsert 用户完成
+IssueSession --> LoggedIn : 签发\nsessionToken
+AuthFailed --> LoggedOut : 重新登录
+LoggedIn --> [*]
+
+@enduml

@@ -9,6 +9,7 @@ import {
   parsePageFlowDefinitions,
   shouldExposePageFieldToApplicant,
   toExecutionModesFromRuntimeManifest,
+  withDirectLinkRuntimeCompletionKind,
 } from '@uniflow/shared-types';
 import { PrismaService } from '../common/prisma.service';
 import { CreateProcessTemplateDto } from './dto/create-process-template.dto';
@@ -47,6 +48,22 @@ type ProcessLibraryItem = {
     identityScope: string;
     oaType: string;
     oclLevel: string;
+  } | null;
+};
+
+type ProcessLibrarySummaryItem = {
+  id: string;
+  processCode: string;
+  processName: string;
+  processCategory: string | null;
+  version: number;
+  status: string;
+  falLevel: string | null;
+  uiHints: Record<string, any> | null;
+  sourceType: 'published';
+  connector?: {
+    id: string;
+    name: string;
   } | null;
 };
 
@@ -158,6 +175,77 @@ export class ProcessLibraryService {
       uiHints: (template.uiHints as Record<string, any> | null) || null,
       createdAt: template.createdAt,
       updatedAt: template.updatedAt,
+      sourceType: 'published',
+      connector: template.connector,
+    }));
+
+    return [...publishedItems].sort((a, b) => {
+      const categoryCompare = (a.processCategory || '').localeCompare(b.processCategory || '', 'zh-CN');
+      if (categoryCompare !== 0) {
+        return categoryCompare;
+      }
+
+      return a.processName.localeCompare(b.processName, 'zh-CN');
+    });
+  }
+
+  async listSummary(
+    tenantId: string,
+    category?: string,
+    connectorId?: string,
+    access?: ProcessLibraryAccessContext,
+  ) {
+    const connectorScopeFilter = this.buildConnectorScopeFilter(access);
+    const publishedTemplates = await this.prisma.processTemplate.findMany({
+      where: {
+        tenantId,
+        status: 'published',
+        connector: {
+          is: {
+            tenantId,
+            bootstrapJobs: {
+              some: {},
+            },
+            ...(connectorScopeFilter || {}),
+          },
+        },
+        ...(category && { processCategory: category }),
+        ...(connectorId && { connectorId }),
+      },
+      select: {
+        id: true,
+        processCode: true,
+        processName: true,
+        processCategory: true,
+        version: true,
+        status: true,
+        falLevel: true,
+        uiHints: true,
+        connector: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+      },
+      orderBy: [
+        { processCategory: 'asc' },
+        { processName: 'asc' },
+      ],
+    });
+
+    const publishedItems: ProcessLibrarySummaryItem[] = publishedTemplates.map((template) => ({
+      id: template.id,
+      processCode: template.processCode,
+      processName: normalizeProcessName({
+        processName: template.processName,
+        processCode: template.processCode,
+      }),
+      processCategory: template.processCategory || null,
+      version: template.version,
+      status: template.status,
+      falLevel: template.falLevel,
+      uiHints: (template.uiHints as Record<string, any> | null) || null,
       sourceType: 'published',
       connector: template.connector,
     }));
@@ -562,7 +650,7 @@ export class ProcessLibraryService {
         in: connectorIds,
       },
       status: {
-        in: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
+        in: ['PUBLISHED'],
       },
     } satisfies Prisma.BootstrapJobWhereInput;
     const flowIrSelection = {
@@ -713,7 +801,9 @@ export class ProcessLibraryService {
     if (!this.hasValidationResult(uiHints)) {
       return null;
     }
-    return (uiHints as Record<string, any>).validationResult as Record<string, any>;
+    return this.normalizeReservedValidationResult(
+      (uiHints as Record<string, any>).validationResult as Record<string, any>,
+    );
   }
 
   private extractRuntimeValidation(job: any) {
@@ -789,17 +879,24 @@ export class ProcessLibraryService {
     }
 
     const rawStatus = String(validation.status || '').trim();
-    const status = rawStatus === 'passed'
-      ? 'passed'
-      : rawStatus === 'partial'
-        ? 'blocked'
-        : rawStatus || 'failed';
+    const status = validation.validationSkipped === true
+      ? 'pending'
+      : rawStatus === 'passed'
+        ? 'passed'
+        : rawStatus === 'partial'
+          ? 'blocked'
+          : rawStatus || 'failed';
 
     return {
       status,
-      reason: String(validation.reason || '').trim() || '初始化中心已完成流程校验。',
+      reason: String(validation.reason || '').trim() || (validation.validationSkipped === true
+        ? '初始化校验未执行：当前配置关闭了真实 runtime 校验，流程不能视为验证通过。'
+        : '初始化中心已完成流程校验。'),
       ...(checkedAt ? { checkedAt: checkedAt.toISOString() } : {}),
-      checkedMode: 'bootstrap_validation',
+      checkedMode: String(validation.checkedMode || '').trim() || (validation.validationSkipped === true
+        ? 'bootstrap_validation_reserved'
+        : 'bootstrap_validation'),
+      ...(validation.validationSkipped === true ? { validationSkipped: true } : {}),
       ...(validation.failureType !== undefined ? { failureType: validation.failureType } : {}),
       ...(validation.repairable !== undefined ? { repairable: validation.repairable } : {}),
       ...(validation.endpointCheckedCount !== undefined ? { endpointCheckedCount: validation.endpointCheckedCount } : {}),
@@ -807,6 +904,27 @@ export class ProcessLibraryService {
       ...(validation.endpointFailedCount !== undefined ? { endpointFailedCount: validation.endpointFailedCount } : {}),
       ...(Array.isArray(validation.failedEndpoints) ? { failedEndpoints: validation.failedEndpoints } : {}),
       ...(validation.error !== undefined ? { error: validation.error } : {}),
+    };
+  }
+
+  private normalizeReservedValidationResult(validation: Record<string, any> | null | undefined) {
+    if (!validation || typeof validation !== 'object' || Array.isArray(validation)) {
+      return null;
+    }
+
+    if (validation.validationSkipped !== true) {
+      return validation;
+    }
+
+    const normalizedStatus = String(validation.status || '').trim().toLowerCase();
+    return {
+      ...validation,
+      status: normalizedStatus === 'pending' || normalizedStatus === 'blocked'
+        ? normalizedStatus
+        : 'pending',
+      reason: String(validation.reason || '').trim()
+        || '初始化校验未执行：当前配置关闭了真实 runtime 校验，流程不能视为验证通过。',
+      checkedMode: String(validation.checkedMode || '').trim() || 'bootstrap_validation_reserved',
     };
   }
 
@@ -939,6 +1057,7 @@ export class ProcessLibraryService {
     const uiHints = currentTemplate?.uiHints && typeof currentTemplate.uiHints === 'object' && !Array.isArray(currentTemplate.uiHints)
       ? currentTemplate.uiHints as Record<string, any>
       : {};
+    const validationUiHints = this.buildDraftValidationUiHints(uiHints);
     if (!this.bootstrapRuntimeProbeValidationService) {
       throw new Error('BootstrapRuntimeProbeValidationService is unavailable');
     }
@@ -948,7 +1067,7 @@ export class ProcessLibraryService {
       connectorId: input.connectorId,
       processCode: input.processCode,
       processName: input.processName,
-      uiHints,
+      uiHints: validationUiHints,
       userId: input.userId,
       accessMode: input.accessMode,
     });
@@ -1050,7 +1169,7 @@ export class ProcessLibraryService {
       ? { ...(existing.uiHints as Record<string, any>) }
       : {};
     const previousValidation = uiHints.validationResult && typeof uiHints.validationResult === 'object' && !Array.isArray(uiHints.validationResult)
-      ? uiHints.validationResult as Record<string, any>
+      ? this.normalizeReservedValidationResult(uiHints.validationResult as Record<string, any>) || {}
       : {};
 
     const updated = await this.prisma.processTemplate.update({
@@ -1084,6 +1203,36 @@ export class ProcessLibraryService {
 
   private isDirectLinkDefinition(definition: Record<string, any> | null | undefined) {
     return isDirectLinkPageFlowDefinition(definition);
+  }
+
+  private buildDraftValidationUiHints(uiHints: Record<string, any>) {
+    const nextUiHints = { ...uiHints };
+    const runtimeManifest = nextUiHints.runtimeManifest && typeof nextUiHints.runtimeManifest === 'object' && !Array.isArray(nextUiHints.runtimeManifest)
+      ? { ...(nextUiHints.runtimeManifest as Record<string, any>) }
+      : null;
+    const runtimeDefinition = runtimeManifest?.definition && typeof runtimeManifest.definition === 'object' && !Array.isArray(runtimeManifest.definition)
+      ? runtimeManifest.definition as Record<string, any>
+      : null;
+    const pageFlowDefinition = nextUiHints.pageFlowDefinition && typeof nextUiHints.pageFlowDefinition === 'object' && !Array.isArray(nextUiHints.pageFlowDefinition)
+      ? nextUiHints.pageFlowDefinition as Record<string, any>
+      : null;
+
+    if (runtimeDefinition && this.isDirectLinkDefinition(runtimeDefinition)) {
+      runtimeManifest!.definition = withDirectLinkRuntimeCompletionKind({
+        definition: runtimeDefinition as any,
+        completionKind: 'draft',
+      });
+      nextUiHints.runtimeManifest = runtimeManifest;
+    }
+
+    if (pageFlowDefinition && this.isDirectLinkDefinition(pageFlowDefinition)) {
+      nextUiHints.pageFlowDefinition = withDirectLinkRuntimeCompletionKind({
+        definition: pageFlowDefinition as any,
+        completionKind: 'draft',
+      });
+    }
+
+    return nextUiHints;
   }
 
   private hasNetworkRequest(value: unknown) {
@@ -1543,17 +1692,30 @@ export class ProcessLibraryService {
       }
 
       const nextVersion = (latestTemplate?.version || 0) + 1;
-      const submitModes = payload.hasApiSubmit
-        ? ['api']
-        : (payload.hasUrlSubmit ? ['url'] : (payload.hasRpaSubmit ? ['vision'] : []));
-      const queryModes = payload.hasApiQuery
-        ? ['api']
-        : (payload.hasUrlQuery ? ['url'] : (payload.hasRpaQuery ? ['vision'] : []));
       const primaryApiTool = payload.apiTools.find((tool) => tool.category === 'submit');
+      const publishedDefinition = this.isDirectLinkDefinition(payload.definition)
+        ? withDirectLinkRuntimeCompletionKind({
+          definition: payload.definition as any,
+          completionKind: 'submitted',
+        })
+        : payload.definition;
+      const publishedRuntimeDefinition = this.isDirectLinkDefinition(publishedDefinition)
+        ? this.ensureDirectLinkQueryRuntime(publishedDefinition as Record<string, any>)
+        : publishedDefinition;
+      const submitModes = this.isDirectLinkDefinition(publishedRuntimeDefinition)
+        ? (this.hasNetworkRequest(publishedRuntimeDefinition.runtime?.networkSubmit) ? ['url'] : [])
+        : (payload.hasApiSubmit
+          ? ['api']
+          : (payload.hasRpaSubmit ? ['vision'] : []));
+      const queryModes = this.isDirectLinkDefinition(publishedRuntimeDefinition)
+        ? (this.hasNetworkRequest(publishedRuntimeDefinition.runtime?.networkStatus) ? ['url'] : [])
+        : (payload.hasApiQuery
+          ? ['api']
+          : (payload.hasRpaQuery ? ['vision'] : []));
       const runtimeManifest = buildProcessRuntimeManifest({
         submitPaths: submitModes,
         queryStatusPaths: queryModes,
-        definition: payload.definition as any,
+        definition: publishedRuntimeDefinition as any,
         endpoints: payload.apiTools.map((tool) => ({
           path: tool.apiEndpoint,
           method: tool.httpMethod,
@@ -1564,7 +1726,7 @@ export class ProcessLibraryService {
       const uiHints = {
         runtimeManifest,
         executionModes,
-        pageFlowDefinition: payload.definition,
+        pageFlowDefinition: publishedRuntimeDefinition,
         source: 'process_library_manual',
         ...(primaryApiTool
           ? {
@@ -1674,6 +1836,25 @@ export class ProcessLibraryService {
     });
 
     return template;
+  }
+
+  private ensureDirectLinkQueryRuntime(definition: Record<string, any>) {
+    const runtime = definition.runtime && typeof definition.runtime === 'object' && !Array.isArray(definition.runtime)
+      ? definition.runtime as Record<string, any>
+      : {};
+    const existingNetworkStatus = runtime.networkStatus && typeof runtime.networkStatus === 'object' && !Array.isArray(runtime.networkStatus)
+      ? runtime.networkStatus as Record<string, any>
+      : {};
+    if (Object.keys(existingNetworkStatus).length > 0) {
+      return definition;
+    }
+
+    return {
+      ...definition,
+      runtime: {
+        ...runtime,
+      },
+    };
   }
 
   private buildApiUiHintsEndpoints(apiTools: ProcessLibraryApiToolDefinition[]) {

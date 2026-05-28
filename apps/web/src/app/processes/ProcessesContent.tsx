@@ -53,8 +53,12 @@ export default function ProcessesContent({ initialProcesses }: { initialProcesse
   const [searchTerm, setSearchTerm] = useState('');
 
   useEffect(() => {
-    apiClient.get('/process-library').then((res) => setProcesses(res.data)).catch(() => {});
-  }, []);
+    if (initialProcesses.length > 0) {
+      return;
+    }
+
+    apiClient.get('/process-library?view=summary').then((res) => setProcesses(res.data)).catch(() => {});
+  }, [initialProcesses.length]);
 
   const filteredProcesses = processes.filter((p) =>
     (p.processName || '').includes(searchTerm)

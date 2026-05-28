@@ -237,4 +237,146 @@ describe('ModelingToolsService', () => {
     expect(beta?.sourceExcerpt).toContain('流程乙');
     expect(beta?.sourceExcerpt).not.toContain('flow_alpha');
   });
+
+  it('keeps executable field bindings semantic_only until strong runtime truth exists', () => {
+    const sourceBundle: any = {
+      jobId: 'job-4',
+      tenantId: 'tenant-1',
+      connectorName: '示例 OA',
+      oaUrl: 'https://oa.example.com',
+      status: 'CREATED',
+      identityScope: 'teacher',
+      accessMode: 'direct_link',
+      bootstrapMode: 'page_flow_only',
+      hasAuthSeed: false,
+      sources: [
+        {
+          id: 'source-4',
+          sourceType: 'page_source_structured',
+          sourceContent: JSON.stringify({
+            flows: [
+              {
+                processCode: 'flow_runtime_hints_only',
+                processName: '带运行线索的流程',
+                fields: [
+                  {
+                    key: 'title',
+                    label: '标题',
+                    type: 'text',
+                    required: true,
+                  },
+                  {
+                    key: 'category',
+                    label: '类型',
+                    type: 'select',
+                    required: true,
+                    options: [{ label: 'A', value: 'A' }],
+                  },
+                  {
+                    key: 'attachment',
+                    label: '附件',
+                    type: 'file',
+                    required: true,
+                  },
+                ],
+                runtime: {
+                  preflight: {
+                    steps: [
+                      {
+                        type: 'evaluate',
+                        builtin: 'capture_form_submit',
+                        options: {
+                          fieldMappings: [
+                            {
+                              fieldKey: 'title',
+                              target: {
+                                selector: '#field0001',
+                                requestFieldName: '_json_params.masterData.field0001',
+                              },
+                            },
+                            {
+                              fieldKey: 'category',
+                              target: {
+                                selector: '#field0002',
+                                requestFieldName: '_json_params.masterData.field0002',
+                              },
+                              options: [{ label: 'A', value: 'A' }],
+                            },
+                          ],
+                          fileMappings: [
+                            {
+                              fieldKey: 'attachment',
+                              target: {
+                                selector: '#file_field',
+                                requestFieldName: '_json_params.files.attachment',
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                  networkSubmit: {
+                    url: 'https://oa.example.com/flow_runtime_hints_only/save',
+                    method: 'POST',
+                  },
+                },
+              },
+            ],
+          }),
+          metadata: {
+            sourceMaturity: 'executable',
+          },
+        },
+      ],
+    };
+
+    const [flowModel] = service.buildDraftFlowModelArtifacts(sourceBundle);
+    expect(flowModel).toBeDefined();
+
+    const titleField = flowModel.fieldSemantics.find((field) => field.fieldKey === 'title');
+    const categoryField = flowModel.fieldSemantics.find((field) => field.fieldKey === 'category');
+    const attachmentField = flowModel.fieldSemantics.find((field) => field.fieldKey === 'attachment');
+
+    expect(titleField).toEqual(expect.objectContaining({
+      contractStatus: 'semantic_only',
+      contractEvidence: expect.arrayContaining(['dom_binding', 'request_binding']),
+    }));
+    expect(categoryField).toEqual(expect.objectContaining({
+      contractStatus: 'semantic_only',
+      contractEvidence: expect.arrayContaining(['dom_binding', 'request_binding', 'option_binding']),
+    }));
+    expect(attachmentField).toEqual(expect.objectContaining({
+      contractStatus: 'semantic_only',
+      contractEvidence: expect.arrayContaining(['dom_binding', 'request_binding', 'upload_binding']),
+    }));
+    expect(flowModel.verificationState.semanticOnlyFieldCount).toBe(3);
+    expect(flowModel.verificationState.runtimeVerifiedFieldCount).toBe(0);
+  });
+
+  it('allows strong runtime truth to promote a field contract', () => {
+    const status = (service as any).resolveFieldContractStatus(
+      { key: 'title', label: '标题', type: 'text' },
+      'executable',
+      ['dom_binding', 'request_binding', 'readback_verified'],
+    );
+    const evidence = (service as any).resolveFieldContractEvidence(
+      {
+        key: 'title',
+        label: '标题',
+        type: 'text',
+        selector: '#field0001',
+        requestFieldName: '_json_params.masterData.field0001',
+      },
+      status,
+      ['dom_binding', 'request_binding', 'readback_verified'],
+    );
+
+    expect(status).toBe('runtime_verified');
+    expect(evidence).toEqual(expect.arrayContaining([
+      'dom_binding',
+      'request_binding',
+      'readback_verified',
+    ]));
+  });
 });

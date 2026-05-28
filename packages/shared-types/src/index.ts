@@ -303,7 +303,18 @@ export interface Submission {
   idempotencyKey: string;
   formData: Record<string, any>;
   oaSubmissionId?: string;
-  status: 'draft_saved' | 'pending' | 'submitted' | 'approved' | 'rejected' | 'failed' | 'cancelled';
+  status:
+    | 'draft_saved'
+    | 'draft_unconfirmed'
+    | 'pending'
+    | 'accepted'
+    | 'confirming'
+    | 'submitted'
+    | 'submitted_unconfirmed'
+    | 'approved'
+    | 'rejected'
+    | 'failed'
+    | 'cancelled';
   submitResult?: Record<string, any>;
   errorMsg?: string;
   submittedAt?: Date;
@@ -598,6 +609,84 @@ export function isRuntimeVerifiedPageField(
   return false;
 }
 
+export function isSemanticOnlyPageField(
+  field: Pick<PageFieldBinding, 'verification'> | null | undefined,
+) {
+  return String(field?.verification?.status || '').trim().toLowerCase() === 'semantic_only';
+}
+
+export function collectExecutablePageFieldKeys(definition: Record<string, any> | null | undefined) {
+  const keys = new Set<string>();
+  const collectFromSteps = (steps: unknown) => {
+    if (!Array.isArray(steps)) {
+      return;
+    }
+    for (const step of steps) {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) {
+        continue;
+      }
+      const fieldKey = String((step as Record<string, any>).fieldKey || '').trim();
+      if (fieldKey) {
+        keys.add(fieldKey);
+      }
+    }
+  };
+
+  collectFromSteps(definition?.actions?.submit?.steps);
+  collectFromSteps(definition?.actions?.queryStatus?.steps);
+  collectFromSteps(definition?.runtime?.preflight?.steps);
+
+  const collectFromNetworkMapping = (value: unknown) => {
+    if (!value || typeof value !== 'object') {
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        collectFromNetworkMapping(item);
+      }
+      return;
+    }
+
+    const record = value as Record<string, any>;
+    const source = String(record.source || '').trim();
+    if (source.startsWith('formData.')) {
+      const key = source.slice('formData.'.length).split(/[.[\]]/u)[0]?.trim();
+      if (key) {
+        keys.add(key);
+      }
+    }
+    for (const item of Object.values(record)) {
+      collectFromNetworkMapping(item);
+    }
+  };
+
+  collectFromNetworkMapping(definition?.runtime?.networkSubmit);
+  collectFromNetworkMapping(definition?.runtime?.networkStatus);
+  return keys;
+}
+
+export function isHardRuntimePageField(
+  field: PageFieldBinding | null | undefined,
+  executableFieldKeys?: Set<string>,
+) {
+  const fieldKey = String(field?.key || '').trim();
+  return Boolean(
+    fieldKey
+    && (
+      executableFieldKeys?.has(fieldKey)
+      || isRuntimeVerifiedPageField(field)
+    ),
+  );
+}
+
+export function isRuntimeCandidateOnlyPageField(
+  field: PageFieldBinding | null | undefined,
+  executableFieldKeys?: Set<string>,
+) {
+  return isSemanticOnlyPageField(field)
+    && !isHardRuntimePageField(field, executableFieldKeys);
+}
+
 export function annotatePageFieldWithRuntimeContract(
   field: PageFieldBinding,
   contract?: RuntimeFieldContract | null,
@@ -766,6 +855,14 @@ export interface PageNetworkRequestDefinition {
     statusPath?: string;
     messagePath?: string;
   };
+}
+
+export interface LearnedQueryRuntimeDefinition {
+  deliveryPath: 'url';
+  networkStatus?: PageNetworkRequestDefinition;
+  queryStatusAction?: PageActionDefinition;
+  matchedRecordIds: string[];
+  evidenceSource: 'observed_query_execution' | 'observed_browser_readback';
 }
 
 export const API_DELIVERY_PATH = 'api';
@@ -1260,6 +1357,12 @@ export interface AgentResultPacket {
     externalSubmissionId?: string;
     status?: string;
     message?: string;
+    exists?: boolean;
+    found?: boolean;
+    recordExists?: boolean;
+    businessRecordExists?: boolean;
+    businessRecordId?: string;
+    businessRecordIds?: string[];
   };
   fallbackHint?: {
     shouldFallback: boolean;
@@ -1445,6 +1548,7 @@ export function normalizeDirectLinkPageFlowDefinition(input: {
   const platform = asRecord(flow.platform);
   const runtime = asRecord(flow.runtime);
   const existingNetworkSubmit = asRecord(runtime.networkSubmit);
+  const existingNetworkStatus = asRecord(runtime.networkStatus);
   const existingPreflight = asRecord(runtime.preflight);
   const existingPreflightSteps = Array.isArray(existingPreflight.steps)
     ? (existingPreflight.steps as PageStepDefinition[]).map((step) => ({ ...step }))
@@ -1473,11 +1577,52 @@ export function normalizeDirectLinkPageFlowDefinition(input: {
     || input.businessBaseUrl
     || '',
   ).trim();
-  const completionKind = normalizeCompletionKind(existingNetworkSubmit.completionKind)
-    || inferDirectLinkCompletionKind(submitSteps, preflightSteps);
+  const completionKind = resolveDirectLinkCompletionKind(
+    existingNetworkSubmit.completionKind,
+    submitSteps,
+    preflightSteps,
+  );
+  const normalizedPreflightSteps = withDirectLinkCaptureCompletionKind(preflightSteps, completionKind);
   const browserProvider = normalizeBrowserProvider(runtime.browserProvider) || 'playwright';
   const snapshotMode = normalizeSnapshotMode(runtime.snapshotMode) || 'structured-text';
   const successMode = normalizeSuccessMode(existingNetworkSubmit.successMode) || 'http2xx';
+  const nextRuntime: PageRuntimeDefinition = {
+    ...runtime,
+    executorMode: 'http',
+    browserProvider,
+    headless: false,
+    snapshotMode,
+    preflight: {
+      ...existingPreflight,
+      steps: normalizedPreflightSteps,
+    },
+    networkSubmit: {
+      url: String(existingNetworkSubmit.url || '').trim() || '{{preflight.submitCapture.action}}',
+      method: String(existingNetworkSubmit.method || '').trim() || '{{preflight.submitCapture.method}}',
+      bodyMode: String(existingNetworkSubmit.bodyMode || '').trim() || '{{preflight.submitBodyMode}}',
+      successMode,
+      completionKind,
+      headers: {
+        Origin: '{{preflight.submitOrigin}}',
+        Referer: '{{jumpUrl}}',
+        ...(asRecord(existingNetworkSubmit.headers) as Record<string, any>),
+      },
+      body: existingNetworkSubmit.body || {
+        source: 'preflight.submitFields',
+      },
+      ...(existingNetworkSubmit.responseMapping ? { responseMapping: existingNetworkSubmit.responseMapping } : {}),
+    },
+  };
+  if (Object.keys(existingNetworkStatus).length > 0) {
+    const existingStatusUrl = String(existingNetworkStatus.url || '').trim();
+    if (existingStatusUrl) {
+      nextRuntime.networkStatus = {
+        ...(existingNetworkStatus as Record<string, any>),
+        url: existingStatusUrl,
+        completionKind,
+      } as PageNetworkRequestDefinition;
+    }
+  }
 
   return {
     ...flow,
@@ -1500,39 +1645,576 @@ export function normalizeDirectLinkPageFlowDefinition(input: {
       : {
           actions: undefined,
         }),
-    runtime: {
-      ...runtime,
-      executorMode: 'http',
-      browserProvider,
-      headless: false,
-      snapshotMode,
-      preflight: {
-        ...existingPreflight,
-        steps: preflightSteps,
-      },
-      networkSubmit: {
-        url: String(existingNetworkSubmit.url || '').trim() || '{{preflight.submitCapture.action}}',
-        method: String(existingNetworkSubmit.method || '').trim() || '{{preflight.submitCapture.method}}',
-        bodyMode: String(existingNetworkSubmit.bodyMode || '').trim() || '{{preflight.submitBodyMode}}',
-        successMode,
-        completionKind,
-        headers: {
-          Origin: '{{preflight.submitOrigin}}',
-          Referer: '{{jumpUrl}}',
-          ...(asRecord(existingNetworkSubmit.headers) as Record<string, any>),
-        },
-        body: existingNetworkSubmit.body || {
-          source: 'preflight.submitFields',
-        },
-        ...(existingNetworkSubmit.responseMapping ? { responseMapping: existingNetworkSubmit.responseMapping } : {}),
-      },
-    },
+    runtime: nextRuntime,
     metadata: {
       ...metadata,
       accessMode: 'direct_link',
       sourceType: 'direct_link',
     },
   };
+}
+
+export function withDirectLinkRuntimeCompletionKind(input: {
+  definition: PageFlowDefinition;
+  completionKind: 'draft' | 'submitted';
+}): PageFlowDefinition {
+  const flow = JSON.parse(JSON.stringify(input.definition || {})) as PageFlowDefinition;
+  if (!isDirectLinkPageFlowDefinition(flow)) {
+    return flow;
+  }
+
+  const runtime = asRecord(flow.runtime);
+  const existingNetworkSubmit = asRecord(runtime.networkSubmit);
+  const existingPreflight = asRecord(runtime.preflight);
+  const existingPreflightSteps = Array.isArray(existingPreflight.steps)
+    ? (existingPreflight.steps as PageStepDefinition[]).map((step) => ({ ...step }))
+    : [];
+  const nextRuntime: Record<string, any> = {
+    ...runtime,
+    preflight: {
+      ...existingPreflight,
+      steps: withDirectLinkCaptureCompletionKind(
+        existingPreflightSteps,
+        input.completionKind,
+      ),
+    },
+  };
+  if (existingNetworkSubmit && Object.keys(existingNetworkSubmit).length > 0) {
+    nextRuntime.networkSubmit = {
+      ...(existingNetworkSubmit as Record<string, any>),
+      completionKind: input.completionKind,
+    };
+  }
+  const existingNetworkStatus = asRecord(runtime.networkStatus);
+  if (existingNetworkStatus && Object.keys(existingNetworkStatus).length > 0) {
+    const existingStatusUrl = String(existingNetworkStatus.url || '').trim();
+    if (existingStatusUrl) {
+      nextRuntime.networkStatus = {
+        ...(existingNetworkStatus as Record<string, any>),
+        url: existingStatusUrl,
+        completionKind: input.completionKind,
+      } as PageNetworkRequestDefinition;
+    }
+  }
+  return {
+    ...flow,
+    runtime: nextRuntime as any,
+  };
+}
+
+export function inferLearnedQueryRuntimeFromStatusResult(input: {
+  queryStatusResult: unknown;
+  submitResult?: unknown;
+  fallbackCompletionKind?: 'draft' | 'submitted' | 'unknown' | null;
+}): LearnedQueryRuntimeDefinition | null {
+  const rawQueryRecord = asRecord(input.queryStatusResult);
+  const packet = asRecord(rawQueryRecord.packet);
+  const nestedStatusResult = asRecord(rawQueryRecord.statusResult);
+  const queryRecord = Object.keys(nestedStatusResult).length > 0 ? nestedStatusResult : rawQueryRecord;
+  const statusDetail = asRecord(queryRecord.statusDetail);
+  const packetOutput = asRecord(statusDetail.packetOutput);
+  const explicitFlags = [
+    queryRecord.exists,
+    queryRecord.found,
+    queryRecord.recordExists,
+    queryRecord.businessRecordExists,
+    statusDetail.exists,
+    statusDetail.found,
+    statusDetail.recordExists,
+    statusDetail.businessRecordExists,
+    packetOutput.exists,
+    packetOutput.found,
+    packetOutput.recordExists,
+    packetOutput.businessRecordExists,
+  ];
+  const explicitIds = [
+    queryRecord.businessRecordId,
+    queryRecord.submissionId,
+    statusDetail.businessRecordId,
+    statusDetail.submissionId,
+    statusDetail.applicationId,
+    statusDetail.businessId,
+    statusDetail.workId,
+    statusDetail.instanceId,
+    statusDetail.processInstanceId,
+    packetOutput.businessRecordId,
+    packetOutput.submissionId,
+    packetOutput.applicationId,
+    packetOutput.businessId,
+    packetOutput.workId,
+    packetOutput.instanceId,
+    packetOutput.processInstanceId,
+  ]
+    .map((value) => normalizeLearnedRuntimeString(value))
+    .filter(Boolean);
+  const explicitIdArrays = [
+    ...collectStringArrayValues(queryRecord.businessRecordIds),
+    ...collectStringArrayValues(statusDetail.businessRecordIds),
+    ...collectStringArrayValues(packetOutput.businessRecordIds),
+  ];
+  const hasExplicitBusinessTruth = explicitFlags.some((value) => value === true)
+    || explicitIds.length > 0
+    || explicitIdArrays.length > 0;
+  if (!hasExplicitBusinessTruth) {
+    return null;
+  }
+
+  const packetSuccess = packet.success;
+  if (packetSuccess !== undefined && packetSuccess !== null && packetSuccess !== true) {
+    return null;
+  }
+
+  if (normalizeLearnedRuntimeString(queryRecord.status).toLowerCase() === 'error') {
+    return null;
+  }
+
+  const request = asRecord(statusDetail.request);
+  const requestUrl = normalizeLearnedRuntimeString(request.url);
+  if (!requestUrl) {
+    return null;
+  }
+
+  const observedMode = normalizeLearnedRuntimeString(statusDetail.mode || statusDetail.deliveryPath || '');
+  if (observedMode && !['url', 'url-network'].includes(observedMode.toLowerCase())) {
+    return null;
+  }
+
+  const observedMethod = normalizeLearnedRuntimeString(request.method || 'GET')?.toUpperCase() || 'GET';
+  const matchedRecordIds = collectLearnedQueryRecordIds({
+    queryRecord,
+    statusDetail,
+    submitResult: input.submitResult,
+  });
+  const templatedUrl = templateLearnedObservedValue(requestUrl, matchedRecordIds);
+  if (typeof templatedUrl !== 'string' || !templatedUrl.trim()) {
+    return null;
+  }
+
+  const templatedHeaders = filterLearnedQueryHeaders(
+    templateLearnedObservedValue(request.headers, matchedRecordIds),
+  );
+  const templatedQuery = normalizeLearnedNetworkMappingRecord(
+    templateLearnedObservedValue(request.query, matchedRecordIds),
+  );
+  const templatedBody = templateLearnedObservedValue(request.body, matchedRecordIds);
+  const responseData = asRecord(statusDetail.response).data;
+  const responseMapping = buildLearnedQueryResponseMapping({
+    responseData,
+    queryRecord,
+    statusDetail,
+    matchedRecordIds,
+  });
+  const inferredCompletionKind = normalizeLearnedCompletionKind(
+    statusDetail.completionKind || queryRecord.completionKind || input.fallbackCompletionKind,
+  );
+
+  const networkStatus: PageNetworkRequestDefinition = {
+    url: templatedUrl,
+    method: observedMethod,
+    successMode: 'http2xx',
+    ...(templatedQuery && Object.keys(templatedQuery).length > 0 ? { query: templatedQuery } : {}),
+    ...(templatedHeaders && Object.keys(templatedHeaders).length > 0 ? { headers: templatedHeaders } : {}),
+    ...(!['GET', 'DELETE'].includes(observedMethod) && templatedBody !== undefined ? { body: templatedBody } : {}),
+    ...(!['GET', 'DELETE'].includes(observedMethod)
+      ? (() => {
+          const bodyMode = inferLearnedBodyMode(templatedHeaders, templatedBody);
+          return bodyMode ? { bodyMode } : {};
+        })()
+      : {}),
+    ...(responseMapping ? { responseMapping } : {}),
+    ...(inferredCompletionKind ? { completionKind: inferredCompletionKind } : {}),
+  };
+
+  return {
+    deliveryPath: 'url',
+    networkStatus,
+    matchedRecordIds,
+    evidenceSource: 'observed_query_execution',
+  };
+}
+
+function collectLearnedQueryRecordIds(input: {
+  queryRecord: Record<string, unknown>;
+  statusDetail: Record<string, unknown>;
+  submitResult?: unknown;
+}) {
+  const submitRecord = asRecord(input.submitResult);
+  const submitMetadata = asRecord(submitRecord.metadata);
+  const submitStatusDetail = asRecord(submitRecord.statusDetail);
+  const queryResponse = asRecord(input.statusDetail.response);
+  const queryResponseData = queryResponse.data;
+
+  return uniqueLearnedQueryStrings([
+    ...collectLearnedIdentityValues(submitRecord),
+    ...collectLearnedIdentityValues(submitMetadata),
+    ...collectLearnedIdentityValues(submitStatusDetail),
+    ...collectLearnedIdentityValues(input.queryRecord),
+    ...collectLearnedIdentityValues(input.statusDetail),
+    ...collectLearnedIdentityValues(queryResponseData),
+  ]);
+}
+
+function collectStringArrayValues(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .map((item) => normalizeLearnedRuntimeString(item))
+    .filter(Boolean);
+}
+
+function collectLearnedIdentityValues(value: unknown, path = '', depth = 0, visited = new WeakSet<object>()): string[] {
+  if (depth > 8 || value === null || value === undefined) {
+    return [];
+  }
+
+  if (typeof value === 'string' || typeof value === 'number') {
+    const normalized = normalizeLearnedIdentityCandidate(value, path);
+    return normalized ? [normalized] : [];
+  }
+
+  if (typeof value !== 'object') {
+    return [];
+  }
+
+  if (visited.has(value as object)) {
+    return [];
+  }
+  visited.add(value as object);
+
+  try {
+    if (Array.isArray(value)) {
+      return value.flatMap((item, index) =>
+        collectLearnedIdentityValues(item, `${path}[${index}]`, depth + 1, visited),
+      );
+    }
+
+    return Object.entries(value as Record<string, unknown>).flatMap(([key, child]) => {
+      const nextPath = path ? `${path}.${key}` : key;
+      return collectLearnedIdentityValues(child, nextPath, depth + 1, visited);
+    });
+  } finally {
+    visited.delete(value as object);
+  }
+}
+
+function normalizeLearnedIdentityCandidate(value: unknown, path: string) {
+  const normalizedValue = normalizeLearnedRuntimeString(value);
+  if (!normalizedValue) {
+    return '';
+  }
+
+  const normalizedPath = String(path || '').replace(/\[\d+\]/g, '');
+  const isIdentityPath = /(submissionId|businessRecordIds|businessRecordId|candidateCorrelationRecordIds|recordIds|businessId|recordId|requestId|requestNo|affairId|affairNo|workId|summaryId|instanceId|processInstanceId|processId|applicationId|appId|draftId|formRecordId)/i.test(normalizedPath);
+  if (isIdentityPath) {
+    return normalizedValue;
+  }
+  return '';
+}
+
+function uniqueLearnedQueryStrings(values: Array<string | undefined | null>) {
+  return [...new Set(values.map((value) => String(value || '').trim()).filter(Boolean))];
+}
+
+function normalizeLearnedRuntimeString(value: unknown) {
+  return typeof value === 'string'
+    ? value.trim()
+    : typeof value === 'number' || typeof value === 'boolean'
+      ? String(value)
+      : '';
+}
+
+function templateLearnedObservedValue(value: unknown, matchedRecordIds: string[]): unknown {
+  if (typeof value === 'string') {
+    return templateLearnedObservedString(value, matchedRecordIds);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    const normalized = String(value);
+    return matchedRecordIds.includes(normalized) ? '{{submissionId}}' : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => templateLearnedObservedValue(item, matchedRecordIds));
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+      key,
+      templateLearnedObservedValue(item, matchedRecordIds),
+    ]),
+  );
+}
+
+function templateLearnedObservedString(value: string, matchedRecordIds: string[]) {
+  let nextValue = value;
+  const sortedIds = [...matchedRecordIds].sort((left, right) => right.length - left.length);
+  for (const candidateId of sortedIds) {
+    if (!candidateId) {
+      continue;
+    }
+    const encoded = encodeURIComponent(candidateId);
+    nextValue = nextValue.split(candidateId).join('{{submissionId}}');
+    if (encoded !== candidateId) {
+      nextValue = nextValue.split(encoded).join('{{submissionId}}');
+    }
+  }
+  return nextValue;
+}
+
+function filterLearnedQueryHeaders(value: unknown) {
+  const headers = asRecord(value);
+  const result: Record<string, string> = {};
+  for (const [key, rawValue] of Object.entries(headers)) {
+    if (/^(cookie|authorization|proxy-authorization|host|content-length)$/i.test(key)) {
+      continue;
+    }
+    const normalized = normalizeLearnedRuntimeString(rawValue);
+    if (!normalized || normalized.includes('[redacted]')) {
+      continue;
+    }
+    result[key] = normalized;
+  }
+  return result;
+}
+
+function normalizeLearnedNetworkMappingRecord(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+
+  const result: Record<string, string> = {};
+  for (const [key, rawValue] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof rawValue === 'string') {
+      const normalized = rawValue.trim();
+      if (normalized) {
+        result[key] = normalized;
+      }
+      continue;
+    }
+    if (typeof rawValue === 'number' || typeof rawValue === 'boolean') {
+      result[key] = String(rawValue);
+    }
+  }
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function inferLearnedBodyMode(
+  headers: Record<string, string> | undefined,
+  body: unknown,
+): PageNetworkRequestDefinition['bodyMode'] | undefined {
+  if (body === undefined) {
+    return undefined;
+  }
+
+  const headerValues = Object.entries(headers || {}).find(([key]) => /^content-type$/i.test(key));
+  const contentType = normalizeLearnedRuntimeString(headerValues?.[1]).toLowerCase();
+  if (contentType.includes('application/x-www-form-urlencoded')) {
+    return 'form';
+  }
+  if (contentType.includes('multipart/form-data')) {
+    return 'multipart';
+  }
+  return 'json';
+}
+
+function normalizeLearnedCompletionKind(
+  value: unknown,
+): 'draft' | 'submitted' | undefined {
+  const normalized = normalizeLearnedRuntimeString(value).toLowerCase();
+  if (normalized === 'draft') {
+    return 'draft';
+  }
+  if (normalized === 'submitted') {
+    return 'submitted';
+  }
+  return undefined;
+}
+
+function buildLearnedQueryResponseMapping(input: {
+  responseData: unknown;
+  queryRecord: Record<string, unknown>;
+  statusDetail: Record<string, unknown>;
+  matchedRecordIds: string[];
+}): PageNetworkRequestDefinition['responseMapping'] | undefined {
+  const responseData = input.responseData;
+  const statusValue = normalizeLearnedRuntimeString(input.queryRecord.status);
+  const messageValue = normalizeLearnedRuntimeString(
+    input.statusDetail.message || input.queryRecord.message,
+  );
+  const mapping: NonNullable<PageNetworkRequestDefinition['responseMapping']> = {};
+  const statusPath = statusValue
+    ? findLearnedResponsePathByValue(responseData, statusValue)
+    : '';
+  if (statusPath) {
+    mapping.statusPath = statusPath;
+  }
+  const messagePath = messageValue
+    ? findLearnedResponsePathByValue(responseData, messageValue)
+    : '';
+  if (messagePath) {
+    mapping.messagePath = messagePath;
+  }
+  const submissionIdPath = input.matchedRecordIds.length > 0
+    ? findLearnedResponseIdentityPath(responseData, input.matchedRecordIds)
+    : '';
+  if (submissionIdPath) {
+    mapping.submissionIdPath = submissionIdPath;
+  }
+  const successPath = findLearnedResponseBooleanPath(responseData, [
+    'exists',
+    'found',
+    'recordExists',
+    'businessRecordExists',
+    'success',
+    'ok',
+  ]);
+  if (successPath) {
+    mapping.successPath = successPath;
+    mapping.successValue = true;
+  }
+
+  return Object.keys(mapping).length > 0 ? mapping : undefined;
+}
+
+function findLearnedResponseIdentityPath(
+  value: unknown,
+  matchedRecordIds: string[],
+  path = '',
+  depth = 0,
+): string {
+  if (depth > 8 || value === null || value === undefined) {
+    return '';
+  }
+
+  if (typeof value === 'string' || typeof value === 'number') {
+    const normalized = String(value);
+    return matchedRecordIds.includes(normalized) ? path : '';
+  }
+
+  if (typeof value !== 'object') {
+    return '';
+  }
+
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const found = findLearnedResponseIdentityPath(value[index], matchedRecordIds, `${path}[${index}]`, depth + 1);
+      if (found) {
+        return found;
+      }
+    }
+    return '';
+  }
+
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const nextPath = path ? `${path}.${key}` : key;
+    const found = findLearnedResponseIdentityPath(child, matchedRecordIds, nextPath, depth + 1);
+    if (found) {
+      return found;
+    }
+  }
+  return '';
+}
+
+function findLearnedResponsePathByValue(
+  value: unknown,
+  expectedValue: string,
+  path = '',
+  depth = 0,
+): string {
+  if (depth > 8 || value === null || value === undefined) {
+    return '';
+  }
+
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value) === expectedValue ? path : '';
+  }
+
+  if (typeof value !== 'object') {
+    return '';
+  }
+
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const found = findLearnedResponsePathByValue(value[index], expectedValue, `${path}[${index}]`, depth + 1);
+      if (found) {
+        return found;
+      }
+    }
+    return '';
+  }
+
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const nextPath = path ? `${path}.${key}` : key;
+    const found = findLearnedResponsePathByValue(child, expectedValue, nextPath, depth + 1);
+    if (found) {
+      return found;
+    }
+  }
+  return '';
+}
+
+function findLearnedResponseBooleanPath(
+  value: unknown,
+  preferredKeys: string[],
+  path = '',
+  depth = 0,
+): string {
+  if (depth > 8 || value === null || value === undefined || typeof value !== 'object') {
+    return '';
+  }
+
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const found = findLearnedResponseBooleanPath(value[index], preferredKeys, `${path}[${index}]`, depth + 1);
+      if (found) {
+        return found;
+      }
+    }
+    return '';
+  }
+
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const nextPath = path ? `${path}.${key}` : key;
+    if (preferredKeys.includes(key) && child === true) {
+      return nextPath;
+    }
+    const found = findLearnedResponseBooleanPath(child, preferredKeys, nextPath, depth + 1);
+    if (found) {
+      return found;
+    }
+  }
+  return '';
+}
+
+function withDirectLinkCaptureCompletionKind(
+  steps: PageStepDefinition[],
+  completionKind: 'draft' | 'submitted',
+): PageStepDefinition[] {
+  return steps.map((step) => {
+    if (
+      String(step?.type || '').trim().toLowerCase() !== 'evaluate'
+      || String((step as Record<string, any>)?.builtin || '').trim() !== 'capture_form_submit'
+    ) {
+      return step;
+    }
+
+    const options = asRecord((step as Record<string, any>).options);
+    const capture = asRecord(options.capture);
+    return {
+      ...step,
+      options: {
+        ...options,
+        completionKind,
+        capture: {
+          ...capture,
+          completionKind: String(capture.completionKind || '').trim() || completionKind,
+        },
+      },
+    };
+  });
 }
 
 function safeParseJson(input: string): unknown {
@@ -1647,6 +2329,9 @@ function buildDirectLinkCaptureStep(
   return {
     type: 'evaluate',
     builtin: 'capture_form_submit',
+    // Keep capture bounded during bootstrap probing so blocked terminal interactions fail fast
+    // and feed evidence back into runtime repair instead of consuming the full probe timeout.
+    timeoutMs: 45000,
     description: `捕获“${triggerLabel}”对应的网络提交请求`,
     options: {
       fieldMappings: fields
@@ -1705,6 +2390,11 @@ function buildDirectLinkCaptureStep(
       trigger: {
         text: triggerLabel,
         exact: true,
+      },
+      capture: {
+        timeoutMs: 12000,
+        settleDelayMs: 1200,
+        nonTerminalGraceMs: 3000,
       },
       output: {
         captureKey: 'submitCapture',
@@ -1821,10 +2511,28 @@ function safeSameOrigin(left: string, right: string) {
   }
 }
 
-function inferDirectLinkCompletionKind(
+function resolveDirectLinkCompletionKind(
+  explicitValue: unknown,
   submitSteps: PageStepDefinition[],
   preflightSteps: PageStepDefinition[],
 ): 'draft' | 'submitted' {
+  const captureKind = inferDirectLinkCompletionKindFromCapture(preflightSteps);
+  if (captureKind) {
+    return captureKind;
+  }
+
+  const explicitKind = normalizeCompletionKind(explicitValue);
+  if (explicitKind) {
+    return explicitKind;
+  }
+
+  return inferDirectLinkCompletionKind(submitSteps, preflightSteps) || 'submitted';
+}
+
+function inferDirectLinkCompletionKind(
+  submitSteps: PageStepDefinition[],
+  preflightSteps: PageStepDefinition[],
+): 'draft' | 'submitted' | undefined {
   const clickLabels = [...submitSteps, ...preflightSteps]
     .filter((step) => String(step?.type || '').trim().toLowerCase() === 'click')
     .map((step) => String(step?.target?.label || step?.target?.value || step?.value || '').trim())
@@ -1834,7 +2542,38 @@ function inferDirectLinkCompletionKind(
     processName: '',
     runtime: { preflight: { steps: preflightSteps } },
   }) || '';
-  return /保存|草稿|待发/u.test(triggerLabel) ? 'draft' : 'submitted';
+  return inferDirectLinkCompletionKindFromText(triggerLabel);
+}
+
+function inferDirectLinkCompletionKindFromCapture(
+  preflightSteps: PageStepDefinition[],
+): 'draft' | 'submitted' | undefined {
+  const captureTriggerLabels = preflightSteps
+    .filter((step) => String(step?.type || '').trim().toLowerCase() === 'evaluate')
+    .filter((step) => String((step as Record<string, any>)?.builtin || '').trim() === 'capture_form_submit')
+    .map((step) => String((step as Record<string, any>)?.options?.trigger?.text || '').trim())
+    .filter(Boolean);
+  for (let index = captureTriggerLabels.length - 1; index >= 0; index -= 1) {
+    const kind = inferDirectLinkCompletionKindFromText(captureTriggerLabels[index]);
+    if (kind) {
+      return kind;
+    }
+  }
+  return undefined;
+}
+
+function inferDirectLinkCompletionKindFromText(value: string): 'draft' | 'submitted' | undefined {
+  const normalized = String(value || '').trim();
+  if (!normalized) {
+    return undefined;
+  }
+  if (/(保存待发|草稿|待发|暂存|保存)/u.test(normalized)) {
+    return 'draft';
+  }
+  if (/(提交|发送|送审|发起|确认)/u.test(normalized)) {
+    return 'submitted';
+  }
+  return undefined;
 }
 
 function normalizeBrowserProvider(value: unknown): 'playwright' | 'stub' | undefined {

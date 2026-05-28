@@ -105,4 +105,78 @@ describe('PageSnapshotGenerator', () => {
     expect(second.interactiveElements[0]?.ref).toBe('e1');
     expect(second.interactiveElements[1]?.ref).toBe('e2');
   });
+
+  it('does not synthesize interactive controls for semantic-only unbound fields', () => {
+    const generator = new PageSnapshotGenerator(new ElementRefCache(), new BrowserSecurityPolicy());
+    const session: any = { sessionId: 'session-2' };
+    const tab: any = {
+      tabId: 'tab-2',
+      url: 'https://portal.example.com/form',
+      title: 'Generic Form',
+      action: 'submit',
+      flow: {
+        processCode: 'generic_submit',
+        processName: 'Generic Submit',
+        fields: [
+          {
+            key: 'real_field',
+            label: 'Real field',
+            type: 'text',
+            required: true,
+            selector: '#real_field',
+            verification: {
+              status: 'runtime_verified',
+            },
+          },
+          {
+            key: 'candidate_note',
+            label: 'Candidate note',
+            type: 'text',
+            required: true,
+            verification: {
+              status: 'semantic_only',
+            },
+          },
+        ],
+        actions: {
+          submit: {
+            steps: [],
+          },
+        },
+      },
+      payload: {
+        formData: {
+          real_field: 'value',
+          candidate_note: 'candidate',
+        },
+      },
+      ticket: {},
+      history: [],
+      formValues: {},
+      uploads: [],
+      extractedValues: {},
+      artifacts: {},
+      pageVersion: 1,
+      lastInteractionAt: new Date().toISOString(),
+    };
+
+    const snapshot = generator.generate(session, tab);
+
+    expect(snapshot.interactiveElements).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        fieldKey: 'real_field',
+        selector: '#real_field',
+      }),
+    ]));
+    expect(snapshot.interactiveElements).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        fieldKey: 'candidate_note',
+      }),
+    ]));
+    expect(snapshot.forms[0]?.fields).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        fieldKey: 'candidate_note',
+      }),
+    ]));
+  });
 });

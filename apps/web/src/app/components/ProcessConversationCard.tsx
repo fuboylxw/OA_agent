@@ -14,7 +14,7 @@ export interface ProcessCard {
   processName: string;
   processCategory?: string | null;
   processStatus?: string;
-  stage: 'collecting' | 'confirming' | 'executing' | 'draft' | 'submitted' | 'rework' | 'completed' | 'failed' | 'cancelled';
+  stage: 'collecting' | 'confirming' | 'executing' | 'accepted' | 'draft' | 'submitted' | 'rework' | 'completed' | 'failed' | 'cancelled';
   actionState: 'available' | 'readonly';
   canContinue: boolean;
   statusText: string;
@@ -30,6 +30,7 @@ export interface ProcessCard {
     example?: string;
     multiple?: boolean;
   }>;
+  optionalFieldCount?: number;
   actionButtons?: ActionButton[];
   needsAttachment?: boolean;
   draftId?: string;
@@ -47,6 +48,8 @@ function getTone(stage: ProcessCard['stage']): 'blue' | 'amber' | 'green' | 'red
     case 'confirming':
       return 'amber';
     case 'executing':
+      return 'blue';
+    case 'accepted':
       return 'blue';
     case 'draft':
       return 'amber';
@@ -140,6 +143,12 @@ export default function ProcessConversationCard({
         </div>
       ) : null}
 
+      {card.stage === 'collecting' && card.optionalFieldCount ? (
+        <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs leading-5 text-slate-600">
+          选填信息可在上方字段卡片中直接补充；不填写不会阻止提交。
+        </div>
+      ) : null}
+
       {card.actionState === 'available' && effectiveButtons.length > 0 ? (
         <div className="flex flex-wrap gap-3">
           {effectiveButtons.map((button) => (
@@ -161,8 +170,10 @@ export default function ProcessConversationCard({
               ? card.stage === 'rework'
                 ? '当前申请已被退回，请根据驳回原因在对话框继续处理。'
                 : '当前流程可继续办理，请在对话框继续补充信息。'
+              : card.stage === 'accepted'
+                ? '当前申请已送达业务系统，但尚未完成业务确认。'
               : card.stage === 'draft'
-                ? '当前申请已保存到 OA 待发箱，尚未正式送审。'
+                ? '当前申请已保存到 OA 待发箱，且已在业务系统确认可见。'
               : card.stage === 'submitted'
                 ? '当前申请已提交到 OA，等待审批结果。'
                 : '历史记录仅供查看，不能再次操作。'}
@@ -180,9 +191,10 @@ export default function ProcessConversationCard({
       tone={getTone(card.stage)}
       fields={card.fields}
       emptyText="当前没有可展示的表单字段"
-      editable={card.stage === 'confirming' && card.actionState === 'available'}
+      editable={['collecting', 'confirming'].includes(card.stage) && card.actionState === 'available'}
       editingDisabled={disabled}
       onCommitFieldEdit={onEditField}
+      onUploadField={(field) => onUploadField?.(field.key)}
       footer={footer}
     />
   );

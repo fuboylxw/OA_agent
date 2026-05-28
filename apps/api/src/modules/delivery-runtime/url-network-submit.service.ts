@@ -2,7 +2,14 @@ import axios, { type AxiosInstance, type AxiosRequestConfig, type AxiosResponse 
 import { Injectable, Optional } from '@nestjs/common';
 import { sanitizeStructuredData } from '@uniflow/agent-kernel';
 import { ChoiceRequestPatchInferenceEngine } from '@uniflow/compat-engine';
+import {
+  collectExecutablePageFieldKeys,
+  expandRuntimeFieldIdentityAliases,
+  isRuntimeCandidateOnlyPageField,
+  runtimeFieldIdentitiesMatch,
+} from '@uniflow/shared-types';
 import type {
+  PageActionDefinition,
   PageFieldBinding,
   PageFieldRequestPatch,
   PageNetworkMappingRule,
@@ -11,12 +18,18 @@ import type {
 import type { StatusResult, SubmitResult } from '@uniflow/oa-adapters';
 import { BrowserTaskRuntime } from '../browser-runtime/browser-task-runtime';
 import type { UrlDeliveryExecutionContext } from './delivery-bootstrap.types';
+import {
+  notifyRuntimeStage,
+  throwIfRuntimeAborted,
+  type RuntimeExecutionObserver,
+} from './runtime-execution-observer';
 
 interface UrlNetworkBaseInput {
   connectorId: string;
   processCode: string;
   processName: string;
   context: UrlDeliveryExecutionContext;
+  runtimeObserver?: RuntimeExecutionObserver;
 }
 
 interface UrlNetworkSubmitInput extends UrlNetworkBaseInput {
@@ -52,6 +65,9 @@ interface PreflightResult {
     requestedProvider: string;
   };
   snapshots?: Array<{ snapshotId: string; title?: string; url?: string }>;
+  executedSteps?: Array<any>;
+  finalSnapshot?: Record<string, any>;
+  errorMessage?: string;
 }
 
 export interface UrlNetworkFailureDiagnostics {
@@ -63,10 +79,14 @@ export interface UrlNetworkFailureDiagnostics {
   ticketIssued: boolean;
   deliveryPath: 'url';
   errorMessage: string;
+  pageBlocked?: boolean;
   preflight?: {
     extractedValues: Record<string, any>;
     session?: PreflightResult['session'];
     snapshots?: PreflightResult['snapshots'];
+    executedSteps?: PreflightResult['executedSteps'];
+    finalSnapshot?: PreflightResult['finalSnapshot'];
+    errorMessage?: string;
   };
 }
 
@@ -90,6 +110,16 @@ interface BuiltNetworkRequestCandidate {
   candidateTerminalLike?: boolean;
 }
 
+class UrlNetworkPageBlockedError extends Error {
+  constructor(
+    message: string,
+    readonly signals: Array<Record<string, any>>,
+  ) {
+    super(message);
+    this.name = 'UrlNetworkPageBlockedError';
+  }
+}
+
 interface UrlNetworkResponseMetadata {
   success?: any;
   submissionId?: string;
@@ -103,8 +133,15 @@ interface ExecutedNetworkRequestCandidate {
   responseDefinition: PageNetworkRequestDefinition;
   responseMetadata: UrlNetworkResponseMetadata;
   success: boolean;
+  transportSuccess: boolean;
+  truthStatus: 'positive' | 'negative' | 'missing' | 'transport_failed';
+  truthReason?: string;
+  truthSignals: string[];
+  negativeSignals: string[];
   businessRecordSignals: string[];
   businessRecordIds: string[];
+  candidateCorrelationSignals: string[];
+  candidateCorrelationRecordIds: string[];
   candidateIndex: number;
   candidateScore?: number;
   candidateTerminalLike?: boolean;
@@ -114,12 +151,27 @@ interface ExecutedNetworkRequestCandidate {
     method?: string;
     status?: number;
     success: boolean;
+    transportSuccess: boolean;
+    truthStatus: 'positive' | 'negative' | 'missing' | 'transport_failed';
     hasBusinessSignal: boolean;
+    hasCandidateCorrelationSignal?: boolean;
     submissionId?: string;
     message?: string;
+    truthReason?: string;
+    truthSignals?: string[];
+    negativeSignals?: string[];
     terminalLike?: boolean;
     score?: number;
   }>;
+}
+
+interface UrlNetworkResponseTruth {
+  success: boolean;
+  transportSuccess: boolean;
+  status: 'positive' | 'negative' | 'missing' | 'transport_failed';
+  reason?: string;
+  positiveSignals: string[];
+  negativeSignals: string[];
 }
 
 @Injectable()
@@ -154,20 +206,46 @@ export class UrlNetworkSubmitService {
       throw new Error(`No URL network ${input.action} definition is configured for ${input.processCode}`);
     }
 
+    notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_entered`, {
+      processCode: input.processCode,
+    });
+    throwIfRuntimeAborted(input.runtimeObserver);
     const preflight = await this.runPreflight(input);
+    if (preflight.errorMessage) {
+      const diagnostics = this.buildFailureDiagnostics(input, preflight.errorMessage, preflight);
+      throw new UrlNetworkExecutionError(
+        preflight.errorMessage,
+        diagnostics,
+        this.toArtifactRefs(preflight.snapshots),
+      );
+    }
     let execution: ExecutedNetworkRequestCandidate;
     try {
+      notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_build_candidates_started`);
+      throwIfRuntimeAborted(input.runtimeObserver);
       const candidates = await this.buildRequestCandidates(input, requestDef, preflight.extractedValues);
+      notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_build_candidates_completed`, {
+        candidateCount: candidates.length,
+      });
       execution = await this.executeRequestCandidates(input, candidates);
     } catch (error: any) {
       const message = error?.message || `URL network ${input.action} execution failed`;
       const artifactRefs = this.toArtifactRefs(preflight.snapshots);
-      const diagnostics = this.buildFailureDiagnostics(input, message, preflight);
+      const diagnostics = this.buildFailureDiagnostics(input, message, preflight, {
+        pageBlockedSignals: error instanceof UrlNetworkPageBlockedError ? error.signals : undefined,
+      });
       throw new UrlNetworkExecutionError(message, diagnostics, artifactRefs);
     }
     const responseBody = execution.response.data;
     const responseMetadata = execution.responseMetadata;
     const success = execution.success;
+    const resolvedSubmissionIdentity = input.action === 'submit'
+      ? this.resolveSubmitQuerySubmissionIdentity(success, responseMetadata, execution.businessRecordIds)
+      : { submissionId: undefined, source: undefined };
+    const businessRecordIdentity = this.resolveBusinessRecordIdentity(execution.businessRecordIds);
+    const businessRecordConfirmed = success
+      && execution.truthStatus === 'positive'
+      && (execution.businessRecordSignals.length > 0 || execution.businessRecordIds.length > 0);
     const summary = this.resolveSummary(input, success, responseMetadata.message);
     const artifactRefs = this.toArtifactRefs(preflight.snapshots);
     const metadata = {
@@ -190,8 +268,23 @@ export class UrlNetworkSubmitService {
         status: execution.response.status,
         data: responseBody,
       },
+      businessTruth: {
+        status: execution.truthStatus,
+        reason: execution.truthReason,
+        transportSuccess: execution.transportSuccess,
+        signals: execution.truthSignals,
+        negativeSignals: execution.negativeSignals,
+      },
       businessRecordSignals: execution.businessRecordSignals,
       businessRecordIds: execution.businessRecordIds,
+      businessRecordId: businessRecordIdentity,
+      businessRecordExists: businessRecordConfirmed,
+      recordExists: businessRecordConfirmed,
+      exists: businessRecordConfirmed,
+      querySubmissionId: resolvedSubmissionIdentity.submissionId,
+      querySubmissionIdSource: resolvedSubmissionIdentity.source,
+      candidateCorrelationSignals: execution.candidateCorrelationSignals,
+      candidateCorrelationRecordIds: execution.candidateCorrelationRecordIds,
       candidateSelection: {
         candidateIndex: execution.candidateIndex,
         candidateScore: execution.candidateScore,
@@ -211,8 +304,12 @@ export class UrlNetworkSubmitService {
       return {
         submitResult: {
           success,
-          submissionId: responseMetadata.submissionId,
-          errorMessage: success ? undefined : (responseMetadata.message || `URL network submit failed with HTTP ${execution.response.status}`),
+          submissionId: resolvedSubmissionIdentity.submissionId,
+          errorMessage: success ? undefined : (
+            execution.truthReason
+            || responseMetadata.message
+            || `URL network submit failed with HTTP ${execution.response.status}`
+          ),
           metadata,
         } satisfies SubmitResult,
         artifactRefs,
@@ -225,11 +322,26 @@ export class UrlNetworkSubmitService {
         status: success
           ? (responseMetadata.status || 'submitted')
           : 'error',
+        ...(businessRecordConfirmed ? {
+          exists: true,
+          found: true,
+          recordExists: true,
+          businessRecordExists: true,
+        } : {}),
+        ...(businessRecordIdentity ? {
+          submissionId: businessRecordIdentity,
+          businessRecordId: businessRecordIdentity,
+        } : {}),
+        ...(execution.businessRecordIds.length > 0 ? {
+          businessRecordIds: execution.businessRecordIds,
+        } : {}),
         statusDetail: success
           ? metadata
           : {
             ...metadata,
-              error: responseMetadata.message || `URL network status failed with HTTP ${execution.response.status}`,
+              error: execution.truthReason
+                || responseMetadata.message
+                || `URL network status failed with HTTP ${execution.response.status}`,
             },
         timeline: [],
       } satisfies StatusResult,
@@ -254,12 +366,49 @@ export class UrlNetworkSubmitService {
     }
 
     const capturedCandidates = this.normalizeCapturedSubmitCandidates(preflightValues);
-    const candidateDefinitions = capturedCandidates.length > 0
-      ? capturedCandidates.map((candidate, index) => ({
+    const captureFailure = this.normalizeString(preflightValues.submitCaptureFailure);
+    const terminalCapturedCandidates = capturedCandidates
+      .map((candidate, index) => ({ candidate, index }))
+      .filter((entry) => this.isExecutableSubmitCaptureCandidate(entry.candidate));
+    if (input.action === 'submit' && capturedCandidates.length === 0) {
+      const blockingSignals = this.getBlockingPostSubmitSignals(preflightValues);
+      if (blockingSignals.length > 0) {
+        throw new UrlNetworkPageBlockedError(this.buildPageBlockedMessage(blockingSignals), blockingSignals);
+      }
+      if (captureFailure) {
+        throw new Error(this.buildSubmitCaptureFailureMessage(captureFailure, preflightValues, capturedCandidates));
+      }
+    }
+    if (
+      input.action === 'submit'
+      && captureFailure
+      && terminalCapturedCandidates.length === 0
+    ) {
+      const blockingSignals = this.getBlockingPostSubmitSignals(preflightValues);
+      if (blockingSignals.length > 0) {
+        throw new UrlNetworkPageBlockedError(this.buildPageBlockedMessage(blockingSignals), blockingSignals);
+      }
+      throw new Error(this.buildSubmitCaptureFailureMessage(captureFailure, preflightValues, capturedCandidates));
+    }
+    if (input.action === 'submit' && capturedCandidates.length > 0 && terminalCapturedCandidates.length === 0) {
+      const blockingSignals = this.getBlockingPostSubmitSignals(preflightValues);
+      if (blockingSignals.length > 0) {
+        throw new UrlNetworkPageBlockedError(this.buildPageBlockedMessage(blockingSignals), blockingSignals);
+      }
+      throw new Error(this.buildSubmitCaptureFailureMessage(
+        captureFailure || 'Clicked submit trigger did not yield a real terminal submit candidate',
+        preflightValues,
+        capturedCandidates,
+      ));
+    }
+    const candidateDefinitions = terminalCapturedCandidates.length > 0
+      ? terminalCapturedCandidates.map(({ candidate, index }) => ({
           preflightValues: this.withCapturedSubmitCandidate(preflightValues, candidate),
           candidateIndex: index,
           candidateScore: typeof candidate.score === 'number' ? candidate.score : undefined,
-          candidateTerminalLike: typeof candidate.terminalLike === 'boolean' ? candidate.terminalLike : undefined,
+          candidateTerminalLike: typeof candidate.terminalLike === 'boolean'
+            ? candidate.terminalLike
+            : this.isCapturedSubmitCandidateTerminalLike(candidate),
         }))
       : [{
           preflightValues,
@@ -302,46 +451,71 @@ export class UrlNetworkSubmitService {
       throw new Error(`No URL network ${input.action} request candidate could be built for ${input.processCode}`);
     }
 
-    const attempted: Array<{
-      candidateIndex: number;
-      url?: string;
-      method?: string;
-      status?: number;
-      success: boolean;
-      hasBusinessSignal: boolean;
-      submissionId?: string;
-      message?: string;
-      terminalLike?: boolean;
-      score?: number;
-    }> = [];
+    const attempted: ExecutedNetworkRequestCandidate['attempted'] = [];
     let best: {
       candidate: BuiltNetworkRequestCandidate;
       response: AxiosResponse;
       responseMetadata: UrlNetworkResponseMetadata;
       success: boolean;
+      transportSuccess: boolean;
+      truthStatus: UrlNetworkResponseTruth['status'];
+      truthReason?: string;
+      truthSignals: string[];
+      negativeSignals: string[];
       hasBusinessSignal: boolean;
       businessRecordSignals: string[];
       businessRecordIds: string[];
+      candidateCorrelationSignals: string[];
+      candidateCorrelationRecordIds: string[];
     } | null = null;
 
     for (const candidate of candidates) {
+      notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_candidate_request_started`, {
+        candidateIndex: candidate.candidateIndex,
+        method: this.normalizeString(candidate.request.method),
+        url: this.normalizeString(candidate.request.url),
+      });
+      throwIfRuntimeAborted(input.runtimeObserver);
       const response = await this.client.request(candidate.request);
       const responseMetadata = this.mapResponse(candidate.responseDefinition, response.data);
-      const success = this.resolveSuccess(input.action, candidate.responseDefinition, response.status, responseMetadata);
-      const businessRecordIds = this.collectCandidateBusinessRecordIds(responseMetadata, response.data, candidate, success);
-      const businessRecordSignals = this.collectCandidateBusinessRecordSignals(responseMetadata, response.data, businessRecordIds, candidate, success);
+      const evaluatedTruth = this.evaluateResponseTruth(
+        input.action,
+        candidate.responseDefinition,
+        response.status,
+        responseMetadata,
+        response.data,
+      );
+      const truth = this.coerceSubmitTruthForCapturedCandidate(input.action, candidate, evaluatedTruth);
+      const success = truth.success;
+      const businessRecordIds = this.collectResponseBusinessRecordIds(responseMetadata, response.data);
+      const businessRecordSignals = this.collectResponseBusinessRecordSignals(responseMetadata, response.data);
       const hasBusinessSignal = businessRecordSignals.length > 0 || businessRecordIds.length > 0;
+      const candidateCorrelationRecordIds = this.collectCandidateCorrelationRecordIds(candidate, truth.transportSuccess);
+      const candidateCorrelationSignals = this.collectCandidateCorrelationSignals(candidate, truth.transportSuccess);
       attempted.push({
         candidateIndex: candidate.candidateIndex,
         url: this.normalizeString(candidate.request.url),
         method: this.normalizeString(candidate.request.method),
         status: response.status,
         success,
+        transportSuccess: truth.transportSuccess,
+        truthStatus: truth.status,
         hasBusinessSignal,
+        hasCandidateCorrelationSignal: candidateCorrelationSignals.length > 0 || candidateCorrelationRecordIds.length > 0,
         submissionId: responseMetadata.submissionId,
         message: responseMetadata.message,
+        truthReason: truth.reason,
+        truthSignals: truth.positiveSignals,
+        negativeSignals: truth.negativeSignals,
         terminalLike: candidate.candidateTerminalLike,
         score: candidate.candidateScore,
+      });
+      notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_candidate_request_completed`, {
+        candidateIndex: candidate.candidateIndex,
+        status: response.status,
+        success,
+        truthStatus: truth.status,
+        hasBusinessSignal,
       });
 
       if (!best) {
@@ -350,32 +524,59 @@ export class UrlNetworkSubmitService {
           response,
           responseMetadata,
           success,
+          transportSuccess: truth.transportSuccess,
+          truthStatus: truth.status,
+          truthReason: truth.reason,
+          truthSignals: truth.positiveSignals,
+          negativeSignals: truth.negativeSignals,
           hasBusinessSignal,
           businessRecordSignals,
           businessRecordIds,
+          candidateCorrelationSignals,
+          candidateCorrelationRecordIds,
         };
       }
 
-      if (success && hasBusinessSignal) {
+      if (
+        success
+        && hasBusinessSignal
+        && truth.status === 'positive'
+        && (input.action !== 'submit' || candidate.candidateTerminalLike === true)
+      ) {
         best = {
           candidate,
           response,
           responseMetadata,
           success,
+          transportSuccess: truth.transportSuccess,
+          truthStatus: truth.status,
+          truthReason: truth.reason,
+          truthSignals: truth.positiveSignals,
+          negativeSignals: truth.negativeSignals,
           hasBusinessSignal,
           businessRecordSignals,
           businessRecordIds,
+          candidateCorrelationSignals,
+          candidateCorrelationRecordIds,
         };
         break;
       }
 
       if (
-        success
-        && (
-          !best.success
-          || (hasBusinessSignal && !best.hasBusinessSignal)
-          || (!hasBusinessSignal && !best.hasBusinessSignal && this.isBetterSuccessfulCandidate(candidate, best.candidate))
-          || (hasBusinessSignal && best.hasBusinessSignal && this.isBetterSuccessfulCandidate(candidate, best.candidate))
+        this.isBetterTruthCandidate(
+          input.action,
+          {
+            candidate,
+            truthStatus: truth.status,
+            hasBusinessSignal,
+            candidateCorrelationSignalCount: candidateCorrelationSignals.length + candidateCorrelationRecordIds.length,
+          },
+          {
+            candidate: best.candidate,
+            truthStatus: best.truthStatus,
+            hasBusinessSignal: best.hasBusinessSignal,
+            candidateCorrelationSignalCount: best.candidateCorrelationSignals.length + best.candidateCorrelationRecordIds.length,
+          },
         )
       ) {
         best = {
@@ -383,9 +584,16 @@ export class UrlNetworkSubmitService {
           response,
           responseMetadata,
           success,
+          transportSuccess: truth.transportSuccess,
+          truthStatus: truth.status,
+          truthReason: truth.reason,
+          truthSignals: truth.positiveSignals,
+          negativeSignals: truth.negativeSignals,
           hasBusinessSignal,
           businessRecordSignals,
           businessRecordIds,
+          candidateCorrelationSignals,
+          candidateCorrelationRecordIds,
         };
       }
     }
@@ -400,8 +608,15 @@ export class UrlNetworkSubmitService {
       responseDefinition: best.candidate.responseDefinition,
       responseMetadata: best.responseMetadata,
       success: best.success,
+      transportSuccess: best.transportSuccess,
+      truthStatus: best.truthStatus,
+      truthReason: best.truthReason,
+      truthSignals: best.truthSignals,
+      negativeSignals: best.negativeSignals,
       businessRecordSignals: best.businessRecordSignals,
       businessRecordIds: best.businessRecordIds,
+      candidateCorrelationSignals: best.candidateCorrelationSignals,
+      candidateCorrelationRecordIds: best.candidateCorrelationRecordIds,
       candidateIndex: best.candidate.candidateIndex,
       candidateScore: best.candidate.candidateScore,
       candidateTerminalLike: best.candidate.candidateTerminalLike,
@@ -421,14 +636,88 @@ export class UrlNetworkSubmitService {
     return candidateScore > currentScore;
   }
 
+  private isBetterTruthCandidate(
+    action: 'submit' | 'queryStatus',
+    candidate: {
+      candidate: BuiltNetworkRequestCandidate;
+      truthStatus: UrlNetworkResponseTruth['status'];
+      hasBusinessSignal: boolean;
+      candidateCorrelationSignalCount: number;
+    },
+    current: {
+      candidate: BuiltNetworkRequestCandidate;
+      truthStatus: UrlNetworkResponseTruth['status'];
+      hasBusinessSignal: boolean;
+      candidateCorrelationSignalCount: number;
+    },
+  ) {
+    const rank = (status: UrlNetworkResponseTruth['status']) => {
+      switch (status) {
+        case 'positive':
+          return 4;
+        case 'missing':
+          return 3;
+        case 'negative':
+          return 2;
+        case 'transport_failed':
+          return 1;
+        default:
+          return 0;
+      }
+    };
+    const candidateRank = rank(candidate.truthStatus);
+    const currentRank = rank(current.truthStatus);
+    if (action === 'submit') {
+      const terminalRank = (value?: boolean) => value === true ? 2 : value === undefined ? 1 : 0;
+      const candidateTerminalRank = terminalRank(candidate.candidate.candidateTerminalLike);
+      const currentTerminalRank = terminalRank(current.candidate.candidateTerminalLike);
+      if (candidateTerminalRank !== currentTerminalRank) {
+        return candidateTerminalRank > currentTerminalRank;
+      }
+    }
+    if (candidateRank !== currentRank) {
+      return candidateRank > currentRank;
+    }
+    if (candidate.hasBusinessSignal !== current.hasBusinessSignal) {
+      return candidate.hasBusinessSignal;
+    }
+    if (candidate.candidateCorrelationSignalCount !== current.candidateCorrelationSignalCount) {
+      return candidate.candidateCorrelationSignalCount > current.candidateCorrelationSignalCount;
+    }
+    return this.isBetterSuccessfulCandidate(candidate.candidate, current.candidate);
+  }
+
+  private coerceSubmitTruthForCapturedCandidate(
+    action: 'submit' | 'queryStatus',
+    candidate: BuiltNetworkRequestCandidate,
+    truth: UrlNetworkResponseTruth,
+  ): UrlNetworkResponseTruth {
+    if (action !== 'submit' || candidate.candidateTerminalLike !== false || !truth.transportSuccess) {
+      return truth;
+    }
+    return {
+      ...truth,
+      success: false,
+      status: truth.status === 'transport_failed' ? 'transport_failed' : 'missing',
+      reason: truth.status === 'positive'
+        ? 'Captured request is not a terminal submit candidate'
+        : (truth.reason || 'Captured request is not a terminal submit candidate'),
+    };
+  }
+
   private async runPreflight(input: UrlNetworkExecutionInput): Promise<PreflightResult> {
-    const action = input.context.runtime.preflight;
+    const action = this.resolvePreflightActionDefinition(input);
     if (!action?.steps?.length) {
+      notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_preflight_skipped`);
       return {
         extractedValues: {},
       };
     }
 
+    notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_preflight_started`, {
+      stepCount: action.steps.length,
+    });
+    throwIfRuntimeAborted(input.runtimeObserver);
     const pageFlow = input.context.pageFlow;
     const result = await this.browserTaskRuntime.run({
       action: input.action,
@@ -450,12 +739,46 @@ export class UrlNetworkSubmitService {
         auth: input.context.authConfig,
       },
       ticket: input.context.ticket,
-    });
+      runtimeObserver: input.runtimeObserver,
+    }).catch((error: any) => ({
+      success: false,
+      errorMessage: error?.message || 'URL preflight failed',
+      sessionId: '',
+      provider: '',
+      requestedProvider: String(input.context.runtime.browserProvider || 'browser'),
+      snapshots: [],
+      finalSnapshot: undefined,
+      executedSteps: [],
+      recoveryAttempts: [],
+      warnings: [],
+      extractedValues: {},
+    }));
 
     if (!result.success) {
-      throw new Error(result.errorMessage || 'URL preflight failed');
+      notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_preflight_failed`, {
+        reason: result.errorMessage || 'URL preflight failed',
+        failedStep: this.summarizeFailedPreflightStep(result.executedSteps),
+        executedStepCount: result.executedSteps?.length || 0,
+        extractedKeyCount: Object.keys(result.extractedValues || {}).length,
+      });
+      return {
+        extractedValues: result.extractedValues || {},
+        session: {
+          sessionId: result.sessionId,
+          provider: result.provider,
+          requestedProvider: result.requestedProvider,
+        },
+        snapshots: result.snapshots,
+        finalSnapshot: this.summarizePreflightSnapshot(result.finalSnapshot),
+        executedSteps: this.summarizePreflightSteps(result.executedSteps),
+        errorMessage: result.errorMessage || 'URL preflight failed',
+      };
     }
 
+    notifyRuntimeStage(input.runtimeObserver, `url_network_${input.action}_preflight_completed`, {
+      snapshotCount: result.snapshots?.length || 0,
+      extractedKeyCount: Object.keys(result.extractedValues || {}).length,
+    });
     return {
       extractedValues: result.extractedValues || {},
       session: {
@@ -464,7 +787,22 @@ export class UrlNetworkSubmitService {
         requestedProvider: result.requestedProvider,
       },
       snapshots: result.snapshots,
+      finalSnapshot: this.summarizePreflightSnapshot(result.finalSnapshot),
+      executedSteps: this.summarizePreflightSteps(result.executedSteps),
     };
+  }
+
+  private resolvePreflightActionDefinition(input: UrlNetworkExecutionInput): PageActionDefinition | undefined {
+    if (input.action === 'submit') {
+      return input.context.runtime.preflight;
+    }
+
+    const queryStatusAction = input.context.pageFlow?.definition?.actions?.queryStatus;
+    if (queryStatusAction?.steps?.length) {
+      return queryStatusAction;
+    }
+
+    return undefined;
   }
 
   private buildRequestContext(
@@ -504,7 +842,12 @@ export class UrlNetworkSubmitService {
     );
     const params = await this.applyFieldRequestPatches(
       'query',
-      this.applyMapping(definition.query, context),
+      this.stripUnsetFieldExampleValues(
+        'query',
+        this.applyMapping(definition.query, context),
+        context,
+        deliveryContext,
+      ),
       context,
       deliveryContext,
     );
@@ -515,13 +858,18 @@ export class UrlNetworkSubmitService {
     );
     const headers = await this.applyFieldRequestPatches(
       'headers',
-      {
-        ...capturedHeaders,
-        ...this.normalizeStringMap(deliveryContext.runtime.headers || {}, context),
-        ...this.normalizeStringMap(definition.headers || {}, context),
-        ...(deliveryContext.ticket.headers || {}),
-        ...this.buildSessionHeaders(context.auth, context.authPlatform, url),
-      },
+      this.stripUnsetFieldExampleValues(
+        'headers',
+        {
+          ...capturedHeaders,
+          ...this.normalizeStringMap(deliveryContext.runtime.headers || {}, context),
+          ...this.normalizeStringMap(definition.headers || {}, context),
+          ...(deliveryContext.ticket.headers || {}),
+          ...this.buildSessionHeaders(context.auth, context.authPlatform, url),
+        },
+        context,
+        deliveryContext,
+      ),
       context,
       deliveryContext,
     );
@@ -538,9 +886,15 @@ export class UrlNetworkSubmitService {
     delete (config.headers as Record<string, any>)['content-length'];
 
     if (!['GET', 'DELETE'].includes(method)) {
-      const builtBody = await this.applyFieldRequestPatches(
+      const requestBodyTemplate = this.stripUnsetFieldExampleValues(
         'body',
         this.buildRequestBody(context, definition.body),
+        context,
+        deliveryContext,
+      );
+      const builtBody = await this.applyFieldRequestPatches(
+        'body',
+        requestBodyTemplate,
         context,
         deliveryContext,
       );
@@ -790,6 +1144,47 @@ export class UrlNetworkSubmitService {
     );
   }
 
+  private stripUnsetFieldExampleValues(
+    scope: 'body' | 'query' | 'headers',
+    target: any,
+    context: Record<string, any>,
+    deliveryContext: UrlDeliveryExecutionContext,
+  ) {
+    const fields = [...this.getFieldBindings(deliveryContext, context.preflight).values()];
+    if (fields.length === 0 || target === undefined || target === null) {
+      return target;
+    }
+
+    let strippedTarget = target;
+    for (const field of fields) {
+      if (!this.isRuntimeFieldValueMissing(field, context)) {
+        continue;
+      }
+
+      const exampleValue = field.example;
+      if (this.isEmptyRuntimeValue(exampleValue)) {
+        continue;
+      }
+
+      const candidatePaths = this.collectFieldRequestPathsForScope(
+        scope,
+        field,
+        strippedTarget,
+        deliveryContext,
+        context.preflight,
+      );
+      for (const path of candidatePaths) {
+        const actual = this.getValueAtRequestPath(strippedTarget, path);
+        if (!this.valuesRoughlyEqual(actual, exampleValue)) {
+          continue;
+        }
+        strippedTarget = this.deleteValueAtRequestPath(strippedTarget, path);
+      }
+    }
+
+    return strippedTarget;
+  }
+
   private async applyInferredFieldRequestPatches(
     scope: 'body' | 'query' | 'headers',
     target: any,
@@ -943,7 +1338,7 @@ export class UrlNetworkSubmitService {
     field: Pick<PageFieldBinding, 'key' | 'label' | 'selector' | 'id' | 'name' | 'placeholder'>,
     filledFields: Record<string, any>,
   ) {
-    const candidateKeys = [
+    const candidateAliases = [
       field.key,
       field.label,
       field.selector,
@@ -951,10 +1346,13 @@ export class UrlNetworkSubmitService {
       field.name,
       field.placeholder,
     ]
-      .map((item) => this.normalizeString(item))
-      .filter((item): item is string => Boolean(item));
+      .flatMap((item) => expandRuntimeFieldIdentityAliases(item));
+    const filledAliases = Object.entries(filledFields)
+      .filter(([, filled]) => filled === true)
+      .map(([key]) => key);
 
-    return candidateKeys.some((key) => filledFields[key] === true);
+    return candidateAliases.some((candidate) =>
+      filledAliases.some((filledKey) => runtimeFieldIdentitiesMatch(candidate, filledKey)));
   }
 
   private async hasPatchedRequestValue(
@@ -1170,6 +1568,63 @@ export class UrlNetworkSubmitService {
     return [...paths];
   }
 
+  private collectFieldRequestPathsForScope(
+    scope: 'body' | 'query' | 'headers',
+    field: PageFieldBinding,
+    target: any,
+    deliveryContext: UrlDeliveryExecutionContext,
+    preflightValues?: Record<string, any>,
+  ) {
+    const paths = new Set<string>();
+    const explicitPatches = Array.isArray(field.requestPatches)
+      ? field.requestPatches as PageFieldRequestPatch[]
+      : [];
+
+    for (const patch of explicitPatches) {
+      if (!patch || typeof patch !== 'object') {
+        continue;
+      }
+      const patchScope = String(patch.scope || 'body').trim().toLowerCase();
+      const patchPath = this.normalizeString(patch.path);
+      if (patchScope !== scope || !patchPath) {
+        continue;
+      }
+      paths.add(patchPath);
+    }
+
+    const directCandidates = [
+      this.normalizeString(field.requestFieldName),
+      this.normalizeString(field.key),
+    ].filter((item): item is string => Boolean(item));
+    for (const candidate of directCandidates) {
+      if (this.hasRequestPath(target, candidate)) {
+        paths.add(candidate);
+      }
+    }
+
+    if (scope === 'body') {
+      for (const path of this.inferBodyPatchPaths(field, target)) {
+        paths.add(path);
+      }
+    }
+
+    const relatedMappings = this.getCaptureFormFieldMappings(deliveryContext, field.key, preflightValues);
+    const relatedTokens = Array.from(new Set(relatedMappings.flatMap((mapping) =>
+      this.extractStructuredFieldTokens({
+        id: this.normalizeString(mapping?.target?.id),
+        selector: this.normalizeString(mapping?.target?.selector),
+        requestFieldName: this.normalizeString(mapping?.target?.requestFieldName || mapping?.target?.name),
+      }),
+    )));
+    if (scope === 'body') {
+      for (const path of this.buildStructuredFieldCandidatePaths(target, relatedTokens)) {
+        paths.add(path);
+      }
+    }
+
+    return [...paths].filter((path) => this.hasRequestPath(target, path));
+  }
+
   private getCaptureFormFieldMappings(
     deliveryContext: UrlDeliveryExecutionContext,
     fieldKey?: string,
@@ -1201,7 +1656,31 @@ export class UrlNetworkSubmitService {
         }) as Array<Record<string, any>>
       : [];
 
-    return dynamicMappings.length > 0 ? dynamicMappings : staticMappings;
+    if (dynamicMappings.length === 0) {
+      return staticMappings;
+    }
+    if (staticMappings.length === 0) {
+      return dynamicMappings;
+    }
+
+    const seen = new Set<string>();
+    const buildMappingIdentity = (mapping: Record<string, any>) => [
+      this.normalizeString(mapping.fieldKey),
+      this.normalizeString(mapping?.target?.requestFieldName || mapping?.target?.name),
+      this.normalizeString(mapping?.target?.id),
+      this.normalizeString(mapping?.target?.selector),
+      this.normalizeString(mapping?.target?.label),
+      this.normalizeString(mapping.fieldType),
+    ].join('|');
+
+    return [...dynamicMappings, ...staticMappings].filter((mapping) => {
+      const identity = buildMappingIdentity(mapping);
+      if (seen.has(identity)) {
+        return false;
+      }
+      seen.add(identity);
+      return true;
+    });
   }
 
   private collectChoiceAliases(mapping: Record<string, any>, field: PageFieldBinding) {
@@ -1384,6 +1863,7 @@ export class UrlNetworkSubmitService {
       return this.mergeResolvedFieldBindings(bindings, preflightValues);
     }
 
+    const executableFieldKeys = collectExecutablePageFieldKeys(deliveryContext.pageFlow?.definition || null);
     for (const field of fields) {
       if (!field || typeof field !== 'object' || Array.isArray(field)) {
         continue;
@@ -1392,7 +1872,9 @@ export class UrlNetworkSubmitService {
       if (!key) {
         continue;
       }
-      bindings.set(key, field as PageFieldBinding);
+      if (!isRuntimeCandidateOnlyPageField(field as PageFieldBinding, executableFieldKeys)) {
+        bindings.set(key, field as PageFieldBinding);
+      }
     }
 
     return this.mergeResolvedFieldBindings(bindings, preflightValues);
@@ -1440,6 +1922,17 @@ export class UrlNetworkSubmitService {
     return this.applyPatchTransform(rawValue, patch.transform);
   }
 
+  private isRuntimeFieldValueMissing(
+    field: PageFieldBinding,
+    context: Record<string, any>,
+  ) {
+    if (String(field.type || '').trim().toLowerCase() === 'file') {
+      const attachments = Array.isArray(context.attachments) ? context.attachments : [];
+      return attachments.every((attachment) => this.normalizeString(attachment?.fieldKey) !== this.normalizeString(field.key));
+    }
+    return this.isEmptyRuntimeValue(context.formData?.[field.key]);
+  }
+
   private applyPatchTransform(value: any, transform?: PageFieldRequestPatch['transform']) {
     switch (transform) {
       case 'toString':
@@ -1477,6 +1970,31 @@ export class UrlNetworkSubmitService {
     const root = this.ensureMutableContainer(target) ?? (/^\d+$/.test(segments[0]) ? [] : {});
     this.assignValueAtSegments(root, segments, value);
     return root;
+  }
+
+  private deleteValueAtRequestPath(target: any, path: string) {
+    const normalizedPath = String(path || '').trim();
+    if (!normalizedPath) {
+      return target;
+    }
+    if (normalizedPath === '$') {
+      return undefined;
+    }
+
+    const root = this.ensureMutableContainer(target);
+    if (!root || typeof root !== 'object') {
+      return target;
+    }
+
+    const segments = normalizedPath.split('.').filter(Boolean);
+    if (segments.length === 0) {
+      return target;
+    }
+
+    if (!this.deleteValueAtSegments(root, segments)) {
+      return target;
+    }
+    return this.flattenUndefined(root);
   }
 
   private assignValueAtSegments(target: any, segments: string[], value: any) {
@@ -1520,6 +2038,72 @@ export class UrlNetworkSubmitService {
         target[head] = serialized;
       }
     }
+  }
+
+  private deleteValueAtSegments(target: any, segments: string[]) {
+    if (segments.length === 0 || !target || typeof target !== 'object') {
+      return false;
+    }
+
+    const [head, ...rest] = segments;
+    const isIndex = /^\d+$/.test(head);
+    const currentValue = Array.isArray(target) && isIndex
+      ? target[Number(head)]
+      : target[head];
+
+    if (rest.length === 0) {
+      if (Array.isArray(target) && isIndex) {
+        if (Number(head) < 0 || Number(head) >= target.length) {
+          return false;
+        }
+        target.splice(Number(head), 1);
+        return true;
+      }
+      if (!Object.prototype.hasOwnProperty.call(target, head)) {
+        return false;
+      }
+      delete target[head];
+      return true;
+    }
+
+    let nextContainer: any = currentValue;
+    let serializedBackToString = false;
+    if (typeof currentValue === 'string' && this.looksLikeJson(currentValue)) {
+      const parsed = this.safeParseJson(currentValue);
+      if (!parsed || typeof parsed !== 'object') {
+        return false;
+      }
+      nextContainer = Array.isArray(parsed) ? [...parsed] : { ...parsed };
+      serializedBackToString = true;
+    } else if (Array.isArray(currentValue)) {
+      nextContainer = [...currentValue];
+    } else if (currentValue && typeof currentValue === 'object') {
+      nextContainer = { ...currentValue };
+    } else {
+      return false;
+    }
+
+    const removed = this.deleteValueAtSegments(nextContainer, rest);
+    if (!removed) {
+      return false;
+    }
+
+    if (serializedBackToString) {
+      const serialized = JSON.stringify(nextContainer);
+      if (Array.isArray(target) && isIndex) {
+        target[Number(head)] = serialized;
+      } else {
+        target[head] = serialized;
+      }
+      return true;
+    }
+
+    if (Array.isArray(target) && isIndex) {
+      target[Number(head)] = nextContainer;
+    } else {
+      target[head] = nextContainer;
+    }
+    return true;
   }
 
   private getValueAtRequestPath(target: any, path: string) {
@@ -1751,6 +2335,205 @@ export class UrlNetworkSubmitService {
     return true;
   }
 
+  private evaluateResponseTruth(
+    action: 'submit' | 'queryStatus',
+    definition: PageNetworkRequestDefinition,
+    statusCode: number,
+    responseMetadata: UrlNetworkResponseMetadata,
+    responseBody: any,
+  ): UrlNetworkResponseTruth {
+    const transportSuccess = statusCode >= 200 && statusCode < 400;
+    const negativeSignals = this.collectNegativeResponseSignals(responseBody, responseMetadata);
+    if (!transportSuccess) {
+      return {
+        success: false,
+        transportSuccess: false,
+        status: 'transport_failed',
+        reason: responseMetadata.message || `URL network request failed with HTTP ${statusCode}`,
+        positiveSignals: [],
+        negativeSignals,
+      };
+    }
+
+    if (negativeSignals.length > 0) {
+      return {
+        success: false,
+        transportSuccess,
+        status: 'negative',
+        reason: responseMetadata.message || negativeSignals[0] || 'Business system returned a negative response',
+        positiveSignals: [],
+        negativeSignals,
+      };
+    }
+
+    const explicitMappingSignals = this.collectExplicitPositiveResponseMappingSignals(
+      definition,
+      responseMetadata,
+    );
+    const responseBusinessRecordSignals = this.collectResponseBusinessRecordSignals(responseMetadata, responseBody);
+    const responseBusinessRecordIds = this.collectResponseBusinessRecordIds(responseMetadata, responseBody);
+    const informationalPositiveSignals = this.collectPositiveResponseSignals(responseBody, responseMetadata);
+    const strongPositiveSignals = Array.from(new Set([
+      ...explicitMappingSignals,
+      ...responseBusinessRecordSignals,
+      ...(responseBusinessRecordIds.length > 0 ? ['response.businessRecordId'] : []),
+    ]));
+    const positiveSignals = Array.from(new Set([
+      ...strongPositiveSignals,
+      ...informationalPositiveSignals,
+    ]));
+
+    if (action === 'submit') {
+      if (strongPositiveSignals.length > 0) {
+        return {
+          success: true,
+          transportSuccess,
+          status: 'positive',
+          reason: responseMetadata.message,
+          positiveSignals,
+          negativeSignals,
+        };
+      }
+
+      return {
+        success: false,
+        transportSuccess,
+        status: 'missing',
+        reason: responseMetadata.message || 'URL network response lacks business-system success evidence',
+        positiveSignals,
+        negativeSignals,
+      };
+    }
+
+    const mappedSuccess = this.resolveSuccess(action, definition, statusCode, responseMetadata);
+    return {
+      success: mappedSuccess,
+      transportSuccess,
+      status: mappedSuccess ? 'positive' : 'missing',
+      reason: mappedSuccess ? responseMetadata.message : (responseMetadata.message || 'URL network status response lacks success evidence'),
+      positiveSignals: mappedSuccess
+        ? (positiveSignals.length > 0 ? positiveSignals : ['status.http2xx'])
+        : positiveSignals,
+      negativeSignals,
+    };
+  }
+
+  private collectExplicitPositiveResponseMappingSignals(
+    definition: PageNetworkRequestDefinition,
+    responseMetadata: UrlNetworkResponseMetadata,
+  ) {
+    const signals: string[] = [];
+    if (
+      definition.responseMapping?.successPath
+      && this.resolveSuccess('submit', definition, 200, responseMetadata)
+    ) {
+      signals.push('responseMapping.success');
+    }
+    if (
+      definition.responseMapping?.statusPath
+      && this.isPositiveMappedStatus(responseMetadata.status)
+    ) {
+      signals.push('responseMapping.status');
+    }
+    return signals;
+  }
+
+  private isPositiveMappedStatus(status?: string) {
+    const normalized = (this.normalizeString(status) || '').toLowerCase();
+    return Boolean(normalized && ['success', 'ok', 'saved', 'submitted', 'draft_saved', 'draft'].includes(normalized));
+  }
+
+  private collectNegativeResponseSignals(
+    responseBody: any,
+    responseMetadata: UrlNetworkResponseMetadata,
+  ) {
+    const text = this.responseText(responseBody, responseMetadata.message);
+    if (!text) {
+      return [];
+    }
+
+    const signals: string[] = [];
+    const normalized = text.replace(/\s+/g, ' ').trim();
+    if (!normalized) {
+      return [];
+    }
+    const lowered = normalized.toLowerCase();
+    if (/\b(error|failed|failure|fail|exception|invalid|denied|forbidden|unauthorized|timeout|expired|retry|unstable|unavailable)\b/i.test(normalized)) {
+      signals.push('response.negative_text');
+    }
+    if (/alert\s*\(/i.test(normalized) && /(失败|错误|异常|重试|稍后|无效|未授权|过期|网络不稳定|获取数据失败)/u.test(normalized)) {
+      signals.push('response.alert_failure');
+    }
+    if (/(失败|错误|异常|未通过|不可用|无权限|未授权|登录超时|会话过期|请重新登录|网络不稳定|获取数据失败|请稍后重试)/u.test(normalized)) {
+      signals.push('response.business_failure_text');
+    }
+    if (/\b(window|parent)\.close\s*\(/i.test(lowered) && signals.length > 0) {
+      signals.push('response.close_after_failure');
+    }
+    return Array.from(new Set(signals));
+  }
+
+  private collectPositiveResponseSignals(
+    responseBody: any,
+    responseMetadata: UrlNetworkResponseMetadata,
+  ) {
+    const signals: string[] = [];
+    const normalizedStatus = (this.normalizeString(responseMetadata.status) || '').toLowerCase();
+    if (normalizedStatus && ['success', 'ok', 'saved', 'submitted', 'draft_saved', 'draft'].includes(normalizedStatus)) {
+      signals.push('responseMapping.status');
+    }
+    if (responseMetadata.success === true || responseMetadata.success === 'true' || responseMetadata.success === 1 || responseMetadata.success === '1') {
+      signals.push('responseMapping.success');
+    }
+
+    const text = this.responseText(responseBody, responseMetadata.message);
+    if (!text) {
+      return signals;
+    }
+    const normalized = text.replace(/\s+/g, ' ').trim();
+    if (!normalized) {
+      return signals;
+    }
+    if (/\b(saved|submitted|success|complete|completed)\b/i.test(normalized)) {
+      signals.push('response.positive_text');
+    }
+    if (/(保存成功|提交成功|已保存|已提交|保存为草稿|成功|完成)/u.test(normalized)) {
+      signals.push('response.business_success_text');
+    }
+    return Array.from(new Set(signals));
+  }
+
+  private responseText(responseBody: any, message?: string) {
+    const parts = [
+      this.normalizeString(message),
+      this.extractResponseText(responseBody),
+    ].filter((item): item is string => Boolean(item));
+    return parts.join('\n');
+  }
+
+  private extractResponseText(value: any): string {
+    if (value === undefined || value === null) {
+      return '';
+    }
+    if (typeof value === 'string') {
+      return value;
+    }
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      return String(value);
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.extractResponseText(item)).filter(Boolean).join('\n');
+    }
+    if (typeof value === 'object') {
+      const entries = Object.entries(value).slice(0, 80);
+      return entries
+        .map(([key, child]) => `${key}: ${this.extractResponseText(child)}`)
+        .filter((item) => item.trim().length > 0)
+        .join('\n');
+    }
+    return '';
+  }
+
   private resolveSummary(
     input: UrlNetworkExecutionInput,
     success: boolean,
@@ -1772,6 +2555,9 @@ export class UrlNetworkSubmitService {
     input: UrlNetworkExecutionInput,
     errorMessage: string,
     preflight: PreflightResult,
+    options: {
+      pageBlockedSignals?: Array<Record<string, any>>;
+    } = {},
   ): UrlNetworkFailureDiagnostics {
     return {
       mode: 'url-network',
@@ -1782,11 +2568,54 @@ export class UrlNetworkSubmitService {
       ticketIssued: Boolean(input.context.ticket?.ticket),
       deliveryPath: 'url',
       errorMessage,
+      pageBlocked: errorMessage === 'Business page blocked terminal submit before a network request was captured'
+        || /Business page blocked terminal submit/i.test(errorMessage),
+      ...(options.pageBlockedSignals?.length
+        ? { pageBlockedSignals: sanitizeStructuredData(options.pageBlockedSignals) }
+        : {}),
       preflight: {
         extractedValues: this.sanitizePreflightValues(preflight.extractedValues || {}),
         session: sanitizeStructuredData(preflight.session),
         snapshots: sanitizeStructuredData(preflight.snapshots),
+        executedSteps: sanitizeStructuredData(preflight.executedSteps),
+        finalSnapshot: sanitizeStructuredData(preflight.finalSnapshot),
+        errorMessage: preflight.errorMessage,
       },
+    };
+  }
+
+  private summarizeFailedPreflightStep(steps: Array<Record<string, any>> | undefined) {
+    return [...(steps || [])].reverse().find((step) => step?.status === 'failed')
+      || (steps || [])[Math.max(0, (steps || []).length - 1)]
+      || null;
+  }
+
+  private summarizePreflightSteps(steps: Array<Record<string, any>> | undefined) {
+    return (steps || []).map((step) => ({
+      index: step.index,
+      type: step.type,
+      status: step.status,
+      fieldKey: step.fieldKey,
+      targetKind: step.targetKind,
+      selector: step.selector,
+      description: step.description,
+      errorMessage: step.errorMessage,
+      fieldOutcome: step.fieldOutcome,
+    }));
+  }
+
+  private summarizePreflightSnapshot(snapshot: any) {
+    if (!snapshot) {
+      return undefined;
+    }
+    return {
+      snapshotId: snapshot.snapshotId,
+      title: snapshot.title,
+      url: snapshot.url,
+      formCount: Array.isArray(snapshot.forms) ? snapshot.forms.length : undefined,
+      regionCount: Array.isArray(snapshot.regions) ? snapshot.regions.length : undefined,
+      dialogCount: Array.isArray(snapshot.dialogs) ? snapshot.dialogs.length : undefined,
+      interactiveElementCount: Array.isArray(snapshot.interactiveElements) ? snapshot.interactiveElements.length : undefined,
     };
   }
 
@@ -1815,18 +2644,26 @@ export class UrlNetworkSubmitService {
     visited.add(value);
 
     if (Array.isArray(value)) {
-      return value.slice(0, 50).map((item) => this.sanitizeDiagnosticValue(item, depth + 1, visited));
+      try {
+        return value.slice(0, 50).map((item) => this.sanitizeDiagnosticValue(item, depth + 1, visited));
+      } finally {
+        visited.delete(value);
+      }
     }
 
-    const record: Record<string, any> = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (/(password|passwd|secret|token|authorization|cookie|api[-_]?key|appsecret|appkey)/i.test(key)) {
-        record[key] = '[redacted]';
-        continue;
+    try {
+      const record: Record<string, any> = {};
+      for (const [key, item] of Object.entries(value)) {
+        if (/(password|passwd|secret|token|authorization|cookie|api[-_]?key|appsecret|appkey)/i.test(key)) {
+          record[key] = '[redacted]';
+          continue;
+        }
+        record[key] = this.sanitizeDiagnosticValue(item, depth + 1, visited);
       }
-      record[key] = this.sanitizeDiagnosticValue(item, depth + 1, visited);
+      return record;
+    } finally {
+      visited.delete(value);
     }
-    return record;
   }
 
   private normalizeCapturedSubmitCandidates(preflightValues: Record<string, any>) {
@@ -1858,6 +2695,77 @@ export class UrlNetworkSubmitService {
     return result;
   }
 
+  private buildSubmitCaptureFailureMessage(
+    failure: string,
+    preflightValues: Record<string, any>,
+    capturedCandidates: Array<Record<string, any>>,
+  ) {
+    const events = Array.isArray(preflightValues.submitCaptureEvents)
+      ? preflightValues.submitCaptureEvents
+      : [];
+    return [
+      failure || 'Clicked submit trigger did not yield a real terminal submit candidate',
+      `(capturedEvents=${events.length}, capturedCandidates=${capturedCandidates.length})`,
+    ].join(' ');
+  }
+
+  private getBlockingPostSubmitSignals(preflightValues: Record<string, any>) {
+    const postActionSignals = Array.isArray(preflightValues.postActionSignals)
+      ? preflightValues.postActionSignals
+      : [];
+    const postSubmitSignals = Array.isArray(preflightValues.postSubmitSignals)
+      ? preflightValues.postSubmitSignals
+      : [];
+    const signals = [...postActionSignals, ...postSubmitSignals]
+      .map((signal) => this.asRecord(signal))
+      .filter((signal) => {
+        if (signal.blocking === true || signal.required === true) {
+          return true;
+        }
+        const message = this.normalizeString(signal.message || signal.signal || signal.label || signal.targetLabel);
+        return this.isBlockingPageFeedbackMessage(message);
+      });
+
+    const seen = new Set<string>();
+    const result: Record<string, any>[] = [];
+    for (const signal of signals) {
+      const message = this.normalizeString(signal.message || signal.signal || signal.label || signal.targetLabel);
+      const key = [
+        this.normalizeString(signal.fieldKey),
+        this.normalizeString(signal.targetSelector),
+        message,
+      ].join('\n');
+      if (!message && !this.normalizeString(signal.fieldKey) && !this.normalizeString(signal.targetSelector)) {
+        continue;
+      }
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      result.push(signal);
+    }
+    return result;
+  }
+
+  private isBlockingPageFeedbackMessage(value: string) {
+    const normalized = this.normalizeString(value);
+    if (!normalized) {
+      return false;
+    }
+    return /(required|invalid|error|warning|failed|failure|missing|format|type|please|必填|不能为空|不正确|错误|失败|请选择|请填写|请上传|格式|类型|校验|验证|缺失|未通过)/iu.test(normalized);
+  }
+
+  private buildPageBlockedMessage(signals: Array<Record<string, any>>) {
+    const messages = signals
+      .map((signal) => this.normalizeString(signal.message || signal.signal || signal.label || signal.targetLabel))
+      .filter(Boolean);
+    const uniqueMessages = Array.from(new Set(messages));
+    if (uniqueMessages.length > 0) {
+      return `Business page blocked terminal submit: ${uniqueMessages.slice(0, 3).join('；')}`;
+    }
+    return 'Business page blocked terminal submit before a network request was captured';
+  }
+
   private withCapturedSubmitCandidate(
     preflightValues: Record<string, any>,
     candidate: Record<string, any>,
@@ -1879,6 +2787,9 @@ export class UrlNetworkSubmitService {
         headers,
         rawBody,
         bodyMode: this.normalizeString(candidate.bodyMode || preflightValues.submitBodyMode || 'form'),
+        triggerLabel: this.normalizeString(candidate.triggerLabel),
+        triggerIntentText: this.normalizeString(candidate.triggerIntentText),
+        triggerCompletionKind: this.normalizeString(candidate.triggerCompletionKind),
       },
       submitFields: fields,
       submitRequestHeaders: headers,
@@ -1893,9 +2804,9 @@ export class UrlNetworkSubmitService {
     input: UrlNetworkExecutionInput,
   ) {
     if (input.action !== 'submit' || candidates.length <= 1) {
-      return candidates;
+      return this.filterCompletionCompatibleSubmitCandidates(candidates, input);
     }
-    return [...candidates].sort((left, right) => {
+    const ranked = [...candidates].sort((left, right) => {
       const leftScore = this.scoreBuiltSubmitRequestCandidate(left, input);
       const rightScore = this.scoreBuiltSubmitRequestCandidate(right, input);
       if (leftScore !== rightScore) {
@@ -1903,6 +2814,65 @@ export class UrlNetworkSubmitService {
       }
       return left.candidateIndex - right.candidateIndex;
     });
+    return this.filterCompletionCompatibleSubmitCandidates(ranked, input);
+  }
+
+  private isExecutableSubmitCaptureCandidate(candidate: Record<string, any>) {
+    if (candidate.terminalLike === false) {
+      return false;
+    }
+    if (candidate.terminalLike === true) {
+      return true;
+    }
+    return this.isCapturedSubmitCandidateTerminalLike(candidate);
+  }
+
+  private isCapturedSubmitCandidateTerminalLike(candidate: Record<string, any>) {
+    if (!candidate || typeof candidate !== 'object') {
+      return false;
+    }
+    const type = (this.normalizeString(candidate.type) || '').toLowerCase();
+    const action = (this.normalizeString(candidate.action || candidate.url) || '').toLowerCase();
+    const method = (this.normalizeString(candidate.method || 'post') || '').toLowerCase();
+    const fields = this.asRecord(candidate.fields);
+    const rawBody = this.normalizeRawBody(candidate.rawBody || fields);
+    if (!action || this.isPreTerminalSubmitCandidate(candidate)) {
+      return false;
+    }
+    if (type === 'form.submit' || type === 'form.requestsubmit' || type === 'form.submit_event') {
+      return true;
+    }
+    if (/saveorupdate/i.test(action)) {
+      return false;
+    }
+    if (/(savedraft|submit|send|approve|apply|startworkflow|startprocess)/i.test(action)) {
+      return true;
+    }
+    if (/(savedraft|submit|send|approve|apply|startworkflow|startprocess)/i.test(this.extractRequestActionIntentText(candidate))) {
+      return true;
+    }
+    return ['post', 'put', 'patch'].includes(method)
+      && this.hasStructuredRequestPayload(rawBody)
+      && Object.keys(fields).length >= 3;
+  }
+
+  private isPreTerminalSubmitCandidate(candidate: Record<string, any>) {
+    const action = (this.normalizeString(candidate.action || candidate.url) || '').toLowerCase();
+    const rawBody = this.normalizeRawBody(candidate.rawBody || candidate.fields || '').toLowerCase();
+    const requestIntent = this.extractRequestActionIntentText(candidate);
+    return /(?:^|[\s/?&#._:=-])(check|validate|verify|preview|precheck|before|lock|canuse)(?:$|[\s/?&#._:=-])/i.test(action)
+      || /(?:^|[\s/?&#._:=-])(check|validate|verify|preview|precheck|before|lock|canuse)(?:$|[\s/?&#._:=-])/i.test(rawBody)
+      || /(?:^|[\s/?&#._:=-])(check|validate|verify|preview|precheck|before|lock|canuse)(?:$|[\s/?&#._:=-])/i.test(requestIntent)
+      || /(?:managerMethod|method|action|operation|op|cmd|command|event|type|intent)\s*[:=]\s*(?:check|validate|verify|preview|precheck|before|lock|canuse)/i.test(requestIntent);
+  }
+
+  private extractRequestActionIntentText(candidate: Record<string, any>) {
+    return this.extractCompletionIntentText([
+      candidate.action,
+      candidate.url,
+      this.extractActionIntentText(candidate.fields),
+      this.extractActionIntentText(candidate.rawBody),
+    ]);
   }
 
   private scoreBuiltSubmitRequestCandidate(
@@ -1910,6 +2880,23 @@ export class UrlNetworkSubmitService {
     input: UrlNetworkExecutionInput,
   ) {
     let score = typeof candidate.candidateScore === 'number' ? candidate.candidateScore : 0;
+    const completionKind = this.resolveSubmitCompletionKind(input);
+    const intent = this.inspectSubmitCandidateCompletionIntent(candidate);
+    if (completionKind === 'draft') {
+      if (intent.hasDraftIntent) {
+        score += 80;
+      }
+      if (intent.hasSubmittedIntent && !intent.hasDraftIntent) {
+        score -= 120;
+      }
+    } else if (completionKind === 'submitted') {
+      if (intent.hasSubmittedIntent) {
+        score += 80;
+      }
+      if (intent.hasDraftIntent && !intent.hasSubmittedIntent) {
+        score -= 120;
+      }
+    }
     if (candidate.candidateTerminalLike === true) {
       score += 20;
     }
@@ -1941,6 +2928,181 @@ export class UrlNetworkSubmitService {
     return score;
   }
 
+  private filterCompletionCompatibleSubmitCandidates(
+    candidates: BuiltNetworkRequestCandidate[],
+    input: UrlNetworkExecutionInput,
+  ) {
+    const completionKind = this.resolveSubmitCompletionKind(input);
+    if (!completionKind) {
+      return candidates;
+    }
+    const compatible = candidates.filter((candidate) =>
+      this.isSubmitCandidateCompletionCompatible(candidate, completionKind),
+    );
+    if (compatible.length > 0) {
+      return compatible;
+    }
+    const hadExplicitOppositeIntent = candidates.some((candidate) => {
+      const intent = this.inspectSubmitCandidateCompletionIntent(candidate);
+      return completionKind === 'draft'
+        ? intent.hasSubmittedIntent && !intent.hasDraftIntent
+        : intent.hasDraftIntent && !intent.hasSubmittedIntent;
+    });
+    return hadExplicitOppositeIntent ? [] : candidates;
+  }
+
+  private resolveSubmitCompletionKind(input: UrlNetworkExecutionInput): 'draft' | 'submitted' | undefined {
+    if (input.action !== 'submit') {
+      return undefined;
+    }
+    const requestDef = input.context.runtime.networkSubmit;
+    const normalized = this.normalizeString(requestDef?.completionKind)?.toLowerCase();
+    return normalized === 'draft' || normalized === 'submitted' ? normalized : undefined;
+  }
+
+  private isSubmitCandidateCompletionCompatible(
+    candidate: BuiltNetworkRequestCandidate,
+    completionKind: 'draft' | 'submitted',
+  ) {
+    const intent = this.inspectSubmitCandidateCompletionIntent(candidate);
+    if (completionKind === 'draft' && intent.hasSubmittedIntent && !intent.hasDraftIntent) {
+      return false;
+    }
+    if (completionKind === 'submitted' && intent.hasDraftIntent && !intent.hasSubmittedIntent) {
+      return false;
+    }
+    return true;
+  }
+
+  private inspectSubmitCandidateCompletionIntent(candidate: BuiltNetworkRequestCandidate) {
+    const text = this.extractCompletionIntentText([
+      candidate.request.url,
+      candidate.request.params,
+      candidate.preflightValues?.submitCapture?.action,
+      candidate.preflightValues?.submitCapture?.url,
+      this.extractActionIntentText(candidate.request.data),
+      this.extractActionIntentText(candidate.preflightValues?.submitCapture?.fields),
+      candidate.preflightValues?.submitCapture?.triggerLabel,
+      candidate.preflightValues?.submitCapture?.triggerIntentText,
+      candidate.preflightValues?.submitCapture?.triggerCompletionKind,
+    ]);
+    return {
+      hasDraftIntent: this.hasDraftCompletionIntent(text),
+      hasSubmittedIntent: this.hasSubmittedCompletionIntent(text),
+    };
+  }
+
+  private extractActionIntentText(value: any): string {
+    if (value === undefined || value === null) {
+      return '';
+    }
+    if (typeof value === 'string') {
+      if (this.looksLikeJson(value)) {
+        return this.extractActionIntentText(this.safeParseJson(value));
+      }
+      try {
+        const params = new URLSearchParams(value);
+        const parts: string[] = [];
+        for (const [key, item] of params.entries()) {
+          if (this.isActionIntentKey(key)) {
+            parts.push(`${key}: ${item}`);
+          }
+        }
+        return parts.join('\n');
+      } catch {
+        return '';
+      }
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.extractActionIntentText(item)).filter(Boolean).join('\n');
+    }
+    if (typeof value !== 'object') {
+      return '';
+    }
+    return Object.entries(value)
+      .flatMap(([key, child]) => {
+        if (this.isActionIntentKey(key)) {
+          return [`${key}: ${this.extractResponseText(child)}`];
+        }
+        if (child && typeof child === 'object') {
+          const nested = this.extractActionIntentText(child);
+          return nested ? [nested] : [];
+        }
+        return [];
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  private isActionIntentKey(key: string) {
+    const normalized = this.normalizeString(key).toLowerCase();
+    if (!normalized) {
+      return false;
+    }
+    return /^(managerMethod|method|operation|action|op|cmd|command|event|type|intent|completionKind)$/i.test(normalized);
+  }
+
+  private extractCompletionIntentText(values: any[]): string {
+    return values
+      .map((value) => this.extractResponseText(value))
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  private hasDraftCompletionIntent(text: string) {
+    const normalized = this.normalizeString(text);
+    return Boolean(normalized && (
+      /save[\s_-]*draft|savedraft|draft/i.test(normalized)
+      || /(保存待发|草稿|待发|暂存)/u.test(normalized)
+    ));
+  }
+
+  private hasSubmittedCompletionIntent(text: string) {
+    const normalized = this.normalizeString(text);
+    if (!normalized) {
+      return false;
+    }
+    return /(?:^|[\s/?&#._=-])(send|submit|approve|startworkflow|startprocess)(?:$|[\s/?&#._=-])/i.test(normalized)
+      || /(?:method|managerMethod|action|operation|op)\s*[=:]\s*(send|submit|approve|startworkflow|startprocess)(?:\b|[\s&#])/i.test(normalized)
+      || /(提交|发送|发起)/u.test(normalized);
+  }
+
+  private resolveSubmitQuerySubmissionIdentity(
+    success: boolean,
+    responseMetadata: UrlNetworkResponseMetadata,
+    businessRecordIds: string[],
+  ): {
+    submissionId?: string;
+    source?: 'response_mapping' | 'business_record_id';
+  } {
+    const mappedSubmissionId = this.normalizeString(responseMetadata.submissionId);
+    if (mappedSubmissionId) {
+      return {
+        submissionId: mappedSubmissionId,
+        source: 'response_mapping',
+      };
+    }
+    if (!success) {
+      return {};
+    }
+    const businessRecordId = businessRecordIds
+      .map((item) => this.normalizeString(item))
+      .find((item): item is string => Boolean(item));
+    if (!businessRecordId) {
+      return {};
+    }
+    return {
+      submissionId: businessRecordId,
+      source: 'business_record_id',
+    };
+  }
+
+  private resolveBusinessRecordIdentity(businessRecordIds: string[]) {
+    return businessRecordIds
+      .map((item) => this.normalizeString(item))
+      .find((item): item is string => Boolean(item));
+  }
+
   private collectResponseBusinessRecordSignals(
     responseMetadata: UrlNetworkResponseMetadata,
     responseBody: any,
@@ -1948,28 +3110,8 @@ export class UrlNetworkSubmitService {
     return Array.from(new Set([
       ...(this.normalizeString(responseMetadata.submissionId) ? ['responseMapping.submissionId'] : []),
       ...this.findBusinessRecordSignals(responseBody),
+      ...(this.findTerminalResponseBusinessRecordIds(responseBody).length > 0 ? ['response.terminalBusinessRecordId'] : []),
     ]));
-  }
-
-  private collectCandidateBusinessRecordSignals(
-    responseMetadata: UrlNetworkResponseMetadata,
-    responseBody: any,
-    businessRecordIds: string[],
-    candidate: BuiltNetworkRequestCandidate,
-    success: boolean,
-  ): string[] {
-    const signals = [
-      ...this.collectResponseBusinessRecordSignals(responseMetadata, responseBody),
-    ];
-    if (success && businessRecordIds.length > 0) {
-      signals.push('candidate.businessRecordId');
-    }
-    if (success && candidate.candidateTerminalLike === true) {
-      signals.push(...this.findBusinessRecordSignals(candidate.request?.data || {}));
-      signals.push(...this.findBusinessRecordSignals(candidate.request?.params || {}));
-      signals.push(...this.findBusinessRecordSignals(candidate.preflightValues?.submitCapture?.fields || {}));
-    }
-    return Array.from(new Set(signals.filter(Boolean)));
   }
 
   private collectResponseBusinessRecordIds(
@@ -1978,29 +3120,38 @@ export class UrlNetworkSubmitService {
   ): string[] {
     return Array.from(new Set([
       this.normalizeString(responseMetadata.submissionId),
-      ...this.findBusinessRecordIdentityValues(responseBody),
+      ...this.findStructuredBusinessRecordIdentityValues(responseBody),
+      ...this.findTerminalResponseBusinessRecordIds(responseBody),
     ].filter((item): item is string => Boolean(item))));
   }
 
-  private collectCandidateBusinessRecordIds(
-    responseMetadata: UrlNetworkResponseMetadata,
-    responseBody: any,
+  private collectCandidateCorrelationSignals(
     candidate: BuiltNetworkRequestCandidate,
-    success: boolean,
+    transportSuccess: boolean,
   ): string[] {
-    const values = [
-      ...this.collectResponseBusinessRecordIds(responseMetadata, responseBody),
-      ...this.findBusinessRecordIdentityValuesInText(responseBody),
-    ];
-    if (success && candidate.candidateTerminalLike === true) {
-      values.push(
-        ...this.findBusinessRecordIdentityValues(candidate.request?.data || {}),
-        ...this.findBusinessRecordIdentityValues(candidate.request?.params || {}),
-        ...this.findBusinessRecordIdentityValues(candidate.preflightValues?.submitCapture?.fields || {}),
-        ...this.findBusinessRecordIdentityValuesInText(candidate.request?.url),
-      );
+    if (!transportSuccess || candidate.candidateTerminalLike !== true) {
+      return [];
     }
-    return Array.from(new Set(values.filter((item): item is string => Boolean(item))));
+    return Array.from(new Set([
+      ...this.findBusinessRecordSignals(candidate.request?.data || {}).map((signal) => `candidate.request.${signal}`),
+      ...this.findBusinessRecordSignals(candidate.request?.params || {}).map((signal) => `candidate.query.${signal}`),
+      ...this.findBusinessRecordSignals(candidate.preflightValues?.submitCapture?.fields || {}).map((signal) => `candidate.capture.${signal}`),
+    ]));
+  }
+
+  private collectCandidateCorrelationRecordIds(
+    candidate: BuiltNetworkRequestCandidate,
+    transportSuccess: boolean,
+  ): string[] {
+    if (!transportSuccess || candidate.candidateTerminalLike !== true) {
+      return [];
+    }
+    return Array.from(new Set([
+      ...this.findBusinessRecordIdentityValues(candidate.request?.data || {}),
+      ...this.findBusinessRecordIdentityValues(candidate.request?.params || {}),
+      ...this.findBusinessRecordIdentityValues(candidate.preflightValues?.submitCapture?.fields || {}),
+      ...this.findBusinessRecordIdentityValuesInText(candidate.request?.url),
+    ].filter((item): item is string => Boolean(item))));
   }
 
   private findBusinessRecordSignals(value: any, path = ''): string[] {
@@ -2062,6 +3213,41 @@ export class UrlNetworkSubmitService {
     return Array.from(new Set(values));
   }
 
+  private findStructuredBusinessRecordIdentityValues(value: any): string[] {
+    if (value === undefined || value === null) {
+      return [];
+    }
+    if (typeof value === 'string') {
+      if (!this.looksLikeJson(value)) {
+        return [];
+      }
+      return this.findStructuredBusinessRecordIdentityValues(this.safeParseJson(value));
+    }
+    return this.findBusinessRecordIdentityValues(value);
+  }
+
+  private findTerminalResponseBusinessRecordIds(value: any): string[] {
+    const text = this.normalizeString(value);
+    if (!text || !this.looksLikeTerminalResponseText(text)) {
+      return [];
+    }
+    if (this.collectNegativeResponseSignals(text, {}).length > 0) {
+      return [];
+    }
+
+    const values: string[] = [];
+    for (const match of text.matchAll(/(?:endSaveDraft|onDraftSaved|saved|submitted|success|complete|completed)\s*\(([^)]*)\)/ig)) {
+      const args = match[1] || '';
+      for (const argMatch of args.matchAll(/['"]([^'"]{4,})['"]/g)) {
+        const candidate = this.normalizeString(argMatch[1]);
+        if (candidate && this.looksLikeBusinessRecordValue(candidate)) {
+          values.push(candidate);
+        }
+      }
+    }
+    return Array.from(new Set(values));
+  }
+
   private findBusinessRecordIdentityValuesInText(value: any): string[] {
     const text = this.normalizeString(value);
     if (!text) {
@@ -2095,7 +3281,7 @@ export class UrlNetworkSubmitService {
   }
 
   private looksLikeTerminalResponseText(value: string) {
-    return /\b(saved|submitted|success|complete|finished|draft|record|submission|workflow|process)\b/i.test(value)
+    return /\b(saved|submitted|success|complete|finished|draft|record|submission|workflow|process|endSaveDraft|onDraftSaved)\b/i.test(value)
       || /保存|提交|成功|完成|草稿|待发|记录|流程/u.test(value);
   }
 

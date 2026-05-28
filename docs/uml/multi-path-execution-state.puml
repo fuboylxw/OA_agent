@@ -1,0 +1,35 @@
+@startuml
+title 多路径执行功能状态图
+
+left to right direction
+hide empty description
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 75
+skinparam nodesep 45
+skinparam ArrowFontSize 11
+skinparam stateFontSize 12
+
+state "路径准备" as Preparing
+state "解析可用\n路径" as ResolvingPaths
+state "生成执行\n顺序" as BuildingOrder
+state "尝试首选\n路径" as TryPreferred
+state "判断是否\n回退" as CheckFallback
+state "尝试回退\n路径" as TryFallback
+state "执行成功" as Success
+state "执行失败" as Failure
+
+[*] --> Preparing
+Preparing --> ResolvingPaths : 读取 runtimeManifest\n/ uiHints
+ResolvingPaths --> BuildingOrder : 得到 availablePaths
+BuildingOrder --> TryPreferred : selectedPath\n优先
+TryPreferred --> Success : [当前路径成功]
+TryPreferred --> CheckFallback : [当前路径失败]
+CheckFallback --> TryFallback : [shouldFallback=true]
+CheckFallback --> Failure : [shouldFallback=false\n或无可用路径]
+TryFallback --> Success : [回退路径成功]
+TryFallback --> CheckFallback : [回退路径失败]
+Success --> [*]
+Failure --> [*]
+
+@enduml

@@ -145,17 +145,12 @@ describe('StatusService Integration', () => {
 
     });
 
-    expect(mockPrisma.submission.update).toHaveBeenCalledWith({
-
+    expect(mockPrisma.submission.update).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: 'submission-1' },
-
-      data: {
-
+      data: expect.objectContaining({
         status: 'approved',
-
-      },
-
-    });
+      }),
+    }));
 
     expect(mockPrisma.submissionEvent.create).toHaveBeenCalledWith({
 
@@ -305,17 +300,12 @@ describe('StatusService Integration', () => {
 
     expect(mockPrisma.submissionStatus.create).not.toHaveBeenCalled();
 
-    expect(mockPrisma.submission.update).toHaveBeenCalledWith({
-
+    expect(mockPrisma.submission.update).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: 'submission-1' },
-
-      data: {
-
+      data: expect.objectContaining({
         status: 'approved',
-
-      },
-
-    });
+      }),
+    }));
 
     expect(result.statusRecords).toHaveLength(0);
 
@@ -336,4 +326,3 @@ describe('StatusService Integration', () => {
   });
 
 });
-

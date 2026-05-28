@@ -180,7 +180,7 @@ async function main() {
         ...(args.jobId ? { id: args.jobId } : {}),
         ...(args.connectorId ? { connectorId: args.connectorId } : {}),
         status: {
-          in: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
+          in: ['PUBLISHED'],
         },
       },
       include: {

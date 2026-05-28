@@ -1,0 +1,291 @@
+@startchen
+title UniFlow 智能流程办理系统 标准ER图
+
+left to right direction
+skinparam shadowing false
+
+entity "Tenant" as TENANT {
+  id <<key>>
+  name
+  code
+}
+
+entity "User" as USER {
+  id <<key>>
+  username
+  email
+  roles
+}
+
+entity "Connector" as CONNECTOR {
+  id <<key>>
+  name
+  identityScope
+  oaType
+}
+
+entity "ConnectorSecretRef" as CONNECTOR_SECRET_REF {
+  id <<key>>
+  secretProvider
+  secretPath
+}
+
+entity "ConnectorCapability" as CONNECTOR_CAPABILITY {
+  id <<key>>
+  supportsDiscovery
+  supportsWebhook
+  supportsStatusPull
+}
+
+entity "BootstrapJob" as BOOTSTRAP_JOB {
+  id <<key>>
+  name
+  identityScope
+  status
+}
+
+entity "AuthBinding" as AUTH_BINDING {
+  id <<key>>
+  ownerType
+  authType
+  authMode
+  status
+}
+
+entity "AuthSessionAsset" as AUTH_SESSION_ASSET {
+  id <<key>>
+  assetType
+  status
+}
+
+entity "RemoteProcess" as REMOTE_PROCESS {
+  id <<key>>
+  remoteProcessCode
+  remoteProcessName
+  status
+}
+
+entity "ReferenceDataset" as REFERENCE_DATASET {
+  id <<key>>
+  datasetCode
+  datasetName
+  datasetType
+}
+
+entity "ReferenceItem" as REFERENCE_ITEM {
+  id <<key>>
+  itemKey
+  itemLabel
+  status
+}
+
+entity "ProcessTemplate" as PROCESS_TEMPLATE {
+  id <<key>>
+  processCode
+  processName
+  version
+  status
+}
+
+entity "ProcessDraft" as PROCESS_DRAFT {
+  id <<key>>
+  status
+}
+
+entity "Submission" as SUBMISSION {
+  id <<key>>
+  idempotencyKey
+  oaSubmissionId
+  status
+}
+
+entity "SubmissionStatus" as SUBMISSION_STATUS {
+  id <<key>>
+  status
+  queriedAt
+}
+
+entity "SubmissionEvent" as SUBMISSION_EVENT {
+  id <<key>>
+  eventType
+  eventSource
+  status
+}
+
+entity "ChatSession" as CHAT_SESSION {
+  id <<key>>
+  status
+}
+
+entity "ChatMessage" as CHAT_MESSAGE {
+  id <<key>>
+  role
+  content
+}
+
+entity "AttachmentAsset" as ATTACHMENT_ASSET {
+  id <<key>>
+  originalName
+  mimeType
+  status
+}
+
+entity "AttachmentBinding" as ATTACHMENT_BINDING {
+  id <<key>>
+  bindScope
+  phase
+}
+
+relationship "拥有用户" as R_TENANT_USER { }
+R_TENANT_USER -1- TENANT
+R_TENANT_USER -N- USER
+
+relationship "拥有连接器" as R_TENANT_CONNECTOR { }
+R_TENANT_CONNECTOR -1- TENANT
+R_TENANT_CONNECTOR -N- CONNECTOR
+
+relationship "拥有初始化任务" as R_TENANT_BOOTSTRAP { }
+R_TENANT_BOOTSTRAP -1- TENANT
+R_TENANT_BOOTSTRAP -N- BOOTSTRAP_JOB
+
+relationship "拥有流程模板" as R_TENANT_TEMPLATE { }
+R_TENANT_TEMPLATE -1- TENANT
+R_TENANT_TEMPLATE -N- PROCESS_TEMPLATE
+
+relationship "拥有流程草稿" as R_TENANT_DRAFT { }
+R_TENANT_DRAFT -1- TENANT
+R_TENANT_DRAFT -N- PROCESS_DRAFT
+
+relationship "拥有提交记录" as R_TENANT_SUBMISSION { }
+R_TENANT_SUBMISSION -1- TENANT
+R_TENANT_SUBMISSION -N- SUBMISSION
+
+relationship "拥有会话" as R_TENANT_SESSION { }
+R_TENANT_SESSION -1- TENANT
+R_TENANT_SESSION -N- CHAT_SESSION
+
+relationship "拥有远程流程" as R_TENANT_REMOTE { }
+R_TENANT_REMOTE -1- TENANT
+R_TENANT_REMOTE -N- REMOTE_PROCESS
+
+relationship "拥有参考数据集" as R_TENANT_DATASET { }
+R_TENANT_DATASET -1- TENANT
+R_TENANT_DATASET -N- REFERENCE_DATASET
+
+relationship "拥有认证绑定" as R_TENANT_AUTH { }
+R_TENANT_AUTH -1- TENANT
+R_TENANT_AUTH -N- AUTH_BINDING
+
+relationship "拥有认证资产" as R_TENANT_AUTH_ASSET { }
+R_TENANT_AUTH_ASSET -1- TENANT
+R_TENANT_AUTH_ASSET -N- AUTH_SESSION_ASSET
+
+relationship "拥有能力配置" as R_TENANT_CAPABILITY { }
+R_TENANT_CAPABILITY -1- TENANT
+R_TENANT_CAPABILITY -N- CONNECTOR_CAPABILITY
+
+relationship "拥有密钥引用" as R_TENANT_SECRET { }
+R_TENANT_SECRET -1- TENANT
+R_TENANT_SECRET -N- CONNECTOR_SECRET_REF
+
+relationship "拥有提交事件" as R_TENANT_EVENT { }
+R_TENANT_EVENT -1- TENANT
+R_TENANT_EVENT -N- SUBMISSION_EVENT
+
+relationship "用户草稿" as R_USER_DRAFT { }
+R_USER_DRAFT -1- USER
+R_USER_DRAFT -N- PROCESS_DRAFT
+
+relationship "用户提交" as R_USER_SUBMISSION { }
+R_USER_SUBMISSION -1- USER
+R_USER_SUBMISSION -N- SUBMISSION
+
+relationship "用户会话" as R_USER_SESSION { }
+R_USER_SESSION -1- USER
+R_USER_SESSION -N- CHAT_SESSION
+
+relationship "用户认证绑定" as R_USER_AUTH { }
+R_USER_AUTH -(0,1)- USER
+R_USER_AUTH -N- AUTH_BINDING
+
+relationship "连接器密钥" as R_CONNECTOR_SECRET { }
+R_CONNECTOR_SECRET -1- CONNECTOR
+R_CONNECTOR_SECRET -(0,1)- CONNECTOR_SECRET_REF
+
+relationship "连接器能力" as R_CONNECTOR_CAPABILITY { }
+R_CONNECTOR_CAPABILITY -1- CONNECTOR
+R_CONNECTOR_CAPABILITY -(0,1)- CONNECTOR_CAPABILITY
+
+relationship "连接器初始化任务" as R_CONNECTOR_BOOTSTRAP { }
+R_CONNECTOR_BOOTSTRAP -(0,1)- CONNECTOR
+R_CONNECTOR_BOOTSTRAP -N- BOOTSTRAP_JOB
+
+relationship "连接器认证绑定" as R_CONNECTOR_AUTH { }
+R_CONNECTOR_AUTH -1- CONNECTOR
+R_CONNECTOR_AUTH -N- AUTH_BINDING
+
+relationship "连接器远程流程" as R_CONNECTOR_REMOTE { }
+R_CONNECTOR_REMOTE -1- CONNECTOR
+R_CONNECTOR_REMOTE -N- REMOTE_PROCESS
+
+relationship "连接器参考数据集" as R_CONNECTOR_DATASET { }
+R_CONNECTOR_DATASET -1- CONNECTOR
+R_CONNECTOR_DATASET -N- REFERENCE_DATASET
+
+relationship "连接器流程模板" as R_CONNECTOR_TEMPLATE { }
+R_CONNECTOR_TEMPLATE -1- CONNECTOR
+R_CONNECTOR_TEMPLATE -N- PROCESS_TEMPLATE
+
+relationship "认证资产" as R_AUTH_ASSET { }
+R_AUTH_ASSET -1- AUTH_BINDING
+R_AUTH_ASSET -N- AUTH_SESSION_ASSET
+
+relationship "数据集条目" as R_DATASET_ITEM { }
+R_DATASET_ITEM -1- REFERENCE_DATASET
+R_DATASET_ITEM -N- REFERENCE_ITEM
+
+relationship "远程流程模板" as R_REMOTE_TEMPLATE { }
+R_REMOTE_TEMPLATE -(0,1)- REMOTE_PROCESS
+R_REMOTE_TEMPLATE -N- PROCESS_TEMPLATE
+
+relationship "模板草稿" as R_TEMPLATE_DRAFT { }
+R_TEMPLATE_DRAFT -1- PROCESS_TEMPLATE
+R_TEMPLATE_DRAFT -N- PROCESS_DRAFT
+
+relationship "模板提交" as R_TEMPLATE_SUBMISSION { }
+R_TEMPLATE_SUBMISSION -1- PROCESS_TEMPLATE
+R_TEMPLATE_SUBMISSION -N- SUBMISSION
+
+relationship "模板版本继承" as R_TEMPLATE_SUPERSEDES { }
+R_TEMPLATE_SUPERSEDES -(0,1)- PROCESS_TEMPLATE
+R_TEMPLATE_SUPERSEDES -N- PROCESS_TEMPLATE
+
+relationship "提交状态记录" as R_SUBMISSION_STATUS { }
+R_SUBMISSION_STATUS -1- SUBMISSION
+R_SUBMISSION_STATUS -N- SUBMISSION_STATUS
+
+relationship "提交事件记录" as R_SUBMISSION_EVENT { }
+R_SUBMISSION_EVENT -1- SUBMISSION
+R_SUBMISSION_EVENT -N- SUBMISSION_EVENT
+
+relationship "会话消息" as R_SESSION_MESSAGE { }
+R_SESSION_MESSAGE -1- CHAT_SESSION
+R_SESSION_MESSAGE -N- CHAT_MESSAGE
+
+relationship "附件绑定" as R_ASSET_BINDING { }
+R_ASSET_BINDING -1- ATTACHMENT_ASSET
+R_ASSET_BINDING -N- ATTACHMENT_BINDING
+
+relationship "会话附件" as R_SESSION_ATTACHMENT { }
+R_SESSION_ATTACHMENT -(0,1)- CHAT_SESSION
+R_SESSION_ATTACHMENT -N- ATTACHMENT_BINDING
+
+relationship "草稿附件" as R_DRAFT_ATTACHMENT { }
+R_DRAFT_ATTACHMENT -(0,1)- PROCESS_DRAFT
+R_DRAFT_ATTACHMENT -N- ATTACHMENT_BINDING
+
+relationship "提交附件" as R_SUBMISSION_ATTACHMENT { }
+R_SUBMISSION_ATTACHMENT -(0,1)- SUBMISSION
+R_SUBMISSION_ATTACHMENT -N- ATTACHMENT_BINDING
+
+@endchen

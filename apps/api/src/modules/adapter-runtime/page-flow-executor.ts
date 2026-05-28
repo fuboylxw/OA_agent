@@ -5,6 +5,7 @@ import type {
   PageRuntimeDefinition,
   PageStepActionType,
 } from '@uniflow/shared-types';
+import type { RuntimeExecutionObserver } from '../delivery-runtime/runtime-execution-observer';
 
 export type PageFlowExecutionAction = 'submit' | 'queryStatus';
 export type PageFlowExecutorMode = 'local' | 'browser';
@@ -22,6 +23,7 @@ export interface PageFlowExecutionInput {
   runtime: PageRuntimeDefinition;
   payload: Record<string, any>;
   ticket: PageFlowExecutionTicket;
+  runtimeObserver?: RuntimeExecutionObserver;
 }
 
 export interface PageFlowExecutionTimelineItem {
@@ -36,7 +38,7 @@ export interface PageFlowExecutedStep {
   type: PageStepActionType;
   selector?: string;
   fieldKey?: string;
-  status: 'simulated' | 'planned' | 'executed' | 'recovered' | 'failed';
+  status: 'simulated' | 'planned' | 'executed' | 'recovered' | 'skipped' | 'failed';
   value?: any;
   description?: string;
   elementRef?: string;
@@ -46,8 +48,37 @@ export interface PageFlowExecutedStep {
   fieldOutcome?: {
     state: 'filled' | 'choice_selected' | 'upload_attached' | 'system_derived' | 'readonly' | 'unresolved';
     reason?: string;
+    interactionProtocol?: string;
+    readbackProtocol?: string;
     controlRole?: string;
     controlType?: string;
+    actualControlRole?: string;
+    actualControlType?: string;
+    actualComponentType?: string;
+    actualFieldKey?: string;
+    actualFieldLabel?: string;
+    actualFieldId?: string;
+    actualFieldName?: string;
+    actualFieldSelector?: string;
+    requestFieldKey?: string;
+    requestFieldSelector?: string;
+    requestFieldLabel?: string;
+    selector?: string;
+    fieldSelector?: string;
+    fieldName?: string;
+    fieldId?: string;
+    fieldLabel?: string;
+    previousValue?: string;
+    requestedValue?: string;
+    readbackValue?: string;
+    readbackVerified?: boolean;
+    readbackReason?: string;
+    readbackObservedKind?: 'value' | 'choice' | 'toggle' | 'hidden_value' | 'text' | 'unknown';
+    readbackObservedValues?: string[];
+    readbackSource?: 'structured' | 'ocr_visual';
+    readbackScreenshotPath?: string;
+    readbackOcrText?: string;
+    readbackOcrConfidence?: number;
   };
 }
 
@@ -58,10 +89,32 @@ export interface PageFlowRecoveryAttempt {
   snapshotId?: string;
 }
 
+export interface PageFlowFieldProbeAttempt {
+  fieldKey: string;
+  label?: string;
+  selector?: string;
+  elementRef?: string;
+  controlFamily?: string;
+  protocol?: string;
+  phase?: string;
+  failureKind?: string;
+  success: boolean;
+  reason?: string;
+  requestedValue?: string;
+  readbackValue?: string;
+  at?: string;
+}
+
 export interface PageFlowExecutionResult {
   success: boolean;
   submissionId?: string;
   status?: string;
+  exists?: boolean | null;
+  found?: boolean | null;
+  recordExists?: boolean | null;
+  businessRecordExists?: boolean | null;
+  businessRecordId?: string | null;
+  businessRecordIds?: string[];
   message?: string;
   timeline?: PageFlowExecutionTimelineItem[];
   executedSteps: PageFlowExecutedStep[];
@@ -72,6 +125,7 @@ export interface PageFlowExecutionResult {
   snapshots?: BrowserPageSnapshot[];
   finalSnapshot?: BrowserPageSnapshot;
   recoveryAttempts?: PageFlowRecoveryAttempt[];
+  fieldProbeAttempts?: PageFlowFieldProbeAttempt[];
   session?: {
     executor: PageFlowExecutorMode;
     provider?: string;

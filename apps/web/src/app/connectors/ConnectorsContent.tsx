@@ -36,6 +36,16 @@ function formatConnectorStatus(status?: string) {
   return status || '-';
 }
 
+function getConnectorStatusDescription(status?: string) {
+  if (status === 'active') {
+    return '已发布且当前可被助手路由和用户发起；健康检查成功也会恢复为启用。';
+  }
+  if (status === 'inactive') {
+    return '健康检查失败、发布清理后没有可用工具，或被系统判定暂不可用；助手不会优先路由到该连接器。';
+  }
+  return '状态来自连接器记录，只有 active 会作为可用连接器参与办理路由。';
+}
+
 function resolveConnectorAccessMode(connector: any): ResolvedAccessModeKey {
   const templates = Array.isArray(connector?.processTemplates) ? connector.processTemplates : [];
 
@@ -58,8 +68,12 @@ export default function ConnectorsContent({ initialConnectors }: { initialConnec
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
+    if (initialConnectors.length > 0) {
+      return;
+    }
+
     apiClient.get('/connectors').then((res) => setConnectors(res.data)).catch(() => {});
-  }, []);
+  }, [initialConnectors.length]);
 
   const stats = useMemo(() => ({
     total: connectors.length,
@@ -101,10 +115,11 @@ export default function ConnectorsContent({ initialConnectors }: { initialConnec
           <div>
             <h1 className="mb-2 text-2xl font-bold text-gray-900">连接器管理</h1>
             <p className="text-gray-600">查看已经发布的接口型、链接直达型和页面型连接器。</p>
+            <p className="mt-1 text-xs text-gray-500">启用中表示连接器当前可被助手路由和用户发起；健康检查失败或没有可用工具时会显示未启用。</p>
           </div>
           <Link href="/bootstrap" className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-700">
             <i className="fas fa-plus"></i>
-            新建接入
+            去初始化中心创建
           </Link>
         </div>
 
@@ -181,6 +196,9 @@ export default function ConnectorsContent({ initialConnectors }: { initialConnec
                     <span className="text-right font-medium text-gray-900">
                       {accessMode === 'unknown' ? '-' : RESOLVED_ACCESS_MODE_META[accessMode].label}
                     </span>
+                  </div>
+                  <div className="rounded-lg bg-gray-50 px-3 py-2 text-xs leading-5 text-gray-600">
+                    {getConnectorStatusDescription(connector.status)}
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-gray-500">适用范围</span>

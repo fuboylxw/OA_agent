@@ -16,6 +16,7 @@ export class BrowserPageFlowExecutor implements PageFlowExecutor {
       runtime: input.runtime,
       payload: input.payload,
       ticket: input.ticket,
+      runtimeObserver: input.runtimeObserver,
     });
     const provider = taskResult.provider;
     const session = {
@@ -41,6 +42,7 @@ export class BrowserPageFlowExecutor implements PageFlowExecutor {
         snapshots: taskResult.snapshots,
         finalSnapshot: taskResult.finalSnapshot,
         recoveryAttempts: taskResult.recoveryAttempts,
+        fieldProbeAttempts: taskResult.fieldProbeAttempts,
         session,
       };
     }
@@ -70,6 +72,7 @@ export class BrowserPageFlowExecutor implements PageFlowExecutor {
         snapshots: taskResult.snapshots,
         finalSnapshot: taskResult.finalSnapshot,
         recoveryAttempts: taskResult.recoveryAttempts,
+        fieldProbeAttempts: taskResult.fieldProbeAttempts,
         session,
       };
     }
@@ -78,9 +81,11 @@ export class BrowserPageFlowExecutor implements PageFlowExecutor {
       || this.deriveStatus(input.payload.submissionId);
     const message = this.resolveMessage(actionDefinition, taskResult.extractedValues)
       || `${input.flow.processName} status queried through browser runtime`;
+    const businessRecordEvidence = this.resolveBusinessRecordEvidence(taskResult.extractedValues);
     return {
       success: true,
       status,
+      ...businessRecordEvidence,
       message,
       timeline: [{
         timestamp: new Date().toISOString(),
@@ -96,6 +101,7 @@ export class BrowserPageFlowExecutor implements PageFlowExecutor {
       snapshots: taskResult.snapshots,
       finalSnapshot: taskResult.finalSnapshot,
       recoveryAttempts: taskResult.recoveryAttempts,
+      fieldProbeAttempts: taskResult.fieldProbeAttempts,
       session,
     };
   }
@@ -177,6 +183,86 @@ export class BrowserPageFlowExecutor implements PageFlowExecutor {
 
   private readByPath(values: Record<string, any>, path: string) {
     return path.split('.').reduce<any>((current, key) => current?.[key], values);
+  }
+
+  private resolveBusinessRecordEvidence(extractedValues: Record<string, any> | undefined) {
+    if (!extractedValues || typeof extractedValues !== 'object' || Array.isArray(extractedValues)) {
+      return {};
+    }
+
+    const explicitExists = this.firstBoolean([
+      extractedValues.exists,
+      extractedValues.found,
+      extractedValues.recordExists,
+      extractedValues.businessRecordExists,
+    ]);
+    const readbackEvidence = Array.isArray(extractedValues.readbackEvidence)
+      ? extractedValues.readbackEvidence
+      : [];
+    const recordIds = this.dedupeStrings([
+      ...this.asStringArray(extractedValues.businessRecordIds),
+      ...readbackEvidence
+        .map((item) => this.asRecord(item).recordId)
+        .map((value) => this.coerceString(value))
+        .filter((value): value is string => Boolean(value)),
+    ]);
+    const hasPositiveReadback = explicitExists === true || readbackEvidence.length > 0;
+
+    if (!hasPositiveReadback) {
+      if (explicitExists === false) {
+        return {
+          exists: false,
+          found: false,
+          recordExists: false,
+          businessRecordExists: false,
+        };
+      }
+      return {};
+    }
+
+    const businessRecordId = this.coerceString(extractedValues.businessRecordId)
+      || this.coerceString(extractedValues.submissionId)
+      || recordIds[0];
+
+    return {
+      exists: true,
+      found: true,
+      recordExists: true,
+      businessRecordExists: true,
+      ...(businessRecordId ? {
+        businessRecordId,
+        submissionId: businessRecordId,
+      } : {}),
+      ...(recordIds.length > 0 ? { businessRecordIds: recordIds } : {}),
+    };
+  }
+
+  private firstBoolean(values: unknown[]) {
+    for (const value of values) {
+      if (value === true || value === false) {
+        return value;
+      }
+    }
+    return undefined;
+  }
+
+  private asRecord(value: unknown): Record<string, any> {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, any>
+      : {};
+  }
+
+  private asStringArray(value: unknown) {
+    if (!Array.isArray(value)) {
+      return [];
+    }
+    return value
+      .map((item) => this.coerceString(item))
+      .filter((item): item is string => Boolean(item));
+  }
+
+  private dedupeStrings(values: string[]) {
+    return [...new Set(values.map((value) => this.coerceString(value)).filter((value): value is string => Boolean(value)))];
   }
 
   private coerceString(value: unknown) {

@@ -29,7 +29,6 @@ model Tenant {
   submissions           Submission[]
   auditLogs             AuditLog[]
   bootstrapJobs         BootstrapJob[]
-  parseTasks            ParseTask[]
   permissionPolicies    PermissionPolicy[]
   chatSessions          ChatSession[]
   mcpTools              MCPTool[]
@@ -120,7 +119,6 @@ model BootstrapJob {
   adapterBuilds AdapterBuild[]
   repairAttempts BootstrapRepairAttempt[]
   replayCases   ReplayCase[]
-  driftEvents   DriftEvent[]
   parseJobs     ParseJob[]
   artifacts     BootstrapArtifact[]
   taskRuns      BootstrapTaskRun[]
@@ -342,49 +340,6 @@ model ReplayResult {
   replayCase ReplayCase @relation(fields: [replayCaseId], references: [id], onDelete: Cascade)
 
   @@map("replay_results")
-}
-
-model DriftEvent {
-  id             String   @id @default(uuid())
-  bootstrapJobId String
-  driftType      String // field_change, url_change, auth_change
-  driftDetails   Json
-  detectedAt     DateTime @default(now())
-  resolved       Boolean  @default(false)
-
-  bootstrapJob BootstrapJob @relation(fields: [bootstrapJobId], references: [id], onDelete: Cascade)
-
-  @@map("drift_events")
-}
-
-// ============================================================
-// Process Step & UI Action Graph (For Step-based OA)
-// ============================================================
-
-model ProcessStep {
-  id         String   @id @default(uuid())
-  flowCode   String
-  stepOrder  Int
-  stepName   String
-  stepType   String // form, approval, notification
-  stepConfig Json
-  createdAt  DateTime @default(now())
-
-  @@unique([flowCode, stepOrder])
-  @@map("process_steps")
-}
-
-model UIActionGraph {
-  id          String   @id @default(uuid())
-  flowCode    String
-  actionType  String // click, input, select, upload
-  selector    String
-  actionValue String?
-  actionOrder Int
-  metadata    Json?
-  createdAt   DateTime @default(now())
-
-  @@map("ui_action_graphs")
 }
 
 // ============================================================
@@ -679,28 +634,6 @@ model ProcessTemplate {
   @@index([tenantId, status])
   @@index([connectorId, remoteProcessId, version])
   @@map("process_templates")
-}
-
-// ============================================================
-// Parse Task (解析任务)
-// ============================================================
-
-model ParseTask {
-  id          String    @id @default(uuid())
-  tenantId    String
-  sourceType  String // openapi, har, manual
-  sourceUrl   String?
-  sourceData  Json?
-  status      String    @default("pending") // pending, parsing, completed, failed
-  result      Json?
-  errorMsg    String?   @db.Text
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
-  completedAt DateTime?
-
-  tenant Tenant @relation(fields: [tenantId], references: [id])
-
-  @@map("parse_tasks")
 }
 
 // ============================================================

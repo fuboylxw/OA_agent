@@ -69,6 +69,13 @@ export interface SubmitResult {
 
 export interface StatusResult {
   status: string;
+  exists?: boolean | null;
+  found?: boolean | null;
+  recordExists?: boolean | null;
+  businessRecordExists?: boolean | null;
+  businessRecordId?: string | null;
+  submissionId?: string | null;
+  businessRecordIds?: string[];
   statusDetail?: Record<string, any>;
   timeline?: Array<{
     timestamp: string;

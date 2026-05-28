@@ -303,8 +303,24 @@ export class BootstrapService {
     const jobs = await this.prisma.bootstrapJob.findMany({
       where: { tenantId },
       orderBy: { createdAt: 'desc' },
-      include: {
-        reports: true,
+      select: {
+        id: true,
+        tenantId: true,
+        connectorId: true,
+        name: true,
+        identityScope: true,
+        status: true,
+        currentStage: true,
+        stageStartedAt: true,
+        lastHeartbeatAt: true,
+        stalledReason: true,
+        lastError: true,
+        oaUrl: true,
+        openApiUrl: true,
+        queueJobId: true,
+        createdAt: true,
+        updatedAt: true,
+        authConfig: true,
       },
     });
     return jobs.map((job) => this.sanitizeBootstrapJob(job));
@@ -357,7 +373,6 @@ export class BootstrapService {
     const shouldPreserveConnectorId = Boolean(
       job.connectorId
       && job.status !== 'PUBLISHED'
-      && job.status !== 'PARTIALLY_PUBLISHED'
       && job.status !== 'CONNECTOR_DELETED',
     );
 
@@ -971,7 +986,7 @@ export class BootstrapService {
 
     if (!job) throw new NotFoundException('初始化任务不存在');
 
-    if (job.connectorId && ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(job.status)) {
+    if (job.connectorId && job.status === 'PUBLISHED') {
       throw new BadRequestException('已发布并绑定连接器的初始化任务不可删除');
     }
 

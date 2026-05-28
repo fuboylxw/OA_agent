@@ -1,4 +1,5 @@
 import type { BrowserPageSnapshot, PageFlowDefinition, PageRuntimeDefinition } from '@uniflow/shared-types';
+import type { RuntimeExecutionObserver } from '../delivery-runtime/runtime-execution-observer';
 import type {
   PageFlowExecutedStep,
   PageFlowExecutionAction,
@@ -12,6 +13,7 @@ export interface BrowserTaskRequest {
   runtime: PageRuntimeDefinition;
   payload: Record<string, any>;
   ticket: PageFlowExecutionTicket;
+  runtimeObserver?: RuntimeExecutionObserver;
 }
 
 export interface BrowserTaskWarning {
@@ -63,11 +65,101 @@ export interface BrowserPageCapture {
   interactiveElements: Array<Omit<BrowserPageSnapshot['interactiveElements'][number], 'ref'>>;
 }
 
+export interface BrowserObservedFieldState {
+  kind: 'value' | 'choice' | 'toggle' | 'hidden_value' | 'text' | 'unknown';
+  value: string;
+  values: string[];
+  checked?: boolean;
+  ariaChecked?: string | null;
+  selectedTexts?: string[];
+  selectedValues?: string[];
+  hiddenValues?: string[];
+}
+
+export interface BrowserElementReadbackCapture {
+  imagePath: string;
+  targetSelector?: string;
+  targetLabel?: string;
+}
+
 export interface BrowserFieldOutcome {
   state: 'filled' | 'choice_selected' | 'upload_attached' | 'system_derived' | 'readonly' | 'unresolved';
   reason?: string;
+  interactionProtocol?: string;
+  readbackProtocol?: string;
   controlRole?: string;
   controlType?: string;
+  actualControlRole?: string;
+  actualControlType?: string;
+  actualComponentType?: string;
+  actualFieldKey?: string;
+  actualFieldLabel?: string;
+  actualFieldId?: string;
+  actualFieldName?: string;
+  actualFieldSelector?: string;
+  requestFieldKey?: string;
+  requestFieldSelector?: string;
+  requestFieldLabel?: string;
+  selector?: string;
+  fieldSelector?: string;
+  fieldName?: string;
+  fieldId?: string;
+  fieldLabel?: string;
+  previousValue?: string;
+  requestedValue?: string;
+  readbackValue?: string;
+  readbackVerified?: boolean;
+  readbackReason?: string;
+  readbackObservedKind?: BrowserObservedFieldState['kind'];
+  readbackObservedValues?: string[];
+  readbackSource?: 'structured' | 'ocr_visual';
+  readbackScreenshotPath?: string;
+  readbackOcrText?: string;
+  readbackOcrConfidence?: number;
+}
+
+export type BrowserFieldProbeControlFamily =
+  | 'plain_input'
+  | 'textarea'
+  | 'date_family'
+  | 'single_choice_family'
+  | 'multi_choice_family'
+  | 'select_panel_family'
+  | 'file_upload_family'
+  | 'picker_dialog_family'
+  | 'subtable_family'
+  | 'readonly_family'
+  | 'unknown';
+
+export type BrowserFieldProbeFailureKind =
+  | 'locator_failed'
+  | 'protocol_failed'
+  | 'readback_failed'
+  | 'business_failed'
+  | 'timeout'
+  | 'unknown';
+
+export type BrowserFieldProbeAttemptPhase =
+  | 'initial'
+  | 'retry'
+  | 'repair'
+  | 'scope_alignment'
+  | 'react_fallback';
+
+export interface BrowserFieldProbeAttemptRecord {
+  fieldKey: string;
+  label?: string;
+  selector?: string;
+  elementRef?: string;
+  controlFamily: BrowserFieldProbeControlFamily;
+  protocol: string;
+  phase: BrowserFieldProbeAttemptPhase;
+  failureKind?: BrowserFieldProbeFailureKind;
+  success: boolean;
+  reason?: string;
+  requestedValue?: string;
+  readbackValue?: string;
+  at: string;
 }
 
 export interface BrowserTabRecord {
@@ -83,6 +175,7 @@ export interface BrowserTabRecord {
   uploads: Array<{ fieldKey?: string; filename: string }>;
   extractedValues: Record<string, any>;
   artifacts: Record<string, any>;
+  fieldProbeAttempts?: BrowserFieldProbeAttemptRecord[];
   pageVersion: number;
   lastSnapshotId?: string;
   lastInteractionAt: string;
@@ -116,4 +209,5 @@ export interface BrowserTaskRunResult {
   recoveryAttempts: PageFlowRecoveryAttempt[];
   warnings: BrowserTaskWarning[];
   extractedValues: Record<string, any>;
+  fieldProbeAttempts?: BrowserFieldProbeAttemptRecord[];
 }

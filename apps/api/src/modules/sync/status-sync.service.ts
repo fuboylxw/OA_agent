@@ -2,7 +2,6 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../common/prisma.service';
 import { ChatSessionProcessService } from '../common/chat-session-process.service';
-import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
 import { buildStatusEventRemoteId } from '@uniflow/shared-types';
 import {
   ACTIVE_SUBMISSION_STATUSES,
@@ -11,13 +10,14 @@ import {
 } from '../common/submission-status.util';
 import { mapSubmissionStatusToChatProcessStatus } from '../common/chat-process-state';
 import { buildConversationRestoreState } from '../common/chat-retention.util';
+import { DeliveryOrchestratorService } from '../delivery-runtime/delivery-orchestrator.service';
 
 @Injectable()
 export class StatusSyncService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly chatSessionProcessService: ChatSessionProcessService,
-    private readonly adapterRuntimeService: AdapterRuntimeService,
+    private readonly deliveryOrchestrator: DeliveryOrchestratorService,
   ) {}
 
   async run(syncJob: {
@@ -30,7 +30,11 @@ export class StatusSyncService {
         tenantId: syncJob.tenantId,
         connectorId: syncJob.connectorId,
       },
-      select: { id: true },
+      select: {
+        id: true,
+        processCode: true,
+        processName: true,
+      },
     });
 
     const submissions = await this.prisma.submission.findMany({
@@ -50,7 +54,6 @@ export class StatusSyncService {
       orderBy: { updatedAt: 'desc' },
     });
 
-    const adapter = await this.adapterRuntimeService.createAdapterForConnector(syncJob.connectorId, []);
     let syncedStatuses = 0;
     let failedStatuses = 0;
     let deduplicatedStatuses = 0;
@@ -62,7 +65,16 @@ export class StatusSyncService {
 
       try {
         const previousStatus = submission.status;
-        const result = await adapter.queryStatus(submission.oaSubmissionId);
+        const template = templateIds.find((item) => item.id === submission.templateId);
+        const execution = await this.deliveryOrchestrator.queryStatus({
+          templateId: submission.templateId,
+          connectorId: syncJob.connectorId,
+          processCode: (template as any)?.processCode || '',
+          processName: (template as any)?.processName || (template as any)?.processCode || '',
+          tenantId: syncJob.tenantId,
+          submissionId: submission.oaSubmissionId,
+        });
+        const result = execution.statusResult;
         if (isUnsupportedStatusQueryResult(result)) {
           continue;
         }

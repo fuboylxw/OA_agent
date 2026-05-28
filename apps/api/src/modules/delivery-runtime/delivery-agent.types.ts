@@ -1,5 +1,6 @@
 import type { StatusResult, SubmitResult } from '@uniflow/oa-adapters';
 import type { AgentResultPacket, DeliveryPath } from '@uniflow/shared-types';
+import type { RuntimeExecutionObserver } from './runtime-execution-observer';
 
 export interface DeliverySubmitRequest {
   templateId?: string;
@@ -20,6 +21,7 @@ export interface DeliverySubmitRequest {
   selectedPath?: DeliveryPath | null;
   fallbackPolicy?: DeliveryPath[];
   traceId?: string;
+  runtimeObserver?: RuntimeExecutionObserver;
 }
 
 export interface DeliveryStatusRequest {
@@ -34,6 +36,7 @@ export interface DeliveryStatusRequest {
   selectedPath?: DeliveryPath | null;
   fallbackPolicy?: DeliveryPath[];
   traceId?: string;
+  runtimeObserver?: RuntimeExecutionObserver;
 }
 
 export interface DeliveryResolvedContext {

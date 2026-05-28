@@ -166,6 +166,8 @@ function getSessionBadge(session: ChatSession) {
   }
 
   switch (session.processStage) {
+    case 'accepted':
+      return { label: resolvedStatusText || '待业务确认', className: 'bg-blue-100 text-blue-700' };
     case 'draft':
       return { label: resolvedStatusText || '已保存待发', className: 'bg-amber-100 text-amber-800' };
     case 'submitted':
@@ -569,6 +571,7 @@ export default function ChatPage() {
     options?: {
       displayText?: string;
       silent?: boolean;
+      attachments?: ChatAttachment[];
       routeContext?: {
         requestedTemplateId?: string | null;
         requestedConnectorId?: string | null;
@@ -576,7 +579,9 @@ export default function ChatPage() {
     },
   ) => {
     const messageText = text || input.trim();
-    if (!messageText && pendingFiles.length === 0) {
+    const optionFiles = Array.isArray(options?.attachments) ? options.attachments : [];
+    const outgoingFiles = optionFiles.length > 0 ? optionFiles : pendingFiles;
+    if (!messageText && outgoingFiles.length === 0) {
       return;
     }
 
@@ -585,9 +590,9 @@ export default function ChatPage() {
       const userMessage: ChatMessage = {
         id: `user-${Date.now()}`,
         role: 'user',
-        content: options?.displayText || messageText || `[已上传 ${pendingFiles.length} 个文件]`,
+        content: options?.displayText || messageText || `[已上传 ${outgoingFiles.length} 个文件]`,
         createdAt,
-        attachments: pendingFiles.length > 0 ? pendingFiles : undefined,
+        attachments: outgoingFiles.length > 0 ? outgoingFiles : undefined,
       };
 
       setMessages((prev) => [...prev, userMessage]);
@@ -596,8 +601,10 @@ export default function ChatPage() {
     setShowScrollToBottom(false);
     setInput('');
     setUploadError('');
-    const filesToSend = [...pendingFiles];
-    setPendingFiles([]);
+    const filesToSend = [...outgoingFiles];
+    if (optionFiles.length === 0) {
+      setPendingFiles([]);
+    }
     setLoading(true);
 
     try {
@@ -831,7 +838,15 @@ export default function ChatPage() {
       const response = await apiClient.post(`/attachments/upload?${query.toString()}`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
-      setPendingFiles((prev) => [...prev, ...(Array.isArray(response.data) ? response.data : [])]);
+      const uploadedFiles = Array.isArray(response.data) ? response.data : [];
+      if (uploadTargetFieldKey && uploadedFiles.length > 0) {
+        await sendMessage('已上传文件', {
+          displayText: `[已上传 ${uploadedFiles.length} 个文件]`,
+          attachments: uploadedFiles,
+        });
+      } else {
+        setPendingFiles((prev) => [...prev, ...uploadedFiles]);
+      }
     } catch (error: any) {
       const message = error.response?.data?.message || error.message || '文件上传失败';
       setUploadError(typeof message === 'string' ? message : JSON.stringify(message));
@@ -863,6 +878,10 @@ export default function ChatPage() {
       const found = message.missingFields?.find((field) => field.key === fieldKey);
       if (found) {
         return found.label;
+      }
+      const cardField = message.processCard?.fields?.find((field) => field.key === fieldKey);
+      if (cardField) {
+        return cardField.label;
       }
     }
 

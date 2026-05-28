@@ -1,0 +1,51 @@
+@startuml
+title 多路径执行功能时序图
+
+actor 普通用户 as User
+participant "AssistantService" as AssistantService
+participant "TaskPlanAgent" as TaskPlanAgent
+participant "SubmissionService" as SubmissionService
+participant "DeliveryOrchestratorService" as Orchestrator
+participant "DeliveryPathResolver" as PathResolver
+participant "ApiDeliveryAgent" as ApiAgent
+participant "UrlDeliveryAgent" as UrlAgent
+participant "VisionDeliveryAgent" as VisionAgent
+database "Prisma(ProcessTemplate)" as Prisma
+
+User -> AssistantService : 确认提交
+AssistantService -> TaskPlanAgent : buildSubmitTaskPacketFromDraft()
+TaskPlanAgent --> AssistantService : selectedPath + fallbackPolicy
+AssistantService -> SubmissionService : submit(..., selectedPath, fallbackPolicy)
+SubmissionService -> Orchestrator : submit(request)
+Orchestrator -> Prisma : prepareExecution(load template/uiHints)
+Prisma --> Orchestrator : template + uiHints
+Orchestrator -> PathResolver : resolveAvailablePaths(uiHints, submit)
+PathResolver --> Orchestrator : availablePaths
+Orchestrator -> PathResolver : buildExecutionOrder(selectedPath, fallbackPolicy, availablePaths)
+PathResolver --> Orchestrator : executionOrder
+
+loop 按执行顺序尝试
+  alt 当前路径 = api
+    Orchestrator -> ApiAgent : submit(request)
+    ApiAgent --> Orchestrator : result(packet, submitResult)
+  else 当前路径 = url
+    Orchestrator -> UrlAgent : submit(request)
+    UrlAgent --> Orchestrator : result(packet, submitResult)
+  else 当前路径 = vision
+    Orchestrator -> VisionAgent : submit(request)
+    VisionAgent --> Orchestrator : result(packet, submitResult)
+  end
+
+  alt 当前路径成功
+    Orchestrator --> SubmissionService : success result
+  else 可继续回退
+    Orchestrator -> Orchestrator : 检查 fallbackHint.shouldFallback
+  else 不可回退
+    Orchestrator --> SubmissionService : last failed result
+  end
+end
+
+SubmissionService --> AssistantService : 最终提交结果
+AssistantService --> User : 通过所选路径/回退路径完成交付
+
+@enduml

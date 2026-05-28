@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../common/prisma.service';
 import { ACTIVE_SUBMISSION_STATUSES } from '../common/submission-status.util';
+import { resolveAllowedIdentityScopes } from '../common/identity-scope.util';
 
 @Injectable()
 export class DashboardService {
@@ -113,6 +114,58 @@ export class DashboardService {
         systemHealth,
       },
       recentActivity,
+    };
+  }
+
+  async getHome(tenantId: string, userId: string, access?: {
+    identityType?: string;
+    roles?: string[];
+  }) {
+    const overview = await this.getOverview(tenantId, userId);
+    const connectorScopeFilter = access?.roles?.some((role) => role === 'admin' || role === 'flow_manager')
+      ? {}
+      : {
+          identityScope: {
+            in: resolveAllowedIdentityScopes(access?.identityType),
+          },
+        };
+
+    const featuredProcesses = await this.prisma.processTemplate.findMany({
+      where: {
+        tenantId,
+        status: 'published',
+        connector: {
+          is: {
+            tenantId,
+            bootstrapJobs: {
+              some: {},
+            },
+            ...connectorScopeFilter,
+          },
+        },
+      },
+      select: {
+        id: true,
+        processCode: true,
+        processName: true,
+        processCategory: true,
+        connector: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+      },
+      orderBy: [
+        { updatedAt: 'desc' },
+        { processName: 'asc' },
+      ],
+      take: 4,
+    });
+
+    return {
+      ...overview,
+      featuredProcesses,
     };
   }
 }

@@ -488,6 +488,42 @@ describe('CapabilityRoutedAdapter', () => {
     expect(apiAdapter.submit).not.toHaveBeenCalled();
     expect(rpaAdapter.submit).toHaveBeenCalledTimes(1);
   });
+
+  it('prefers the page-flow adapter for discover when configured for page-flow discovery', async () => {
+    const apiAdapter = buildAdapterMock();
+    const rpaAdapter = buildAdapterMock();
+    const adapter = new CapabilityRoutedAdapter(
+      apiAdapter,
+      rpaAdapter,
+      [buildLoadedFlow({ executionModes: { submit: ['api', 'vision'], queryStatus: ['vision'] } })],
+      { preferPageFlowDiscovery: true },
+    );
+
+    await adapter.discover();
+
+    expect(rpaAdapter.discover).toHaveBeenCalledTimes(1);
+    expect(apiAdapter.discover).not.toHaveBeenCalled();
+  });
+
+  it('falls back to page-flow discover when the API discover path throws', async () => {
+    const apiAdapter = buildAdapterMock();
+    apiAdapter.discover.mockRejectedValue(new Error('cookie discover failed'));
+    const rpaAdapter = buildAdapterMock();
+    const adapter = new CapabilityRoutedAdapter(
+      apiAdapter,
+      rpaAdapter,
+      [buildLoadedFlow({ executionModes: { submit: ['api', 'vision'], queryStatus: ['vision'] } })],
+    );
+
+    const result = await adapter.discover();
+
+    expect(apiAdapter.discover).toHaveBeenCalledTimes(1);
+    expect(rpaAdapter.discover).toHaveBeenCalledTimes(1);
+    expect(result).toEqual(expect.objectContaining({
+      oaVendor: 'mock',
+      oaType: 'hybrid',
+    }));
+  });
 });
 
 function buildLoadedFlow(options?: {

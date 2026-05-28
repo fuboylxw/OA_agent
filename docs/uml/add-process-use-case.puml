@@ -1,0 +1,61 @@
+@startuml
+title 添加流程用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 80
+skinparam nodesep 50
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "流程管理员" as FlowManager
+actor "系统管理员" as Admin
+actor "外部系统" as ExternalSystem
+
+Admin --|> FlowManager
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "添加流程" as UC_AddProcess
+  usecase "选择所属\n连接器" as UC_SelectConnector
+  usecase "填写流程\n基本信息" as UC_FillBasicInfo
+  usecase "选择办理\n方式" as UC_SelectMode
+  usecase "录入流程\n模板" as UC_InputTemplate
+  usecase "预览流程\n模板" as UC_PreviewTemplate
+  usecase "校验流程\n配置" as UC_ValidateProcess
+  usecase "发布流程" as UC_PublishProcess
+
+  UC_AddProcess -[hidden]-> UC_SelectConnector
+  UC_SelectConnector -[hidden]-> UC_FillBasicInfo
+  UC_FillBasicInfo -[hidden]-> UC_SelectMode
+  UC_InputTemplate -[hidden]-> UC_PreviewTemplate
+  UC_PreviewTemplate -[hidden]-> UC_ValidateProcess
+  UC_ValidateProcess -[hidden]-> UC_PublishProcess
+  UC_SelectConnector -[hidden]down-> UC_InputTemplate
+  UC_FillBasicInfo -[hidden]down-> UC_PreviewTemplate
+  UC_SelectMode -[hidden]down-> UC_ValidateProcess
+}
+
+FlowManager --> UC_AddProcess
+
+UC_AddProcess ..> UC_SelectConnector : <<include>>
+UC_AddProcess ..> UC_FillBasicInfo : <<include>>
+UC_AddProcess ..> UC_SelectMode : <<include>>
+UC_AddProcess ..> UC_InputTemplate : <<include>>
+UC_AddProcess ..> UC_PreviewTemplate : <<include>>
+UC_AddProcess ..> UC_ValidateProcess : <<include>>
+UC_AddProcess ..> UC_PublishProcess : <<include>>
+
+UC_PublishProcess --> ExternalSystem
+
+@enduml

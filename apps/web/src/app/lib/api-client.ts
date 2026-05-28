@@ -92,3 +92,48 @@ export async function authFetch(input: string, init?: RequestInit) {
 
   return response;
 }
+
+function normalizeErrorMessageValue(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => normalizeErrorMessageValue(item))
+      .filter(Boolean)
+      .join('；');
+  }
+
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return normalizeErrorMessageValue(
+      record.message
+        || record.reason
+        || record.error
+        || record.detail
+        || record.description,
+    );
+  }
+
+  return '';
+}
+
+export function extractApiErrorMessage(error: unknown, fallback: string) {
+  const responseData = (error as any)?.response?.data;
+  const issueMessages = Array.isArray(responseData?.issues)
+    ? responseData.issues
+        .map((issue: any) => normalizeErrorMessageValue(issue?.message || issue?.reason || issue))
+        .filter(Boolean)
+    : [];
+  const message = [
+    normalizeErrorMessageValue(responseData?.userMessage),
+    normalizeErrorMessageValue(responseData?.message),
+    normalizeErrorMessageValue((error as any)?.message),
+    fallback,
+  ].find(Boolean) || fallback;
+
+  return issueMessages.length > 0
+    ? `${message}：${issueMessages.join('；')}`
+    : message;
+}

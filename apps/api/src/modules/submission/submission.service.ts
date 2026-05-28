@@ -28,12 +28,14 @@ import {
   isConversationRestorable,
 } from '../common/chat-retention.util';
 import {
+  hasConfirmedStatusQueryBusinessTruth,
   inferSubmissionCompletionKind,
   getSubmissionStatusText,
   isActiveSubmissionStatus,
   isUnsupportedStatusQueryResult,
   mapExternalStatusToSubmissionStatus,
   normalizeSubmissionStatus,
+  resolveSubmissionQueryId,
 } from '../common/submission-status.util';
 import { mapSubmissionStatusToChatProcessStatus } from '../common/chat-process-state';
 
@@ -352,21 +354,58 @@ export class SubmissionService {
         fallbackPolicy: Array.isArray(fallbackPolicy) ? fallbackPolicy : [],
       });
       const result = execution.submitResult;
+      if (!result.success) {
+        throw new Error(result.errorMessage || `Delivery failed for ${processCode}`);
+      }
       const persistedResult = this.buildPersistedSubmitResult(result, {
         connectorId,
         processCode,
       });
-      if (result.success) {
+      const completionKind = this.resolveCompletionKind(result);
+      const querySubmissionId = resolveSubmissionQueryId(result);
+      const normalizedOaSubmissionId = this.normalizeOaSubmissionId(querySubmissionId);
+      if (querySubmissionId) {
+        await this.prisma.submission.update({
+          where: { id: submissionId },
+          data: {
+            status: 'confirming',
+            oaSubmissionId: normalizedOaSubmissionId,
+            submitResult: this.attachConfirmationOutcome(persistedResult, {
+              hasBusinessTruth: false,
+              queryExecution: null,
+              queryStatusResult: null,
+              nextSubmissionStatus: 'confirming',
+            }) as any,
+            ...buildConversationRestoreState(mapSubmissionStatusToChatProcessStatus('confirming')),
+          },
+        });
+      }
+      const queryExecution = result.success && querySubmissionId
+        ? await this.deliveryOrchestrator.queryStatus({
+            templateId: originalSubmission.templateId,
+            connectorId,
+            processCode,
+            processName,
+            tenantId: originalSubmission.tenantId,
+            userId: originalSubmission.userId,
+            submissionId: querySubmissionId,
+            selectedPath: selectedPath || null,
+            fallbackPolicy: Array.isArray(fallbackPolicy) ? fallbackPolicy : [],
+          }).catch(() => null)
+        : null;
+      const queryStatusResult = queryExecution?.statusResult || null;
+      const hasBusinessTruth = this.hasConfirmedBusinessTruth(queryExecution);
+      if (hasBusinessTruth) {
         await this.processToolRegistryService.learnCallableProjectionFromExecution({
           templateId: originalSubmission.templateId,
           execution,
         }).catch(() => undefined);
       }
-      const completionKind = this.resolveCompletionKind(result);
-      const nextSubmissionStatus = result.success
-        ? (completionKind === 'draft' ? 'draft_saved' : 'submitted')
-        : 'failed';
-      const normalizedOaSubmissionId = this.normalizeOaSubmissionId(result.submissionId);
+      const nextSubmissionStatus = this.resolvePostSubmitStatus({
+        submitSucceeded: Boolean(result.success),
+        completionKind,
+        hasBusinessTruth,
+      });
       const nextProcessStatus = mapSubmissionStatusToChatProcessStatus(nextSubmissionStatus);
       const restoreState = buildConversationRestoreState(nextProcessStatus);
 
@@ -376,9 +415,14 @@ export class SubmissionService {
         data: {
           status: nextSubmissionStatus,
           oaSubmissionId: normalizedOaSubmissionId,
-          submitResult: persistedResult as any,
+          submitResult: this.attachConfirmationOutcome(persistedResult, {
+            hasBusinessTruth,
+            queryExecution,
+            queryStatusResult,
+            nextSubmissionStatus,
+          }) as any,
           errorMsg: result.errorMessage,
-          submittedAt: result.success && completionKind !== 'draft' ? new Date() : undefined,
+          submittedAt: hasBusinessTruth && completionKind !== 'draft' ? new Date() : undefined,
           statusCategory: restoreState.statusCategory,
           restoreStatus: restoreState.restoreStatus,
           restoreExpiresAt: restoreState.restoreExpiresAt,
@@ -398,9 +442,7 @@ export class SubmissionService {
         await this.createSubmissionEvent({
           tenantId: persisted.tenantId,
           submissionId,
-          eventType: result.success
-            ? (completionKind === 'draft' ? 'draft_saved' : 'submitted')
-            : 'submit_failed',
+          eventType: nextSubmissionStatus,
           eventSource: 'internal',
           remoteEventId: persisted.oaSubmissionId || undefined,
           status: persisted.status,
@@ -419,7 +461,7 @@ export class SubmissionService {
         submissionId,
         previousSubmissionStatus: originalSubmission.status,
         externalStatus: nextSubmissionStatus,
-        payload: persistedResult as Record<string, any>,
+        payload: persisted?.submitResult as Record<string, any>,
         createStatusMessage: false,
       });
 
@@ -429,29 +471,36 @@ export class SubmissionService {
         where: { id: submissionId },
         select: { status: true },
       });
-      const failedSubmission = await this.prisma.submission.update({
-        where: { id: submissionId },
-        data: {
+      let failedSubmission: { tenantId: string; userId: string } | null = null;
+      try {
+        failedSubmission = await this.prisma.submission.update({
+          where: { id: submissionId },
+          data: {
+            status: 'failed',
+            errorMsg: error.message,
+            ...buildConversationRestoreState(mapSubmissionStatusToChatProcessStatus('failed')),
+          },
+        });
+      } catch {
+        failedSubmission = null;
+      }
+      if (failedSubmission) {
+        await this.createSubmissionEvent({
+          tenantId: failedSubmission.tenantId,
+          submissionId,
+          eventType: 'submit_failed',
+          eventSource: 'internal',
           status: 'failed',
-          errorMsg: error.message,
-          ...buildConversationRestoreState(mapSubmissionStatusToChatProcessStatus('failed')),
-        },
-      });
-      await this.createSubmissionEvent({
-        tenantId: failedSubmission.tenantId,
-        submissionId,
-        eventType: 'submit_failed',
-        eventSource: 'internal',
-        status: 'failed',
-        payload: { errorMessage: error.message },
-      });
-      this.statusUpdates$.next({
-        submissionId,
-        tenantId: failedSubmission.tenantId,
-        userId: failedSubmission.userId,
-        status: 'failed',
-        statusText: getSubmissionStatusText('failed'),
-      });
+          payload: { errorMessage: error.message },
+        });
+        this.statusUpdates$.next({
+          submissionId,
+          tenantId: failedSubmission.tenantId,
+          userId: failedSubmission.userId,
+          status: 'failed',
+          statusText: getSubmissionStatusText('failed'),
+        });
+      }
 
       await this.chatSessionProcessService.syncSubmissionStatusToSession({
         submissionId,
@@ -742,7 +791,15 @@ export class SubmissionService {
       throw new BadRequestException('You can only cancel your own submissions');
     }
 
-    if (!['pending', 'submitted', 'draft_saved'].includes(submission.status)) {
+    if (![
+      'pending',
+      'accepted',
+      'confirming',
+      'submitted_unconfirmed',
+      'draft_unconfirmed',
+      'submitted',
+      'draft_saved',
+    ].includes(submission.status)) {
       throw new BadRequestException('Submission cannot be cancelled in current status');
     }
 
@@ -1038,6 +1095,62 @@ export class SubmissionService {
     return inferSubmissionCompletionKind(result) === 'draft' ? 'draft' : 'submitted';
   }
 
+  private hasConfirmedBusinessTruth(
+    queryExecution:
+      | {
+          packet?: { success?: boolean | null } | null;
+          statusResult?: { status?: string | null } | null;
+        }
+      | null
+      | undefined,
+  ) {
+    return hasConfirmedStatusQueryBusinessTruth(queryExecution as any);
+  }
+
+  private resolvePostSubmitStatus(input: {
+    submitSucceeded: boolean;
+    completionKind: 'draft' | 'submitted';
+    hasBusinessTruth: boolean;
+  }) {
+    if (!input.submitSucceeded) {
+      return 'failed';
+    }
+
+    if (input.hasBusinessTruth) {
+      return input.completionKind === 'draft' ? 'draft_saved' : 'submitted';
+    }
+
+    return input.completionKind === 'draft' ? 'draft_unconfirmed' : 'submitted_unconfirmed';
+  }
+
+  private attachConfirmationOutcome(
+    submitResult: Record<string, any>,
+    input: {
+      hasBusinessTruth: boolean;
+      queryExecution?: {
+        packet?: Record<string, any>;
+        statusResult?: Record<string, any>;
+      } | null;
+      queryStatusResult?: Record<string, any> | null;
+      nextSubmissionStatus: string;
+    },
+  ) {
+    const metadata = ((submitResult.metadata as Record<string, any> | undefined) || {});
+    return {
+      ...submitResult,
+      metadata: {
+        ...metadata,
+        confirmation: {
+          status: input.hasBusinessTruth ? 'confirmed' : 'unconfirmed',
+          submissionStatus: input.nextSubmissionStatus,
+          querySucceeded: Boolean(input.queryExecution?.packet?.success),
+          queryStatus: input.queryStatusResult?.status || null,
+          queryResult: input.queryStatusResult || null,
+        },
+      },
+    };
+  }
+
   private async refreshTrackedSubmissionStatuses(
     submissions: Array<{
       id: string;
@@ -1060,8 +1173,6 @@ export class SubmissionService {
       processName?: string | null;
     } | null | undefined>,
   ) {
-    const adapterPromises = new Map<string, Promise<any>>();
-
     await Promise.allSettled(
       submissions.map(async (submission) => {
         if (!isActiveSubmissionStatus(submission.status) || !submission.oaSubmissionId) {
@@ -1073,26 +1184,18 @@ export class SubmissionService {
         if (!connectorId) {
           return;
         }
-        const adapterKey = `${connectorId}:${template?.processCode || '*'}`;
-
         try {
-          let adapterPromise = adapterPromises.get(adapterKey);
-          if (!adapterPromise) {
-            adapterPromise = this.adapterRuntimeService.createAdapterForConnector(
-              connectorId,
-              template?.processCode
-                ? [{
-                    flowCode: template.processCode,
-                    flowName: template.processName || template.processCode,
-                  }]
-                : [],
-            );
-            adapterPromises.set(adapterKey, adapterPromise);
-          }
-
-          const adapter = await adapterPromise;
           const previousStatus = submission.status;
-          const result = await adapter.queryStatus(submission.oaSubmissionId);
+          const execution = await this.deliveryOrchestrator.queryStatus({
+            templateId: submission.templateId,
+            connectorId,
+            processCode: template?.processCode || '',
+            processName: template?.processName || template?.processCode || '',
+            tenantId: submission.tenantId,
+            userId: submission.userId,
+            submissionId: submission.oaSubmissionId,
+          });
+          const result = execution.statusResult;
           if (isUnsupportedStatusQueryResult(result)) {
             return;
           }
@@ -1141,7 +1244,12 @@ export class SubmissionService {
           if (mappedStatus !== submission.status) {
             await this.prisma.submission.update({
               where: { id: submission.id },
-              data: { status: mappedStatus },
+              data: {
+                status: mappedStatus,
+                ...buildConversationRestoreState(
+                  mapSubmissionStatusToChatProcessStatus(mappedStatus),
+                ),
+              },
             });
             submission.status = mappedStatus;
             this.statusUpdates$.next({

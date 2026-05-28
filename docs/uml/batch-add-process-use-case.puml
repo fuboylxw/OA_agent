@@ -1,0 +1,61 @@
+@startuml
+title 批量添加流程用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 85
+skinparam nodesep 50
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "系统管理员" as Admin
+actor "外部系统" as ExternalSystem
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "批量添加流程" as UC_BatchAddProcess
+  usecase "选择已有\n连接器" as UC_SelectConnector
+  usecase "创建新连接器" as UC_CreateConnector
+  usecase "选择接入\n方式" as UC_SelectAccessMode
+  usecase "上传初始化\n材料" as UC_UploadSource
+  usecase "创建初始化\n任务" as UC_CreateBootstrapJob
+  usecase "批量解析\n流程" as UC_ParseProcesses
+  usecase "校验流程\n结果" as UC_ValidateProcesses
+  usecase "批量发布\n流程" as UC_PublishProcesses
+
+  UC_BatchAddProcess -[hidden]-> UC_SelectAccessMode
+  UC_SelectAccessMode -[hidden]-> UC_UploadSource
+  UC_UploadSource -[hidden]-> UC_CreateBootstrapJob
+  UC_CreateBootstrapJob -[hidden]-> UC_ParseProcesses
+  UC_ParseProcesses -[hidden]-> UC_ValidateProcesses
+  UC_ValidateProcesses -[hidden]-> UC_PublishProcesses
+  UC_BatchAddProcess -[hidden]down-> UC_SelectConnector
+  UC_SelectConnector -[hidden]-> UC_CreateConnector
+}
+
+Admin --> UC_BatchAddProcess
+
+UC_BatchAddProcess ..> UC_SelectAccessMode : <<include>>
+UC_BatchAddProcess ..> UC_UploadSource : <<include>>
+UC_BatchAddProcess ..> UC_CreateBootstrapJob : <<include>>
+UC_BatchAddProcess ..> UC_ParseProcesses : <<include>>
+UC_BatchAddProcess ..> UC_ValidateProcesses : <<include>>
+UC_BatchAddProcess ..> UC_PublishProcesses : <<include>>
+
+UC_BatchAddProcess ..> UC_SelectConnector : <<extend>>
+UC_BatchAddProcess ..> UC_CreateConnector : <<extend>>
+
+ExternalSystem --> UC_ParseProcesses
+ExternalSystem --> UC_PublishProcesses
+
+@enduml

@@ -21,6 +21,7 @@ import { PlatformTicketBroker } from './platform-ticket-broker';
 import { LocalPageFlowExecutor } from './local-page-flow-executor';
 import { BrowserPageFlowExecutor } from './browser-page-flow-executor';
 import { OaBackendLoginService } from './oa-backend-login.service';
+import { isStubDeliveryAllowed } from '../delivery-runtime/delivery-mode.util';
 
 export interface PageFlowAdapterConfig {
   connectorId: string;
@@ -171,9 +172,10 @@ export class PageFlowAdapter implements OAAdapter, AdapterLifecycle {
     const definition = flow.definition;
     const runtime = definition.runtime || {};
     const endpoint = action === 'submit' ? runtime.submitEndpoint : runtime.statusEndpoint;
+    const allowStub = isStubDeliveryAllowed();
     const executionAuthConfig = await this.resolveExecutionAuthConfig(
       definition,
-      !endpoint && runtime.executorMode !== 'stub',
+      !endpoint && (runtime.executorMode !== 'stub' || !allowStub),
     );
     const ticket = await this.ticketBroker.issueTicket({
       connectorId: this.config.connectorId,
@@ -183,7 +185,7 @@ export class PageFlowAdapter implements OAAdapter, AdapterLifecycle {
       flow: definition,
     });
 
-    if (runtime.executorMode === 'stub') {
+    if (runtime.executorMode === 'stub' && allowStub) {
       return {
         success: true,
         submissionId: action === 'submit' ? `RPA-${Date.now()}` : undefined,

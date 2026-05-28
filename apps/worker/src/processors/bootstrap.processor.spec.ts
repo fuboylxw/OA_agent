@@ -305,6 +305,67 @@ describe('BootstrapProcessor RPA publishing', () => {
     );
   });
 
+  it('derives inline runtime validation auth config from the runtime-ready bootstrap connector config instead of the raw bootstrap authConfig', async () => {
+    const processor = new BootstrapProcessor({} as any);
+    (axios.post as any).mockResolvedValue({
+      data: { status: 'passed' },
+    });
+    (processor as any).getPageFlowDefinitions = jest.fn().mockReturnValue([
+      createDirectLinkDefinition(),
+    ]);
+    (processor as any).resolveBaseUrl = jest.fn().mockReturnValue('https://oa2023.xpu.edu.cn/');
+
+    await (processor as any).runInlineRuntimeProbeValidation(
+      {
+        id: 'job-1',
+        tenantId: 'tenant-1',
+        createdByUserId: 'user-1',
+        name: 'OA',
+        identityScope: 'both',
+        oaUrl: 'https://oa.example.com',
+        authConfig: {
+          accessMode: 'direct_link',
+          bootstrapMode: 'page_flow_only',
+          validationEnabled: true,
+        },
+      },
+      {
+        processCode: 'leave_request',
+        processName: '请假申请',
+      },
+      createDirectLinkDefinition(),
+    );
+
+    expect(axios.post).toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/bootstrap/internal/runtime-validate'),
+      expect.objectContaining({
+        connectorSeed: expect.objectContaining({
+            authConfig: expect.objectContaining({
+              accessMode: 'direct_link',
+              bootstrapMode: 'page_flow_only',
+              validationEnabled: true,
+              platformConfig: expect.objectContaining({
+              entryUrl: 'https://sz.xpu.edu.cn/',
+              businessBaseUrl: 'https://oa2023.xpu.edu.cn',
+              targetBaseUrl: 'https://oa2023.xpu.edu.cn',
+              authDiscovery: expect.objectContaining({
+                mode: 'portal_token_bridge',
+                portalUrl: 'https://sz.xpu.edu.cn/',
+                businessBaseUrl: 'https://oa2023.xpu.edu.cn',
+                targetBaseUrl: 'https://oa2023.xpu.edu.cn',
+              }),
+              oaBackendLogin: expect.objectContaining({
+                enabled: true,
+                loginUrl: 'https://sz.xpu.edu.cn/auth2/api/v1/login',
+              }),
+            }),
+          }),
+        }),
+      }),
+      expect.any(Object),
+    );
+  });
+
   it('keeps structured runtime probe failure reasons when the internal validation endpoint responds with http error', async () => {
     const processor = new BootstrapProcessor({} as any);
     (axios.post as any).mockRejectedValue({
@@ -415,6 +476,22 @@ describe('BootstrapProcessor RPA publishing', () => {
       method: 'URL',
       failureType: 'locator_missing',
     }));
+  });
+
+  it('reclassifies explicit unknown runtime failures from their reason text', () => {
+    const processor = new BootstrapProcessor({} as any);
+
+    expect((processor as any).mapRuntimeProbeFailureType({
+      status: 'failed',
+      failureType: 'unknown',
+      reason: 'Unable to build locator for browser element adhoc-field_1',
+    })).toBe('locator_missing');
+
+    expect((processor as any).mapRuntimeProbeFailureType({
+      status: 'failed',
+      failureType: 'unknown',
+      reason: 'timeout of 300000ms exceeded',
+    })).toBe('probe_timeout');
   });
 
   it('provisions an inactive connector when every runtime validation result is blocked by auth readiness', async () => {
@@ -1598,6 +1675,217 @@ describe('BootstrapProcessor RPA publishing', () => {
     }));
   });
 
+  it('publishes runtime-verified selectors into page-flow execution steps', async () => {
+    const { processTemplateCreate, tx } = createTxMocks();
+    const processor = new BootstrapProcessor({ $transaction: jest.fn(async (callback: any) => callback(tx)) } as any);
+    const createdAt = new Date();
+    const definition = {
+      processCode: 'generic_form',
+      processName: 'Generic Form',
+      accessMode: 'direct_link',
+      sourceType: 'direct_link',
+      fields: [
+        {
+          key: 'description',
+          label: '事项说明',
+          type: 'text',
+          required: true,
+        },
+      ],
+      runtime: {
+        preflight: {
+          steps: [
+            {
+              type: 'input',
+              fieldKey: 'description',
+              target: { kind: 'text', value: '事项说明', label: '事项说明' },
+            },
+            {
+              type: 'evaluate',
+              builtin: 'capture_form_submit',
+              options: {
+                fieldMappings: [
+                  {
+                    fieldKey: 'description',
+                    fieldType: 'text',
+                    target: { label: '事项说明' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        networkSubmit: {
+          url: '{{preflight.submitCapture.action}}',
+          method: '{{preflight.submitCapture.method}}',
+        },
+      },
+    };
+
+    await (processor as any).runCompiling(
+      {
+        id: 'job-runtime-contract',
+        tenantId: 'tenant-1',
+        name: 'Runtime Contract Connector',
+        oaUrl: 'https://portal.example.com',
+        authConfig: { bootstrapMode: 'page_flow_only' },
+        sources: [
+          {
+            sourceType: 'manual_page_flow',
+            sourceContent: JSON.stringify({ flows: [definition] }),
+            metadata: {},
+          },
+        ],
+        artifacts: [
+          {
+            id: 'flow-definition-artifact',
+            bootstrapJobId: 'job-runtime-contract',
+            roundNo: 0,
+            artifactType: 'flow_definition',
+            artifactKey: 'flow_definition:generic_form',
+            status: 'active',
+            producerAgent: 'modeling_agent',
+            content: {
+              processCode: 'generic_form',
+              definition,
+            },
+            createdAt,
+            updatedAt: createdAt,
+          },
+          {
+            id: 'flow-model-artifact',
+            bootstrapJobId: 'job-runtime-contract',
+            roundNo: 0,
+            artifactType: 'flow_model_ir',
+            artifactKey: 'flow_model_ir:generic_form',
+            status: 'active',
+            producerAgent: 'runtime_agent',
+            content: {
+              processCode: 'generic_form',
+              processName: 'Generic Form',
+              fieldSemantics: [
+                {
+                  fieldKey: 'description',
+                  label: '事项说明',
+                  role: 'applicant_input',
+                  controlType: 'text',
+                  required: true,
+                  editable: true,
+                  contractStatus: 'runtime_verified',
+                  contractEvidence: ['dom_binding'],
+                  runtimeBinding: {
+                    fieldKey: 'description',
+                    selector: '#field-description',
+                    evidence: ['dom_binding'],
+                    source: 'field_outcomes',
+                    filled: true,
+                  },
+                  confidence: 0.9,
+                  sourceEvidenceRefs: ['description'],
+                },
+              ],
+              runtimeModel: {
+                statusStrategy: 'network_status',
+                learnedQueryRuntime: {
+                  deliveryPath: 'url',
+                  matchedRecordIds: ['REQ-9001'],
+                  evidenceSource: 'observed_query_execution',
+                  networkStatus: {
+                    url: 'https://portal.example.com/api/forms/status?requestNo={{submissionId}}',
+                    method: 'POST',
+                    bodyMode: 'form',
+                    query: {
+                      requestNo: '{{submissionId}}',
+                    },
+                    responseMapping: {
+                      successPath: 'exists',
+                      successValue: true,
+                      submissionIdPath: 'record.requestNo',
+                      statusPath: 'record.status',
+                    },
+                    completionKind: 'submitted',
+                  },
+                },
+              },
+              verificationState: {
+                completenessScore: 0.95,
+                unresolvedItems: [],
+              },
+            },
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ],
+      },
+      [
+        {
+          processCode: 'generic_form',
+          processName: 'Generic Form',
+          category: 'generic',
+          description: 'Generic form',
+          endpoints: [
+            {
+              name: 'Generic submit',
+              method: 'RPA',
+              path: 'rpa://generic_form/submit',
+              description: 'Submit',
+              category: 'submit',
+              parameters: [{ name: 'description', type: 'string', required: true, description: '事项说明', in: 'body' }],
+              responseMapping: { success: 'success' },
+              bodyTemplate: { kind: 'page_flow_submit' },
+            },
+          ],
+        },
+      ],
+      [
+        {
+          processCode: 'generic_form',
+          overall: 'passed',
+          reason: 'Validation passed',
+          endpointChecks: [],
+        },
+      ],
+      'PUBLISHED',
+      [],
+    );
+
+    const publishedDefinition = processTemplateCreate.mock.calls[0][0].data.uiHints.pageFlowDefinition;
+    expect(publishedDefinition.fields[0]).toEqual(expect.objectContaining({
+      selector: '#field-description',
+      verification: expect.objectContaining({
+        runtimeContract: expect.objectContaining({
+          selector: '#field-description',
+        }),
+      }),
+    }));
+    expect(publishedDefinition.runtime.preflight.steps[0]).toEqual(expect.objectContaining({
+      selector: '#field-description',
+      target: {
+        kind: 'selector',
+        value: '#field-description',
+        label: '事项说明',
+      },
+    }));
+    expect(publishedDefinition.runtime.preflight.steps[1].options.fieldMappings[0].target).toEqual(expect.objectContaining({
+      label: '事项说明',
+      selector: '#field-description',
+    }));
+    expect(publishedDefinition.runtime.networkStatus).toEqual(expect.objectContaining({
+      url: 'https://portal.example.com/api/forms/status?requestNo={{submissionId}}',
+      method: 'POST',
+      bodyMode: 'form',
+      completionKind: 'submitted',
+      query: {
+        requestNo: '{{submissionId}}',
+      },
+      responseMapping: expect.objectContaining({
+        successPath: 'exists',
+        submissionIdPath: 'record.requestNo',
+        statusPath: 'record.status',
+      }),
+    }));
+  });
+
   it('publishes hybrid connectors and mixed execution modes when both API and RPA exist', async () => {
     const { prisma, connectorUpsert, processTemplateCreate, tx } = createTxMocks();
     const processor = new BootstrapProcessor(prisma as any);
@@ -1756,6 +2044,13 @@ describe('BootstrapProcessor RPA publishing', () => {
               submit: ['url'],
               queryStatus: [],
             },
+            definition: expect.objectContaining({
+              runtime: expect.objectContaining({
+                networkSubmit: expect.objectContaining({
+                  completionKind: 'submitted',
+                }),
+              }),
+            }),
           }),
           executionModes: {
             submit: ['url'],
@@ -1768,8 +2063,19 @@ describe('BootstrapProcessor RPA publishing', () => {
           pageFlowDefinition: expect.objectContaining({
             processCode: 'leave_request',
             runtime: expect.objectContaining({
+              preflight: expect.objectContaining({
+                steps: expect.arrayContaining([
+                  expect.objectContaining({
+                    builtin: 'capture_form_submit',
+                    options: expect.objectContaining({
+                      completionKind: 'submitted',
+                    }),
+                  }),
+                ]),
+              }),
               networkSubmit: expect.objectContaining({
                 url: '{{preflight.submitCapture.action}}',
+                completionKind: 'submitted',
               }),
             }),
           }),
@@ -2198,7 +2504,8 @@ describe('BootstrapProcessor RPA publishing', () => {
     delete process.env[envKey];
   });
 
-  it('persists a clear failure reason when no business process is identified', async () => {
+  it('persists a user-facing failure reason when no business process is identified', async () => {
+    const userFacingReason = '未从你提供的初始化材料中识别出可办理的业务流程。请检查文档或模板是否包含流程名称、办理步骤、提交接口/提交动作，以及必要的字段说明。';
     const bootstrapJobUpdate = jest.fn().mockResolvedValue({});
     const prisma = {
       bootstrapJob: {
@@ -2231,6 +2538,9 @@ describe('BootstrapProcessor RPA publishing', () => {
         findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
         update: jest.fn().mockResolvedValue({}),
       },
+      adapterBuild: {
+        create: jest.fn().mockResolvedValue({}),
+      },
     };
 
     const processor = new BootstrapProcessor(prisma as any);
@@ -2256,7 +2566,8 @@ describe('BootstrapProcessor RPA publishing', () => {
       where: { id: 'job-empty' },
       data: expect.objectContaining({
         status: 'FAILED',
-        lastError: 'No business processes were identified from the provided API document',
+        lastError: userFacingReason,
+        stalledReason: userFacingReason,
       }),
     }));
   });
@@ -2309,6 +2620,7 @@ describe('BootstrapProcessor RPA publishing', () => {
     (processor as any).runCompiling = jest.fn().mockResolvedValue(undefined);
     (processor as any).appendReportEvidence = jest.fn().mockResolvedValue(undefined);
     (processor as any).buildBootstrapFlowModels = jest.fn().mockReturnValue([]);
+    (processor as any).shouldSkipBootstrapValidation = jest.fn().mockReturnValue(false);
 
     await expect(processor.handleBootstrap({
       data: {
@@ -2323,6 +2635,93 @@ describe('BootstrapProcessor RPA publishing', () => {
       finalStatus: 'FAILED',
       reason: 'Bootstrap runtime gate failed for job-runtime-gate: critic unavailable',
     }));
+  });
+
+  it('does not treat explicitly skipped runtime validation as a successful publish result', async () => {
+    const bootstrapOrchestrator = {
+      initializeContext: jest.fn().mockResolvedValue(undefined),
+      runRuntimeValidationRound: jest.fn(),
+      recordRuntimeOutcome: jest.fn().mockResolvedValue(undefined),
+    };
+    const bootstrapJobUpdate = jest.fn().mockResolvedValue({});
+    const prisma = {
+      bootstrapJob: {
+        update: bootstrapJobUpdate,
+      },
+      bootstrapReport: {
+        create: jest.fn().mockResolvedValue({ id: 'report-1' }),
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      adapterBuild: {
+        create: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const processor = new BootstrapProcessor(prisma as any, bootstrapOrchestrator as any);
+    const jobRecord = {
+      id: 'job-skip-validation',
+      tenantId: 'tenant-1',
+      status: 'CREATED',
+      queueJobId: null,
+      sources: [],
+      authConfig: {},
+    };
+    const parsedProcesses = [createApiProcess()];
+
+    (processor as any).loadBootstrapJob = jest.fn().mockResolvedValue(jobRecord);
+    (processor as any).shouldSkipQueuedExecution = jest.fn().mockReturnValue({ skip: false });
+    (processor as any).startJobHeartbeat = jest.fn().mockReturnValue(() => undefined);
+    (processor as any).touchJobHeartbeat = jest.fn().mockResolvedValue(undefined);
+    const transitionState = jest.fn().mockResolvedValue(undefined);
+    (processor as any).transitionState = transitionState;
+    (processor as any).runDiscovery = jest.fn().mockResolvedValue(null);
+    (processor as any).runParsing = jest.fn().mockResolvedValue(parsedProcesses);
+    (processor as any).isPageFlowOnlyBootstrap = jest.fn().mockReturnValue(true);
+    (processor as any).buildPageFlowValidationSummary = jest.fn();
+    (processor as any).runValidation = jest.fn();
+    (processor as any).runSelfHealing = jest.fn();
+    (processor as any).runNormalization = jest.fn().mockResolvedValue(undefined);
+    (processor as any).runCompiling = jest.fn().mockResolvedValue(undefined);
+    (processor as any).disableArtifactsForFailedProcesses = jest.fn().mockResolvedValue(undefined);
+    (processor as any).appendReportEvidence = jest.fn().mockResolvedValue(undefined);
+    (processor as any).buildBootstrapFlowModels = jest.fn().mockReturnValue([]);
+    (processor as any).shouldSkipBootstrapValidation = jest.fn().mockReturnValue(true);
+    (processor as any).buildSkippedBootstrapValidationSummary = jest.fn().mockResolvedValue({
+      validationResults: [{
+        processCode: 'contract_apply',
+        overall: 'partial',
+        validationSkipped: true,
+        checkedMode: 'bootstrap_validation_reserved',
+        repairable: false,
+        reason: '初始化校验未执行：当前配置关闭了真实 runtime 校验，流程不能视为验证通过。',
+        endpointChecks: [],
+      }],
+      passedProcesses: [],
+      passedCount: 0,
+      partialCount: 1,
+      failedCount: 0,
+    });
+
+    await expect(processor.handleBootstrap({
+      data: {
+        jobId: 'job-skip-validation',
+      },
+    } as any)).resolves.toEqual({
+      success: false,
+      reason: 'validation_failed',
+    });
+
+    expect((processor as any).buildPageFlowValidationSummary).not.toHaveBeenCalled();
+    expect((processor as any).runValidation).not.toHaveBeenCalled();
+    expect((processor as any).runSelfHealing).not.toHaveBeenCalled();
+    expect(bootstrapOrchestrator.runRuntimeValidationRound).not.toHaveBeenCalled();
+    expect((processor as any).buildSkippedBootstrapValidationSummary).toHaveBeenCalledWith(
+      jobRecord,
+      parsedProcesses,
+      'report-1',
+    );
+    expect((processor as any).runCompiling).not.toHaveBeenCalled();
+    expect(transitionState).toHaveBeenCalledWith('job-skip-validation', 'VALIDATION_FAILED', expect.any(Object));
   });
 
   it('fails bootstrap early when runtime initialization context cannot be created', async () => {
@@ -2450,6 +2849,51 @@ describe('BootstrapProcessor RPA publishing', () => {
           evidence: ['generated_form_value', 'runtime_filled_field'],
         },
       ],
+      fieldProbeSummary: {
+        totalFields: 1,
+        hardFields: 1,
+        verifiedFields: 1,
+        needsProbeFields: 0,
+        blockedFields: 0,
+        skippedFields: 0,
+        readbackVerifiedFields: 1,
+        requestBoundOnlyFields: 0,
+        unverifiedHardFieldKeys: [],
+      },
+      fieldProbeResults: [
+        {
+          fieldKey: 'mainText',
+          label: '主文本',
+          required: true,
+          probeStatus: 'verified',
+          readbackVerified: true,
+          requestBound: false,
+          systemResolved: false,
+          readonlyResolved: false,
+          evidence: ['dom_binding', 'readback_verified'],
+        },
+      ],
+      probeSummary: {
+        totalAttempts: 2,
+        submitAttempts: 1,
+        fieldProbeAttempts: 0,
+        statusQueryAttempts: 1,
+        llmAssistUsed: false,
+        confirmedBy: 'declared_query_status',
+      },
+      probeAttempts: [
+        {
+          phase: 'submit',
+          strategy: 'delivery_submit',
+          success: true,
+        },
+        {
+          phase: 'status_query',
+          strategy: 'declared_query_status',
+          success: true,
+          confirmed: true,
+        },
+      ],
       endpointChecks: [],
     });
 
@@ -2477,6 +2921,601 @@ describe('BootstrapProcessor RPA publishing', () => {
       artifactType: 'field_probe',
       artifactKey: 'field_probe:field_submit:mainText:runtime_result',
       status: 'verified',
+      content: expect.objectContaining({
+        fieldProbe: expect.objectContaining({
+          probeStatus: 'verified',
+          readbackVerified: true,
+        }),
+        fieldProbeSummary: expect.objectContaining({
+          verifiedFields: 1,
+        }),
+        probeSummary: expect.objectContaining({
+          totalAttempts: 2,
+          fieldProbeAttempts: 0,
+          confirmedBy: 'declared_query_status',
+        }),
+        probeAttempts: expect.arrayContaining([
+          expect.objectContaining({
+            phase: 'submit',
+            strategy: 'delivery_submit',
+          }),
+          expect.objectContaining({
+            phase: 'status_query',
+            strategy: 'declared_query_status',
+            confirmed: true,
+          }),
+        ]),
+      }),
+    }));
+  });
+
+  it('persists field probe status from runtime prober instead of trusting weak contracts', async () => {
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const artifactService = {
+      createArtifact: jest.fn().mockResolvedValue({}),
+    };
+    const processor = new BootstrapProcessor(prisma as any, undefined, artifactService as any);
+    const processes = [
+      {
+        processCode: 'generic_flow',
+        processName: 'Generic Flow',
+        endpoints: [],
+      },
+    ];
+    const bootstrapJob = {
+      id: 'job-field-probe-status',
+      artifacts: [],
+    };
+    const definition = {
+      processCode: 'generic_flow',
+      processName: 'Generic Flow',
+      fields: [
+        { key: 'field_1', label: '字段一', type: 'text', required: true },
+      ],
+      runtime: {
+        preflight: { steps: [{ type: 'goto', value: 'https://oa.example.com/form' }] },
+        networkSubmit: { url: 'https://oa.example.com/api/saveDraft', method: 'POST' },
+      },
+    };
+    const flowModel = {
+      processCode: 'generic_flow',
+      processName: 'Generic Flow',
+      fieldSemantics: [
+        {
+          fieldKey: 'field_1',
+          label: '字段一',
+          role: 'applicant_input',
+          controlType: 'text',
+          required: true,
+          multiple: false,
+          stage: 'launch',
+          contractStatus: 'semantic_only',
+          sourceEvidenceRefs: ['字段一'],
+        },
+      ],
+      verificationState: {
+        completenessScore: 0.5,
+      },
+    };
+
+    (processor as any).buildBootstrapFlowModels = jest.fn().mockReturnValue([flowModel]);
+    (processor as any).getPageFlowDefinitions = jest.fn().mockReturnValue([definition]);
+    (processor as any).inferPageFlowKind = jest.fn().mockReturnValue('url');
+    (processor as any).runInlineRuntimeProbeValidation = jest.fn().mockResolvedValue({
+      overall: 'partial',
+      failureType: 'param_error',
+      reason: 'field needs probe',
+      runtimeFieldContracts: [
+        {
+          fieldKey: 'field_1',
+          label: '字段一',
+          selector: '#field_1',
+          requestFieldName: 'field0001',
+          evidence: ['dom_binding', 'request_binding'],
+          source: 'resolved_field_mappings',
+        },
+      ],
+      declaredFieldCoverage: [
+        {
+          fieldKey: 'field_1',
+          label: '字段一',
+          required: true,
+          generated: true,
+          filled: false,
+          evidence: ['generated_form_value'],
+        },
+      ],
+      fieldProbeSummary: {
+        totalFields: 1,
+        hardFields: 1,
+        verifiedFields: 0,
+        needsProbeFields: 1,
+        blockedFields: 0,
+        skippedFields: 0,
+        readbackVerifiedFields: 0,
+        requestBoundOnlyFields: 1,
+        unverifiedHardFieldKeys: ['field_1'],
+      },
+      fieldProbeResults: [
+        {
+          fieldKey: 'field_1',
+          label: '字段一',
+          required: true,
+          probeStatus: 'needs_probe',
+          readbackVerified: false,
+          requestBound: true,
+          systemResolved: false,
+          readonlyResolved: false,
+          evidence: ['dom_binding', 'request_binding'],
+          blockingReason: 'request_binding_without_readback',
+          nextProbePlan: {
+            objective: 'verify_written_value',
+            needsLlm: false,
+            requiredEvidence: ['readback_verified'],
+          },
+        },
+      ],
+      endpointChecks: [],
+    });
+
+    await (processor as any).buildPageFlowValidationSummary(bootstrapJob, processes, 'report-field-probe-status');
+
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-field-probe-status',
+      artifactType: 'field_probe',
+      artifactKey: 'field_probe:generic_flow:field_1:runtime_result',
+      status: 'active',
+      confidence: 0.52,
+      content: expect.objectContaining({
+        fieldProbe: expect.objectContaining({
+          probeStatus: 'needs_probe',
+          blockingReason: 'request_binding_without_readback',
+        }),
+        fieldProbeSummary: expect.objectContaining({
+          needsProbeFields: 1,
+          requestBoundOnlyFields: 1,
+        }),
+        contract: expect.objectContaining({
+          evidence: ['dom_binding', 'request_binding'],
+        }),
+      }),
+    }));
+  });
+
+  it('keeps inline page-flow runtime diagnostics and repairability in progress reports', async () => {
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const artifactService = {
+      createArtifact: jest.fn().mockResolvedValue({}),
+    };
+    const processor = new BootstrapProcessor(prisma as any, undefined, artifactService as any);
+    const processes = [
+      {
+        processCode: 'generic_flow',
+        processName: 'Generic Flow',
+        endpoints: [],
+      },
+    ];
+    const bootstrapJob = {
+      id: 'job-progress-diagnostics',
+      artifacts: [],
+    };
+    const definition = {
+      processCode: 'generic_flow',
+      processName: 'Generic Flow',
+      accessMode: 'direct_link',
+      fields: [
+        { key: 'mainText', label: 'Main Text', type: 'text', required: true },
+      ],
+      runtime: {
+        preflight: { steps: [{ type: 'goto', value: 'https://oa.example.com/form' }] },
+        networkSubmit: { url: 'https://oa.example.com/api/saveDraft', method: 'POST' },
+      },
+    };
+
+    (processor as any).buildBootstrapFlowModels = jest.fn().mockReturnValue([]);
+    (processor as any).getPageFlowDefinitions = jest.fn().mockReturnValue([definition]);
+    (processor as any).inferPageFlowKind = jest.fn().mockReturnValue('url');
+    (processor as any).runInlineRuntimeProbeValidation = jest.fn().mockResolvedValue({
+      overall: 'failed',
+      reason: '系统自动试跑超时：超过 120 秒仍未完成，当前停留在 page_flow_submit_started',
+      failureType: 'probe_timeout',
+      repairable: true,
+      diagnostics: {
+        stage: 'page_flow_submit_started',
+        stages: [
+          { stage: 'received', at: '2026-05-11T00:00:00.000Z' },
+          { stage: 'page_flow_submit_started', at: '2026-05-11T00:00:01.000Z' },
+        ],
+        details: {
+          reason: 'runtime_probe_timeout',
+          timedOutStage: 'page_flow_submit_started',
+        },
+      },
+      endpointChecks: [
+        {
+          endpointName: 'Generic Flow submit',
+          category: 'submit',
+          method: 'URL',
+          path: 'inline://generic_flow/submit',
+          status: 'failed',
+          checkedWith: 'system_submit_probe',
+          reachable: true,
+          usable: false,
+          failureType: 'probe_timeout',
+          reason: '系统自动试跑超时：超过 120 秒仍未完成，当前停留在 page_flow_submit_started',
+        },
+      ],
+    });
+
+    await (processor as any).buildPageFlowValidationSummary(bootstrapJob, processes, 'report-diagnostics');
+
+    const completedProgressCall = artifactService.createArtifact.mock.calls.find((call: any[]) => {
+      const payload = call[0];
+      return payload?.artifactType === 'verification_report'
+        && payload?.artifactKey === 'verification_report:page_flow_progress:generic_flow'
+        && payload?.content?.stage === 'completed';
+    });
+    expect(completedProgressCall).toBeTruthy();
+    expect(completedProgressCall[0].content.validationResults[0]).toEqual(expect.objectContaining({
+      processCode: 'generic_flow',
+      failureType: 'probe_timeout',
+      repairable: true,
+      diagnostics: expect.objectContaining({
+        stage: 'page_flow_submit_started',
+        details: expect.objectContaining({
+          reason: 'runtime_probe_timeout',
+        }),
+      }),
+    }));
+  });
+
+  it('uses semantic audit noise keys to downgrade non-executable fields before runtime probing', async () => {
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const artifactService = {
+      createArtifact: jest.fn().mockResolvedValue({}),
+    };
+    const processor = new BootstrapProcessor(prisma as any, undefined, artifactService as any);
+    const createdAt = new Date('2026-05-10T00:00:00.000Z');
+    const bootstrapJob = {
+      id: 'job-semantic-audit-1',
+      artifacts: [
+        {
+          id: 'artifact-definition',
+          bootstrapJobId: 'job-semantic-audit-1',
+          roundNo: 0,
+          artifactType: 'flow_definition',
+          artifactKey: 'flow_definition:generic_flow',
+          status: 'active',
+          producerAgent: 'modeling_agent',
+          content: {
+            processCode: 'generic_flow',
+            definition: {
+              processCode: 'generic_flow',
+              processName: 'Generic Flow',
+              fields: [
+                { key: 'real_value', label: 'Real Value', type: 'text', required: true, role: 'applicant_input' },
+                { key: 'guidance_value', label: 'Guidance Value', type: 'text', required: true, role: 'applicant_input' },
+              ],
+              runtime: {
+                preflight: {
+                  steps: [
+                    { type: 'goto', value: 'https://oa.example.com/generic' },
+                    {
+                      type: 'input',
+                      fieldKey: 'real_value',
+                      value: '真实字段',
+                    },
+                    { type: 'input', fieldKey: 'guidance_value', value: '说明字段' },
+                    {
+                      type: 'evaluate',
+                      builtin: 'capture_form_submit',
+                      options: {
+                        fieldMappings: [
+                          {
+                            fieldKey: 'real_value',
+                            fieldType: 'text',
+                            target: { label: 'Real Value' },
+                          },
+                          {
+                            fieldKey: 'guidance_value',
+                            fieldType: 'text',
+                            target: { label: 'Guidance Value' },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+                networkSubmit: { url: 'https://oa.example.com/generic/save', method: 'POST' },
+              },
+            },
+          },
+          createdAt,
+          updatedAt: createdAt,
+        },
+        {
+          id: 'artifact-model',
+          bootstrapJobId: 'job-semantic-audit-1',
+          roundNo: 0,
+          artifactType: 'flow_model_ir',
+          artifactKey: 'flow_model_ir:generic_flow',
+          status: 'active',
+          producerAgent: 'modeling_agent',
+          content: {
+            processCode: 'generic_flow',
+            processName: 'Generic Flow',
+            fieldSemantics: [
+              {
+                fieldKey: 'real_value',
+                label: 'Real Value',
+                role: 'applicant_input',
+                controlType: 'text',
+                required: true,
+                multiple: false,
+                editable: true,
+                stage: 'launch',
+                contractStatus: 'semantic_only',
+                confidence: 0.8,
+                sourceEvidenceRefs: ['real_value'],
+              },
+              {
+                fieldKey: 'guidance_value',
+                label: 'Guidance Value',
+                role: 'instruction',
+                controlType: 'text',
+                required: false,
+                multiple: false,
+                editable: false,
+                stage: 'launch',
+                contractStatus: 'semantic_only',
+                confidence: 0.8,
+                sourceEvidenceRefs: ['guidance_value'],
+              },
+            ],
+            tableSchemas: [],
+            branchRules: [],
+            verificationState: {
+              completenessScore: 0.6,
+              unresolvedItems: [],
+            },
+          },
+          createdAt,
+          updatedAt: createdAt,
+        },
+        {
+          id: 'artifact-audit',
+          bootstrapJobId: 'job-semantic-audit-1',
+          roundNo: 0,
+          artifactType: 'semantic_audit',
+          artifactKey: 'semantic_audit:generic_flow',
+          status: 'active',
+          producerAgent: 'modeling_agent',
+          content: {
+            processCode: 'generic_flow',
+            processName: 'Generic Flow',
+            confirmedFieldKeys: ['real_value'],
+            suspectedFieldKeys: [],
+            suspectedTableIds: [],
+            suspectedBranchIds: [],
+            noiseFieldKeys: ['guidance_value'],
+            unresolvedItems: [
+              {
+                issueId: 'field:noisy:guidance_value',
+                category: 'field',
+                severity: 'medium',
+                fieldKey: 'guidance_value',
+                message: 'Guidance Value is explanatory text, not applicant input.',
+              },
+            ],
+            notes: [],
+          },
+          createdAt,
+          updatedAt: createdAt,
+        },
+      ],
+    };
+    const processes = [
+      {
+        processCode: 'generic_flow',
+        processName: 'Generic Flow',
+        endpoints: [],
+      },
+    ];
+
+    const definitions = (processor as any).getPageFlowDefinitions(bootstrapJob);
+    const mergedField = definitions[0].fields.find((field: any) => field.key === 'guidance_value');
+    expect(mergedField).toEqual(expect.objectContaining({
+      role: 'instruction',
+      required: false,
+      verification: expect.objectContaining({ status: 'excluded' }),
+    }));
+    const [flowModel] = (processor as any).buildBootstrapFlowModels(bootstrapJob);
+    expect(flowModel.fieldSemantics.find((field: any) => field.fieldKey === 'guidance_value')).toEqual(expect.objectContaining({
+      role: 'instruction',
+      required: false,
+      editable: false,
+    }));
+    expect(flowModel.launchContext.launchFieldKeys).not.toContain('guidance_value');
+    expect(flowModel.verificationState.semanticOnlyFieldCount).toBe(1);
+    expect(flowModel.verificationState.unresolvedItems).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ fieldKey: 'guidance_value' }),
+    ]));
+    expect(definitions[0].runtime?.preflight?.steps || []).toEqual(
+      expect.not.arrayContaining([
+        expect.objectContaining({ fieldKey: 'guidance_value' }),
+      ]),
+    );
+    const captureStep = (definitions[0].runtime?.preflight?.steps || [])
+      .find((step: any) => step.builtin === 'capture_form_submit');
+    expect(captureStep?.options?.fieldMappings).toEqual([
+      expect.objectContaining({ fieldKey: 'real_value' }),
+    ]);
+
+    (processor as any).inferPageFlowKind = jest.fn().mockReturnValue('url');
+    (processor as any).runInlineRuntimeProbeValidation = jest.fn().mockResolvedValue({
+      overall: 'passed',
+      reason: 'runtime passed',
+      runtimeFieldContracts: [],
+      declaredFieldCoverage: [],
+      endpointChecks: [],
+    });
+
+    await (processor as any).buildPageFlowValidationSummary(bootstrapJob, processes, 'report-semantic-audit');
+
+    const flowProbeTaskCall = artifactService.createArtifact.mock.calls.find((call: any[]) =>
+      call[0]?.artifactType === 'flow_probe_task' && call[0]?.artifactKey === 'flow_probe_task:generic_flow',
+    );
+    expect(flowProbeTaskCall).toBeTruthy();
+    expect(flowProbeTaskCall?.[0]?.content?.fieldQueue).toEqual([
+      expect.objectContaining({ fieldKey: 'real_value' }),
+    ]);
+
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-semantic-audit-1',
+      artifactType: 'field_probe',
+      artifactKey: 'field_probe:generic_flow:real_value',
+    }));
+    expect(artifactService.createArtifact).not.toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-semantic-audit-1',
+      artifactType: 'field_probe',
+      artifactKey: 'field_probe:generic_flow:guidance_value',
+    }));
+  });
+
+  it('applies runtime contract overrides to artifact definitions during publishing', () => {
+    const processor = new BootstrapProcessor({} as any);
+    const bootstrapJob = {
+      authConfig: {
+        accessMode: 'direct_link',
+        bootstrapMode: 'page_flow_only',
+      },
+      artifacts: [
+        {
+          artifactType: 'flow_definition',
+          artifactKey: 'flow_definition:leave_apply',
+          status: 'active',
+          roundNo: 0,
+          createdAt: new Date('2026-05-25T10:00:00.000Z'),
+          content: {
+            processCode: 'leave_apply',
+            definition: {
+              processCode: 'leave_apply',
+              processName: '请假申请',
+              accessMode: 'direct_link',
+              sourceType: 'direct_link',
+              fields: [
+                {
+                  key: 'start_date',
+                  label: '开始日期',
+                  type: 'date',
+                  required: true,
+                },
+              ],
+              runtime: {
+                preflight: {
+                  steps: [],
+                },
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    const runtimeContractOverride = {
+      contractVersion: 'runtime_execution_contract.v1',
+      contractSource: 'runtime_compile_contract',
+      publishableFlowCodes: ['leave_apply'],
+      blockedFlowCodes: [],
+      flowContracts: [],
+      flowExecutionContracts: [
+        {
+          processCode: 'leave_apply',
+          processName: '请假申请',
+          accessMode: 'url',
+          publishable: true,
+          overall: 'passed',
+          runtimeVerified: true,
+          reason: null,
+          failureType: null,
+          runtimeFieldContracts: [
+            {
+              fieldKey: 'start_date',
+              label: '开始日期',
+              selector: '#field0001',
+              controlFamily: 'date',
+              probeStrategy: 'date_input',
+              verifyStrategy: 'dom_readback',
+              truthLevel: 'readback_verified',
+              requestFieldName: 'field0001',
+              requestPatches: [{ path: 'body.field0001', source: 'start_date' }],
+              evidence: ['dom_binding', 'request_binding', 'readback_verified'],
+              source: 'runtime_field_contracts',
+              readbackVerified: true,
+              verificationStatus: 'readback_verified',
+            },
+          ],
+          networkFieldContracts: [],
+          learnedQueryRuntime: {
+            deliveryPath: 'url',
+            matchedRecordIds: ['REQ-1001'],
+            networkStatus: {
+              url: 'https://oa.example.com/query',
+              method: 'POST',
+              bodyMode: 'json',
+            },
+          },
+          fieldProbeSummary: null,
+          fieldProbeResults: [],
+          businessRecordEvidence: {
+            exists: true,
+            recordIds: ['REQ-1001'],
+          },
+          evidenceLedger: [],
+        },
+      ],
+      notes: [],
+    };
+
+    const definitions = (processor as any).getPageFlowDefinitions(
+      bootstrapJob,
+      runtimeContractOverride,
+    );
+
+    expect(definitions).toHaveLength(1);
+    expect(definitions[0].runtime?.networkStatus).toEqual(expect.objectContaining({
+      url: 'https://oa.example.com/query',
+      method: 'POST',
+    }));
+    expect(definitions[0].fields[0]).toEqual(expect.objectContaining({
+      key: 'start_date',
+      verification: expect.objectContaining({
+        status: 'runtime_verified',
+      }),
     }));
   });
 });

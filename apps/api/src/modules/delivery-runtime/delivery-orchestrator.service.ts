@@ -6,6 +6,7 @@ import {
   resolveProcessRuntimeManifest,
   type DeliveryPath,
 } from '@uniflow/shared-types';
+import { hasConfirmedStatusQueryBusinessTruth } from '../common/submission-status.util';
 import { PrismaService } from '../common/prisma.service';
 import { ApiDeliveryAgent } from './api-delivery.agent';
 import type {
@@ -118,7 +119,7 @@ export class DeliveryOrchestratorService {
       });
       lastResult = result;
 
-      if (result.packet.success && result.statusResult.status !== 'error') {
+      if (hasConfirmedStatusQueryBusinessTruth(result as any)) {
         return result;
       }
 

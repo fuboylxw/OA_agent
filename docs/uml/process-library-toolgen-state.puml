@@ -1,0 +1,45 @@
+@startuml
+title 流程库与工具生成功能状态图
+
+left to right direction
+hide empty description
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 75
+skinparam nodesep 45
+skinparam ArrowFontSize 11
+skinparam stateFontSize 12
+
+state "草稿输入" as Drafting
+state "预解析\n中" as Previewing
+state "待发布" as ReadyToPublish
+state "发布中" as Publishing
+state "流程\n已发布" as TemplatePublished
+state "旧版本\n已归档" as OldVersionArchived
+state "工具注册\n中" as RegisteringTool
+state "工具版本\n已激活" as ToolActive
+state "自动校验\n中" as Validating
+state "校验通过" as Passed
+state "校验失败" as Failed
+state "校验阻塞" as Blocked
+
+[*] --> Drafting
+Drafting --> Previewing : 点击预解析
+Previewing --> Drafting : 修改流程内容
+Previewing --> ReadyToPublish : 预解析完成
+Drafting --> ReadyToPublish : 跳过预解析
+ReadyToPublish --> Publishing : 点击发布
+Publishing --> TemplatePublished : 创建流程\n模板
+TemplatePublished --> OldVersionArchived : 归档旧版本
+OldVersionArchived --> RegisteringTool : 注册流程\n工具
+TemplatePublished --> RegisteringTool : 无旧版本
+RegisteringTool --> ToolActive : 激活工具\n版本
+ToolActive --> Validating : 触发自动校验
+Validating --> Passed : [passed]
+Validating --> Failed : [failed]
+Validating --> Blocked : [blocked / pending]
+Passed --> [*]
+Failed --> [*]
+Blocked --> [*]
+
+@enduml

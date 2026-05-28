@@ -1026,14 +1026,28 @@ export class ModelingToolsService {
   }
 
   private resolveFieldContractStatus(
-    field: PageFieldBinding,
+    _field: PageFieldBinding,
     sourceMaturity: 'executable' | 'semantic_draft',
-    runtimeEvidence: Array<'dom_binding' | 'request_binding' | 'format_verified' | 'option_binding' | 'upload_binding'>,
+    runtimeEvidence: Array<
+      'dom_binding'
+      | 'request_binding'
+      | 'readback_verified'
+      | 'format_verified'
+      | 'option_binding'
+      | 'upload_binding'
+      | 'system_derived'
+      | 'readonly'
+    >,
   ): BootstrapFieldSemanticArtifact['contractStatus'] {
     if (sourceMaturity === 'semantic_draft') {
       return 'semantic_only';
     }
-    if (runtimeEvidence.length > 0 || field.requestFieldName || Array.isArray(field.requestPatches) && field.requestPatches.length > 0) {
+    const hasStrongTruthEvidence = runtimeEvidence.some((item) =>
+      item === 'readback_verified'
+      || item === 'system_derived'
+      || item === 'readonly',
+    );
+    if (hasStrongTruthEvidence) {
       return 'runtime_verified';
     }
     return 'semantic_only';
@@ -1042,13 +1056,23 @@ export class ModelingToolsService {
   private resolveFieldContractEvidence(
     field: PageFieldBinding,
     contractStatus: BootstrapFieldSemanticArtifact['contractStatus'],
-    runtimeEvidence: Array<'dom_binding' | 'request_binding' | 'format_verified' | 'option_binding' | 'upload_binding'>,
+    runtimeEvidence: Array<
+      'dom_binding'
+      | 'request_binding'
+      | 'readback_verified'
+      | 'format_verified'
+      | 'option_binding'
+      | 'upload_binding'
+      | 'system_derived'
+      | 'readonly'
+    >,
   ): BootstrapFieldSemanticArtifact['contractEvidence'] {
     if (contractStatus !== 'runtime_verified') {
-      return runtimeEvidence;
+      return this.uniqueEvidence(runtimeEvidence);
     }
     const evidence: BootstrapFieldSemanticArtifact['contractEvidence'] = [...runtimeEvidence];
-    if (field.requestFieldName || Array.isArray(field.requestPatches) && field.requestPatches.length > 0) {
+    if ((field.requestFieldName || Array.isArray(field.requestPatches) && field.requestPatches.length > 0)
+      && evidence.some((item) => item !== 'request_binding')) {
       if (!evidence.includes('request_binding')) {
         evidence.push('request_binding');
       }
@@ -1068,11 +1092,20 @@ export class ModelingToolsService {
         evidence.push('option_binding');
       }
     }
-    return evidence;
+    return this.uniqueEvidence(evidence);
   }
 
   private collectRuntimeFieldEvidence(definition: PageFlowDefinition) {
-    const evidenceByFieldKey = new Map<string, Array<'dom_binding' | 'request_binding' | 'format_verified' | 'option_binding' | 'upload_binding'>>();
+    const evidenceByFieldKey = new Map<string, Array<
+      'dom_binding'
+      | 'request_binding'
+      | 'readback_verified'
+      | 'format_verified'
+      | 'option_binding'
+      | 'upload_binding'
+      | 'system_derived'
+      | 'readonly'
+    >>();
     const preflightSteps = Array.isArray(definition.runtime?.preflight?.steps)
       ? definition.runtime.preflight.steps as Array<Record<string, any>>
       : [];
@@ -1085,7 +1118,15 @@ export class ModelingToolsService {
 
     const register = (
       fieldKey: string,
-      evidence: 'dom_binding' | 'request_binding' | 'format_verified' | 'option_binding' | 'upload_binding',
+      evidence:
+        | 'dom_binding'
+        | 'request_binding'
+        | 'readback_verified'
+        | 'format_verified'
+        | 'option_binding'
+        | 'upload_binding'
+        | 'system_derived'
+        | 'readonly',
     ) => {
       if (!fieldKey) {
         return;
@@ -1136,6 +1177,21 @@ export class ModelingToolsService {
     }
 
     return evidenceByFieldKey;
+  }
+
+  private uniqueEvidence(
+    evidence: Array<
+      'dom_binding'
+      | 'request_binding'
+      | 'readback_verified'
+      | 'format_verified'
+      | 'option_binding'
+      | 'upload_binding'
+      | 'system_derived'
+      | 'readonly'
+    >,
+  ): BootstrapFieldSemanticArtifact['contractEvidence'] {
+    return [...new Set(evidence)];
   }
 
   private buildExpectedRuntimeLearning(label: string, field: PageFieldBinding) {

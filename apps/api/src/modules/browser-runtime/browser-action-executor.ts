@@ -3,12 +3,21 @@ import type { PageFlowExecutedStep } from '../adapter-runtime/page-flow-executor
 import { BrowserSecurityPolicy } from './browser-security-policy';
 import { ElementRefCache } from './element-ref-cache';
 import type { BrowserEngineAdapter } from './browser-engine-adapter';
+import type { BrowserObservedFieldState } from './browser-runtime.types';
 import type { BrowserSessionRecord, BrowserTabRecord } from './browser-runtime.types';
 import { BrowserEvaluateBuiltinRegistry } from './browser-evaluate-builtin-registry';
+import {
+  defaultBrowserOcrReadbackService,
+  type BrowserOcrReadbackService,
+} from './browser-ocr-readback.service';
 import {
   detectAuthCredentialFieldKind,
   resolveAuthCredentialValue,
 } from '../common/auth-field.util';
+
+interface BrowserStepExecutionOptions {
+  stepTimeoutMs?: number;
+}
 
 export class BrowserActionExecutor {
   private readonly evaluateBuiltins = new BrowserEvaluateBuiltinRegistry();
@@ -17,6 +26,7 @@ export class BrowserActionExecutor {
     private readonly engine: BrowserEngineAdapter,
     private readonly refCache: ElementRefCache,
     private readonly securityPolicy: BrowserSecurityPolicy,
+    private readonly ocrReadback: BrowserOcrReadbackService = defaultBrowserOcrReadbackService,
   ) {}
 
   async executeStep(
@@ -25,6 +35,7 @@ export class BrowserActionExecutor {
     step: PageStepDefinition,
     index: number,
     snapshotId: string | undefined,
+    options: BrowserStepExecutionOptions = {},
   ): Promise<{
     stepResult: PageFlowExecutedStep;
     extractedValues?: Record<string, any>;
@@ -32,10 +43,17 @@ export class BrowserActionExecutor {
   }> {
     const resolvedStep = this.interpolateStep(step, tab.payload);
     this.securityPolicy.assertStepAllowed(resolvedStep);
-    const element = this.requiresElement(resolvedStep.type)
-      ? this.resolveElement(session.sessionId, tab.tabId, resolvedStep)
-      : undefined;
     const value = this.resolveValue(resolvedStep, tab.payload);
+    if (this.shouldSkipFieldStep(resolvedStep, tab, value)) {
+      return {
+        stepResult: this.buildStepResult(resolvedStep, index, snapshotId, undefined, undefined, 'skipped'),
+        refreshSnapshot: false,
+      };
+    }
+    this.assertRequiredFieldValue(resolvedStep, tab, value);
+    const element = this.requiresElement(resolvedStep.type)
+      ? this.resolveElement(session.sessionId, tab.tabId, resolvedStep, tab)
+      : undefined;
     const effectiveAction = this.resolveEffectiveAction(resolvedStep, element, value);
     let extractedValues: Record<string, any> | undefined;
     let fieldOutcome: NonNullable<PageFlowExecutedStep['fieldOutcome']> | undefined;
@@ -43,22 +61,39 @@ export class BrowserActionExecutor {
     try {
       switch (effectiveAction) {
         case 'goto':
-          await this.engine.navigate(session, tab, this.resolveUrl(resolvedStep, tab));
+          await this.engine.navigate(
+            session,
+            tab,
+            this.resolveUrl(resolvedStep, tab),
+            this.resolveStepTimeoutMs(resolvedStep, options.stepTimeoutMs),
+          );
           break;
         case 'wait':
-          await this.engine.stabilize(session, tab, resolvedStep.timeoutMs);
+          await this.engine.stabilize(session, tab, resolvedStep.timeoutMs ?? options.stepTimeoutMs);
           break;
         case 'input':
-          fieldOutcome = await this.engine.input(session, tab, element, value) || undefined;
+          fieldOutcome = this.attachFieldOutcomeContext(
+            await this.engine.input(session, tab, element, value) || undefined,
+            resolvedStep,
+            element,
+          );
           break;
         case 'select':
-          fieldOutcome = await this.engine.select(session, tab, element, value) || undefined;
+          fieldOutcome = this.attachFieldOutcomeContext(
+            await this.engine.select(session, tab, element, value) || undefined,
+            resolvedStep,
+            element,
+          );
           break;
         case 'click':
           await this.engine.click(session, tab, element, resolvedStep.target);
           break;
         case 'upload':
-          fieldOutcome = await this.engine.upload(session, tab, element, value) || undefined;
+          fieldOutcome = this.attachFieldOutcomeContext(
+            await this.engine.upload(session, tab, element, value) || undefined,
+            resolvedStep,
+            element,
+          );
           if (resolvedStep.fieldKey) {
             const filledFields = (
               tab.extractedValues.filledFields
@@ -116,7 +151,20 @@ export class BrowserActionExecutor {
       throw error;
     }
 
-    await this.engine.stabilize(session, tab, resolvedStep.timeoutMs);
+    const postStepStabilizeTimeoutMs = this.resolvePostStepStabilizeTimeoutMs(resolvedStep, options.stepTimeoutMs);
+    await this.engine.stabilize(session, tab, postStepStabilizeTimeoutMs);
+    if (fieldOutcome) {
+      fieldOutcome = await this.enrichFieldOutcomeWithReadback(
+        session,
+        tab,
+        element,
+        resolvedStep,
+        value,
+        fieldOutcome,
+        effectiveAction,
+      );
+      this.recordResolvedFieldOutcome(tab, fieldOutcome);
+    }
     if (extractedValues) {
       Object.assign(tab.extractedValues, extractedValues);
     }
@@ -132,7 +180,45 @@ export class BrowserActionExecutor {
     };
   }
 
-  private resolveElement(sessionId: string, tabId: string, step: PageStepDefinition) {
+  private resolveStepTimeoutMs(step: Pick<PageStepDefinition, 'timeoutMs'>, fallbackTimeoutMs?: number) {
+    const stepTimeout = Number(step.timeoutMs);
+    if (Number.isFinite(stepTimeout) && stepTimeout > 0) {
+      return Math.max(1000, Math.min(Math.round(stepTimeout), 120000));
+    }
+    const fallback = Number(fallbackTimeoutMs);
+    if (Number.isFinite(fallback) && fallback > 0) {
+      return Math.max(1000, Math.min(Math.round(fallback), 120000));
+    }
+    return 30000;
+  }
+
+  private resolvePostStepStabilizeTimeoutMs(
+    step: PageStepDefinition,
+    fallbackTimeoutMs?: number,
+  ) {
+    if (step.type === 'evaluate') {
+      const optionTimeout = Number((step.options as Record<string, any> | undefined)?.postEvaluateStabilizeMs);
+      if (Number.isFinite(optionTimeout) && optionTimeout >= 0) {
+        return Math.max(0, Math.min(Math.round(optionTimeout), 10000));
+      }
+
+      return 1000;
+    }
+
+    const stepTimeout = Number(step.timeoutMs);
+    if (Number.isFinite(stepTimeout) && stepTimeout > 0) {
+      return Math.max(1000, Math.min(Math.round(stepTimeout), 120000));
+    }
+
+    return undefined;
+  }
+
+  private resolveElement(
+    sessionId: string,
+    tabId: string,
+    step: PageStepDefinition,
+    tab: BrowserTabRecord,
+  ) {
     const element = this.refCache.resolveElement(sessionId, tabId, step);
     if (!element) {
       if (
@@ -141,12 +227,12 @@ export class BrowserActionExecutor {
         || step.target?.kind === 'text'
         || step.target?.kind === 'upload'
       ) {
-        return this.buildAdHocElement(step);
+        return this.buildAdHocElement(step, tab);
       }
       throw new Error(`Unable to resolve target for step ${step.type}`);
     }
     if (this.shouldFallbackToAdHocElement(step, element)) {
-      return this.buildAdHocElement(step);
+      return this.buildAdHocElement(step, tab);
     }
     return element;
   }
@@ -179,10 +265,115 @@ export class BrowserActionExecutor {
         ?? payload[step.fieldKey]
         ?? payload.attachments?.find((attachment: any) =>
           attachment.fieldKey === step.fieldKey || attachment.filename === step.value,
-        )
-        ?? step.value;
+        );
     }
     return step.value;
+  }
+
+  private hasUploadPayload(value: any): boolean {
+    if (value === null || value === undefined || value === '') {
+      return false;
+    }
+    if (Array.isArray(value)) {
+      return value.some((item) => this.hasUploadPayload(item));
+    }
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array || value instanceof ArrayBuffer) {
+      return true;
+    }
+    if (typeof value === 'string') {
+      return value.trim().length > 0 && /^(\/|[A-Za-z]:[\\/]|\.{1,2}[\\/])/.test(value.trim());
+    }
+    if (typeof value !== 'object') {
+      return false;
+    }
+    return Boolean(
+      value.buffer
+      || value.content
+      || value.contentBase64
+      || value.path
+      || value.filePath,
+    );
+  }
+
+  private isRequiredUploadStep(step: PageStepDefinition, tab: BrowserTabRecord) {
+    return this.isRequiredFieldStep(step, tab);
+  }
+
+  private isRequiredFieldStep(step: PageStepDefinition, tab: BrowserTabRecord) {
+    const fieldKey = String(step.fieldKey || '').trim();
+    if (!fieldKey) {
+      return false;
+    }
+    const fields = Array.isArray(tab.flow?.fields) ? tab.flow.fields : [];
+    const field = fields.find((item: any) => String(item?.key || '').trim() === fieldKey);
+    return field?.required === true;
+  }
+
+  private resolveUploadFieldLabel(step: PageStepDefinition) {
+    return String(step.target?.label || step.target?.value || step.description || step.fieldKey || '附件').trim();
+  }
+
+  private resolveFieldLabel(step: PageStepDefinition, tab: BrowserTabRecord) {
+    const fieldKey = String(step.fieldKey || '').trim();
+    if (!fieldKey) {
+      return String(step.target?.label || step.target?.value || step.description || '字段').trim();
+    }
+    const fields = Array.isArray(tab.flow?.fields) ? tab.flow.fields : [];
+    const field = fields.find((item: any) => String(item?.key || '').trim() === fieldKey);
+    return String(
+      field?.label
+      || step.target?.label
+      || step.target?.value
+      || step.description
+      || fieldKey
+      || '字段',
+    ).trim();
+  }
+
+  private shouldSkipFieldStep(
+    step: PageStepDefinition,
+    tab: BrowserTabRecord,
+    value: any,
+  ) {
+    if (!step.fieldKey || !['input', 'select', 'upload'].includes(step.type)) {
+      return false;
+    }
+    if (step.type === 'upload') {
+      return !this.hasUploadPayload(value) && !this.isRequiredUploadStep(step, tab);
+    }
+    return this.isEmptyFieldRuntimeValue(value) && !this.isRequiredFieldStep(step, tab);
+  }
+
+  private assertRequiredFieldValue(
+    step: PageStepDefinition,
+    tab: BrowserTabRecord,
+    value: any,
+  ) {
+    if (!step.fieldKey || !['input', 'select', 'upload'].includes(step.type)) {
+      return;
+    }
+    if (step.type === 'upload') {
+      if (!this.hasUploadPayload(value) && this.isRequiredUploadStep(step, tab)) {
+        throw new Error(`缺少必传附件：${this.resolveUploadFieldLabel(step)}`);
+      }
+      return;
+    }
+    if (this.isEmptyFieldRuntimeValue(value) && this.isRequiredFieldStep(step, tab)) {
+      throw new Error(`缺少必填字段：${this.resolveFieldLabel(step, tab)}`);
+    }
+  }
+
+  private isEmptyFieldRuntimeValue(value: any) {
+    if (value === undefined || value === null) {
+      return true;
+    }
+    if (Array.isArray(value)) {
+      return value.length === 0 || value.every((item) => this.isEmptyFieldRuntimeValue(item));
+    }
+    if (typeof value === 'string') {
+      return value.trim().length === 0;
+    }
+    return false;
   }
 
   private resolveUrl(step: PageStepDefinition, tab: BrowserTabRecord) {
@@ -247,11 +438,50 @@ export class BrowserActionExecutor {
     return path.split('.').reduce<any>((current, key) => current?.[key], value);
   }
 
-  private buildAdHocElement(step: PageStepDefinition): BrowserSnapshotElement {
+  private buildAdHocElement(step: PageStepDefinition, tab: BrowserTabRecord): BrowserSnapshotElement {
     const runtimeRegionId = this.readRuntimeString(step, 'preferredRegionId');
     const preferredFrameUrl = this.readRuntimeString(step, 'preferredFrameUrl');
+    const runtimeLocatorHints = this.readRuntimeStringArray(step, 'locatorHintTexts');
+    const interactionProtocol = this.readRuntimeString(step, 'interactionProtocol');
+    const readbackProtocol = this.readRuntimeString(step, 'readbackProtocol');
+    const flowFields = Array.isArray(tab.flow?.fields) ? tab.flow.fields : [];
+    const flowField = step.fieldKey
+      ? flowFields.find((item: any) => String(item?.key || '').trim() === String(step.fieldKey || '').trim())
+      : null;
+    const semanticHints = Array.from(new Set([
+      String(flowField?.label || '').trim(),
+      String(flowField?.description || '').trim(),
+      String(step.target?.description || '').trim(),
+      ...runtimeLocatorHints,
+    ].filter(Boolean)));
     const targetHints = [
       ...(step.target ? [step.target] : []),
+      ...(interactionProtocol
+        ? [{
+            kind: 'text' as const,
+            value: interactionProtocol,
+            label: interactionProtocol,
+            description: 'runtime_interaction_protocol',
+          }]
+        : []),
+      ...(readbackProtocol
+        ? [{
+            kind: 'text' as const,
+            value: readbackProtocol,
+            label: readbackProtocol,
+            description: 'runtime_readback_protocol',
+          }]
+        : []),
+      ...semanticHints
+        .filter((value) => value !== step.target?.label && value !== step.target?.value)
+        .map((value) => ({
+          kind: 'text' as const,
+          value,
+          label: value,
+          description: runtimeLocatorHints.includes(value)
+            ? 'runtime_locator_hint'
+            : 'semantic_field_hint',
+        })),
       ...(preferredFrameUrl
         ? [{
             kind: 'url',
@@ -268,7 +498,7 @@ export class BrowserActionExecutor {
         ? step.target.value
         : (step.target?.kind === 'upload' ? step.target.value : step.selector),
       fieldKey: step.fieldKey,
-      label: step.target?.label || step.target?.value || step.description,
+      label: step.target?.label || String(flowField?.label || '').trim() || step.target?.value || step.description,
       text: step.target?.kind === 'text' || step.target?.kind === 'upload'
         ? step.target.value
         : undefined,
@@ -299,6 +529,22 @@ export class BrowserActionExecutor {
     element: BrowserSnapshotElement | undefined,
     value: any,
   ): PageStepDefinition['type'] {
+    const interactionProtocol = this.readRuntimeString(step, 'interactionProtocol');
+    if (interactionProtocol === 'file_attachment') {
+      return 'upload';
+    }
+    if (interactionProtocol === 'choice_group' || interactionProtocol === 'picker_dialog') {
+      return 'select';
+    }
+    if (interactionProtocol === 'date_with_format') {
+      return 'input';
+    }
+    if (interactionProtocol === 'table_cell') {
+      return step.type === 'click' ? 'click' : 'input';
+    }
+    if (interactionProtocol === 'readonly' || interactionProtocol === 'system_derived') {
+      return 'extract';
+    }
     if (!element) {
       return step.type;
     }
@@ -337,6 +583,566 @@ export class BrowserActionExecutor {
     }
 
     return step.type;
+  }
+
+  private async enrichFieldOutcomeWithReadback(
+    session: BrowserSessionRecord,
+    tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+    step: PageStepDefinition,
+    value: any,
+    outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']>,
+    effectiveAction: string,
+  ): Promise<NonNullable<PageFlowExecutedStep['fieldOutcome']>> {
+    if (!['input', 'select', 'upload'].includes(effectiveAction)) {
+      return outcome;
+    }
+
+    const readbackElement = this.buildReadbackElement(element, outcome);
+    const observedState = await this.observeFieldReadbackState(
+      session,
+      tab,
+      readbackElement,
+    );
+
+    const requestedValue = this.stringifyReadbackValue(value);
+    const interactionProtocol = this.readRuntimeString(step, 'interactionProtocol');
+    const readbackProtocol = this.readRuntimeString(step, 'readbackProtocol');
+    if (effectiveAction === 'upload') {
+      const uploadedFilenames = this.resolveUploadedFilenames(tab, readbackElement, value);
+      const readbackValue = uploadedFilenames.join(', ');
+      const verified = uploadedFilenames.length > 0 && this.expectedUploadFilenames(value)
+        .every((filename) => uploadedFilenames.some((uploaded) => this.valuesLooselyMatch(uploaded, filename)));
+      return {
+        ...outcome,
+        requestedValue,
+        readbackValue,
+        readbackVerified: verified,
+        readbackObservedKind: 'value',
+        readbackObservedValues: uploadedFilenames,
+        readbackReason: verified
+          ? 'uploaded file list was recorded after the business page accepted the file input'
+          : 'uploaded file list did not contain all requested files',
+      };
+    }
+
+    let readbackValue = this.stringifyReadbackValue(observedState?.value);
+    let structuredReadbackError: string | undefined;
+    if (!readbackValue) {
+      try {
+        readbackValue = this.stringifyReadbackValue(await this.engine.extract(session, tab, readbackElement));
+      } catch (error: any) {
+        structuredReadbackError = String(error?.message || error || 'unknown_error');
+      }
+    }
+
+    const structuredVerified = Boolean(readbackValue)
+      && this.isReadbackConsistentWithRequest(value, readbackValue, outcome, observedState, interactionProtocol, readbackProtocol);
+    const ocrFallback = structuredVerified
+      ? undefined
+      : await this.tryOcrReadbackFallback(
+          session,
+          tab,
+          readbackElement,
+          value,
+          outcome,
+          observedState,
+        );
+    const verified = structuredVerified || ocrFallback?.verified === true;
+    const readbackSource = ocrFallback?.verified === true
+      ? 'ocr_visual' as const
+      : 'structured' as const;
+    const effectiveReadbackValue = ocrFallback?.verified === true
+      ? ocrFallback.readbackValue
+      : readbackValue;
+    return {
+      ...outcome,
+      requestedValue,
+      readbackValue: effectiveReadbackValue,
+      readbackVerified: verified,
+      readbackObservedKind: observedState?.kind,
+      readbackObservedValues: observedState?.values || [],
+      readbackSource,
+      readbackScreenshotPath: ocrFallback?.screenshotPath,
+      readbackOcrText: ocrFallback?.ocrText,
+      readbackOcrConfidence: ocrFallback?.ocrConfidence,
+      readbackReason: this.buildReadbackReason({
+        verified,
+        readbackSource,
+        structuredReadbackError,
+        ocrAttempted: ocrFallback?.attempted === true,
+      }),
+    };
+  }
+
+  private buildReadbackElement(
+    element: BrowserSnapshotElement | undefined,
+    outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']>,
+  ): BrowserSnapshotElement | undefined {
+    if (!element) {
+      return element;
+    }
+
+    const actualSelector = String(outcome.actualFieldSelector || outcome.selector || '').trim();
+    const actualId = String(outcome.actualFieldId || '').trim();
+    const actualName = String(outcome.actualFieldName || '').trim();
+    const actualLabel = String(outcome.actualFieldLabel || element.label || element.text || '').trim();
+    const requestFieldKey = String(outcome.requestFieldKey || element.fieldKey || '').trim();
+    const selector = actualSelector
+      || (actualId ? `#${actualId}` : '')
+      || (actualName ? `[name="${actualName.replace(/"/g, '\\"')}"]` : '')
+      || element.selector
+      || '';
+    const targetHints = [
+      ...(selector
+        ? [{
+            kind: 'selector' as const,
+            value: selector,
+            label: actualLabel || requestFieldKey || 'runtime_readback_selector',
+          }]
+        : []),
+      ...(actualLabel
+        ? [{
+            kind: 'text' as const,
+            value: actualLabel,
+            label: actualLabel,
+            description: 'runtime_readback_label',
+          }]
+        : []),
+      ...(actualId
+        ? [{
+            kind: 'selector' as const,
+            value: `#${actualId}`,
+            label: actualLabel || actualId,
+            description: 'runtime_readback_id',
+          }]
+        : []),
+      ...(actualName
+        ? [{
+            kind: 'selector' as const,
+            value: `[name="${actualName.replace(/"/g, '\\"')}"]`,
+            label: actualLabel || actualName,
+            description: 'runtime_readback_name',
+          }]
+        : []),
+      ...(Array.isArray(element.targetHints) ? element.targetHints : []),
+    ];
+
+    return {
+      ...element,
+      fieldKey: requestFieldKey || element.fieldKey,
+      label: actualLabel || element.label,
+      text: actualLabel || element.text,
+      selector: selector || element.selector,
+      targetHints,
+    };
+  }
+
+  private stringifyReadbackValue(value: unknown): string {
+    if (value === undefined || value === null) {
+      return '';
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.stringifyReadbackValue(item)).filter(Boolean).join(', ');
+    }
+    if (Buffer.isBuffer(value)) {
+      return '<buffer>';
+    }
+    if (typeof value === 'object') {
+      const record = value as Record<string, any>;
+      const preferred = record.filename ?? record.name ?? record.label ?? record.value ?? record.text;
+      if (preferred !== undefined && preferred !== null) {
+        return this.stringifyReadbackValue(preferred);
+      }
+      return JSON.stringify(value);
+    }
+    return String(value).replace(/\s+/g, ' ').trim();
+  }
+
+  private async observeFieldReadbackState(
+    session: BrowserSessionRecord,
+    tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+  ): Promise<BrowserObservedFieldState | null> {
+    const observer = (this.engine as any).observeFieldState;
+    if (typeof observer !== 'function') {
+      return null;
+    }
+
+    try {
+      const observed = await observer.call(this.engine, session, tab, element);
+      if (!observed || typeof observed !== 'object') {
+        return null;
+      }
+      return observed as BrowserObservedFieldState;
+    } catch {
+      return null;
+    }
+  }
+
+  private async tryOcrReadbackFallback(
+    session: BrowserSessionRecord,
+    tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+    requestedValue: unknown,
+    outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']>,
+    observedState?: BrowserObservedFieldState | null,
+  ): Promise<{
+    attempted: boolean;
+    verified: boolean;
+    screenshotPath?: string;
+    ocrText?: string;
+    ocrConfidence?: number;
+    readbackValue: string;
+  } | undefined> {
+    const captureElementScreenshot = this.engine.captureElementScreenshot;
+    if (typeof captureElementScreenshot !== 'function' || !element) {
+      return undefined;
+    }
+
+    try {
+      const capture = await captureElementScreenshot.call(this.engine, session, tab, element);
+      const screenshotPath = String(capture?.imagePath || '').trim();
+      if (!screenshotPath) {
+        return undefined;
+      }
+      const ocrResult = await this.ocrReadback.recognize(screenshotPath);
+      const ocrText = this.stringifyReadbackValue(ocrResult?.text);
+      if (!ocrText) {
+        return {
+          attempted: true,
+          verified: false,
+          screenshotPath,
+          ocrText: '',
+          ocrConfidence: ocrResult?.confidence,
+          readbackValue: '',
+        };
+      }
+      return {
+        attempted: true,
+        verified: this.isReadbackConsistentWithRequest(requestedValue, ocrText, outcome, observedState),
+        screenshotPath,
+        ocrText,
+        ocrConfidence: ocrResult?.confidence,
+        readbackValue: ocrText,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private buildReadbackReason(input: {
+    verified: boolean;
+    readbackSource: 'structured' | 'ocr_visual';
+    structuredReadbackError?: string;
+    ocrAttempted: boolean;
+  }) {
+    if (input.verified && input.readbackSource === 'ocr_visual') {
+      return 'visual OCR readback matched the requested field value after structured readback was insufficient';
+    }
+    if (input.verified) {
+      return 'structured business readback matched the requested field value or selected state';
+    }
+    if (input.structuredReadbackError && input.ocrAttempted) {
+      return `structured readback failed: ${input.structuredReadbackError}; OCR visual readback also did not match the requested field value`;
+    }
+    if (input.structuredReadbackError) {
+      return `structured readback failed: ${input.structuredReadbackError}`;
+    }
+    if (input.ocrAttempted) {
+      return 'structured business readback did not match the requested field value; OCR visual readback also did not match the requested field value';
+    }
+    return 'structured business readback did not match the requested field value';
+  }
+
+  private isReadbackConsistentWithRequest(
+    requestedValue: unknown,
+    readbackValue: string,
+    outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']>,
+    observedState?: BrowserObservedFieldState | null,
+    interactionProtocol?: string | undefined,
+    readbackProtocol?: string | undefined,
+  ) {
+    const requestedCandidates = this.collectComparableRequestedValues(requestedValue)
+      .map((item) => this.normalizeComparableValue(item))
+      .filter(Boolean);
+    const observedCandidates = this.collectComparableObservedValues(readbackValue, observedState);
+
+    if (interactionProtocol === 'choice_group' || readbackProtocol === 'structured_choice' || outcome.state === 'choice_selected') {
+      if (
+        observedState?.checked === true
+        || ['true', 'checked', 'selected', 'on', 'yes', '是'].includes(this.normalizeComparableValue(readbackValue))
+      ) {
+        return requestedCandidates.length === 0 || !this.looksExplicitlyNegativeRequest(requestedValue);
+      }
+      if (requestedCandidates.length === 0 || observedCandidates.length === 0) {
+        return false;
+      }
+      return requestedCandidates.every((candidate) =>
+        observedCandidates.some((observed) => this.valuesLooselyMatch(observed, candidate)),
+      );
+    }
+
+    if (requestedCandidates.length === 0 || observedCandidates.length === 0) {
+      return false;
+    }
+
+    const requireEveryRequested = requestedCandidates.length > 1;
+    if (requireEveryRequested) {
+      return requestedCandidates.every((candidate) =>
+        observedCandidates.some((observed) => this.valuesLooselyMatch(observed, candidate)),
+      );
+    }
+
+    return requestedCandidates.some((candidate) =>
+      observedCandidates.some((observed) => this.valuesLooselyMatch(observed, candidate)),
+    );
+  }
+
+  private collectComparableRequestedValues(value: unknown): string[] {
+    if (value === undefined || value === null) {
+      return [];
+    }
+    if (Array.isArray(value)) {
+      return value.flatMap((item) => this.collectComparableRequestedValues(item));
+    }
+    if (typeof value === 'object') {
+      const record = value as Record<string, any>;
+      return [record.label, record.value, record.name, record.filename, record.text]
+        .flatMap((item) => this.collectComparableRequestedValues(item));
+    }
+    return String(value)
+      .split(/[,\n，、;；]/g)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+
+  private collectComparableObservedValues(
+    readbackValue: string,
+    observedState?: BrowserObservedFieldState | null,
+  ): string[] {
+    const observedValues = Array.from(new Set([
+      readbackValue,
+      observedState?.value,
+      ...(Array.isArray(observedState?.values) ? observedState!.values : []),
+      ...(Array.isArray(observedState?.selectedTexts) ? observedState!.selectedTexts : []),
+      ...(Array.isArray(observedState?.selectedValues) ? observedState!.selectedValues : []),
+      ...(Array.isArray(observedState?.hiddenValues) ? observedState!.hiddenValues : []),
+      ...(observedState?.checked === true ? ['checked', 'true', 'selected', '是'] : []),
+      ...(observedState?.checked === false ? ['unchecked', 'false', '未选', '否'] : []),
+      ...(typeof observedState?.ariaChecked === 'string' ? [observedState.ariaChecked] : []),
+    ].flatMap((item) => this.collectComparableRequestedValues(item))));
+
+    return observedValues
+      .map((item) => this.normalizeComparableValue(item))
+      .filter(Boolean);
+  }
+
+  private inferInteractionProtocolFromOutcome(outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']>) {
+    const controlType = String(outcome.actualControlType || outcome.controlType || '').trim().toLowerCase();
+    const controlRole = String(outcome.actualControlRole || outcome.controlRole || '').trim().toLowerCase();
+    if (controlType.includes('file') || controlRole.includes('upload')) {
+      return 'file_attachment';
+    }
+    if (controlType.includes('picker') || controlRole.includes('picker')) {
+      return 'picker_dialog';
+    }
+    if (controlType.includes('date') || controlType.includes('time')) {
+      return 'date_with_format';
+    }
+    if (controlType.includes('select') || controlRole.includes('radio') || controlRole.includes('checkbox')) {
+      return 'choice_group';
+    }
+    if (controlType.includes('table') || controlRole.includes('subtable')) {
+      return 'table_cell';
+    }
+    if (outcome.state === 'system_derived') {
+      return 'system_derived';
+    }
+    if (outcome.state === 'readonly') {
+      return 'readonly';
+    }
+    return 'direct_input';
+  }
+
+  private inferReadbackProtocolFromOutcome(
+    outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']>,
+    observedState?: BrowserObservedFieldState | null,
+  ) {
+    const controlType = String(outcome.actualControlType || outcome.controlType || '').trim().toLowerCase();
+    const controlRole = String(outcome.actualControlRole || outcome.controlRole || '').trim().toLowerCase();
+    if (outcome.state === 'system_derived') {
+      return 'system_state';
+    }
+    if (outcome.state === 'readonly') {
+      return 'none';
+    }
+    if (controlType.includes('file') || controlRole.includes('upload')) {
+      return 'structured_value';
+    }
+    if (controlType.includes('picker') || controlRole.includes('picker')) {
+      return 'business_query';
+    }
+    if (controlType.includes('date') || controlType.includes('time')) {
+      return 'structured_value';
+    }
+    if (observedState?.checked !== undefined || controlRole.includes('radio') || controlRole.includes('checkbox')) {
+      return 'structured_choice';
+    }
+    return 'structured_value';
+  }
+
+  private normalizeComparableValue(value: unknown) {
+    return String(value ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  private compactComparableValue(value: unknown) {
+    return this.normalizeComparableValue(value)
+      .replace(/[\s\/\-_.:：,，;；()（）\[\]【】]+/g, '');
+  }
+
+  private looksExplicitlyNegativeRequest(value: unknown) {
+    const candidates = this.collectComparableRequestedValues(value)
+      .map((item) => this.normalizeComparableValue(item))
+      .filter(Boolean);
+    return candidates.length > 0
+      && candidates.every((candidate) =>
+        ['false', '0', 'off', 'no', '否', '未选', 'unchecked'].includes(candidate));
+  }
+
+  private resolveUploadedFilenames(
+    tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+    requestedValue: unknown,
+  ) {
+    const expected = this.expectedUploadFilenames(requestedValue);
+    const fieldKey = String(element?.fieldKey || '').trim();
+    const uploaded = (tab.uploads || [])
+      .filter((item) => !fieldKey || item.fieldKey === fieldKey)
+      .map((item) => String(item.filename || '').trim())
+      .filter(Boolean);
+    if (uploaded.length > 0) {
+      return Array.from(new Set(uploaded));
+    }
+    return expected;
+  }
+
+  private expectedUploadFilenames(value: unknown): string[] {
+    return this.collectComparableRequestedValues(value)
+      .map((item) => String(item || '').split(/[\/]/g).pop() || '')
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+
+  private valuesLooselyMatch(left: unknown, right: unknown) {
+    const normalizedLeft = this.compactComparableValue(left);
+    const normalizedRight = this.compactComparableValue(right);
+    return Boolean(normalizedLeft && normalizedRight)
+      && (normalizedLeft === normalizedRight || normalizedLeft.includes(normalizedRight) || normalizedRight.includes(normalizedLeft));
+  }
+
+  private attachFieldOutcomeContext(
+    outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']> | void,
+    step: PageStepDefinition,
+    element: BrowserSnapshotElement | undefined,
+  ): NonNullable<PageFlowExecutedStep['fieldOutcome']> | undefined {
+    if (!outcome) {
+      return undefined;
+    }
+
+    const protocolHints = this.resolveFieldOutcomeProtocols(step, outcome);
+
+    return {
+      ...outcome,
+      ...protocolHints,
+      requestFieldKey: step.fieldKey || undefined,
+      requestFieldSelector: step.selector || step.target?.value || undefined,
+      requestFieldLabel: step.target?.label || step.target?.value || step.description || undefined,
+      actualFieldKey: outcome.actualFieldKey || element?.fieldKey || undefined,
+      actualFieldLabel: outcome.actualFieldLabel || element?.label || element?.text || undefined,
+      actualFieldSelector: outcome.actualFieldSelector || element?.selector || undefined,
+      actualFieldId: outcome.actualFieldId || undefined,
+      actualFieldName: outcome.actualFieldName || undefined,
+    };
+  }
+
+  private resolveFieldOutcomeProtocols(
+    step: PageStepDefinition,
+    outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']>,
+  ) {
+    const interactionProtocol = this.readRuntimeString(step, 'interactionProtocol')
+      || outcome.interactionProtocol
+      || this.inferInteractionProtocolFromOutcome(outcome);
+    const readbackProtocol = this.readRuntimeString(step, 'readbackProtocol')
+      || outcome.readbackProtocol
+      || this.inferReadbackProtocolFromOutcome(outcome);
+
+    return {
+      interactionProtocol,
+      readbackProtocol,
+    };
+  }
+
+  private recordResolvedFieldOutcome(
+    tab: BrowserTabRecord,
+    outcome: NonNullable<PageFlowExecutedStep['fieldOutcome']>,
+  ) {
+    if (!tab.extractedValues || typeof tab.extractedValues !== 'object' || Array.isArray(tab.extractedValues)) {
+      tab.extractedValues = {};
+    }
+
+    const identities = Array.from(new Set([
+      outcome.requestFieldKey,
+      outcome.requestFieldLabel,
+      outcome.requestFieldSelector,
+      outcome.actualFieldKey,
+      outcome.actualFieldLabel,
+      outcome.actualFieldSelector,
+      outcome.actualFieldId,
+      outcome.actualFieldName,
+      outcome.fieldName,
+      outcome.fieldId,
+      outcome.fieldLabel,
+      outcome.fieldSelector,
+      outcome.selector,
+    ].map((value) => String(value || '').trim()).filter(Boolean)));
+    if (identities.length === 0) {
+      return;
+    }
+
+    const fieldOutcomes = (
+      tab.extractedValues.fieldOutcomes
+      && typeof tab.extractedValues.fieldOutcomes === 'object'
+      && !Array.isArray(tab.extractedValues.fieldOutcomes)
+    )
+      ? tab.extractedValues.fieldOutcomes as Record<string, any>
+      : {};
+    for (const identity of identities) {
+      fieldOutcomes[identity] = {
+        ...(fieldOutcomes[identity] && typeof fieldOutcomes[identity] === 'object' && !Array.isArray(fieldOutcomes[identity])
+          ? fieldOutcomes[identity]
+          : {}),
+        ...outcome,
+      };
+    }
+    tab.extractedValues.fieldOutcomes = fieldOutcomes;
+
+    if (['filled', 'choice_selected', 'upload_attached'].includes(String(outcome.state || '').trim())) {
+      const filledFields = (
+        tab.extractedValues.filledFields
+        && typeof tab.extractedValues.filledFields === 'object'
+        && !Array.isArray(tab.extractedValues.filledFields)
+      )
+        ? tab.extractedValues.filledFields as Record<string, any>
+        : {};
+      for (const identity of identities) {
+        filledFields[identity] = true;
+      }
+      tab.extractedValues.filledFields = filledFields;
+    }
   }
 
   private hasMeaningfulSelectionValue(value: any) {
@@ -410,6 +1216,16 @@ export class BrowserActionExecutor {
   private readRuntimeString(step: PageStepDefinition, key: string) {
     const runtime = (step.options as Record<string, any> | undefined)?.__runtime;
     return typeof runtime?.[key] === 'string' ? runtime[key] : undefined;
+  }
+
+  private readRuntimeStringArray(step: PageStepDefinition, key: string) {
+    const runtime = (step.options as Record<string, any> | undefined)?.__runtime;
+    if (!Array.isArray(runtime?.[key])) {
+      return [] as string[];
+    }
+    return runtime[key]
+      .map((value: unknown) => String(value || '').trim())
+      .filter(Boolean);
   }
 
   private buildEvaluateContext(

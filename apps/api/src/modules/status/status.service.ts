@@ -273,9 +273,7 @@ export class StatusService {
 
     if (submission.events) {
       for (const event of submission.events) {
-        const description = event.eventType === 'draft_saved'
-          ? '事件: 已保存到 OA 待发箱'
-          : `事件: ${event.eventType}`;
+        const description = this.describeSubmissionEvent(event.eventType);
         timeline.push({
           timestamp: event.eventTime,
           status: event.status,
@@ -289,6 +287,26 @@ export class StatusService {
 
     return timeline;
   }
+
+  private describeSubmissionEvent(eventType: string) {
+    switch (String(eventType || '').trim().toLowerCase()) {
+      case 'draft_saved':
+        return '事件: 已保存到 OA 待发箱并确认可见';
+      case 'draft_unconfirmed':
+        return '事件: 已触发保存待发，待人工确认';
+      case 'submitted_unconfirmed':
+        return '事件: 已触发提交，待人工确认';
+      case 'confirming':
+        return '事件: 业务确认中';
+      case 'accepted':
+        return '事件: 已受理，待业务确认';
+      case 'submitted':
+        return '事件: 已确认进入审批流';
+      default:
+        return `事件: ${eventType}`;
+    }
+  }
+
   private async createSubmissionEvent(input: {
     data: Prisma.SubmissionEventUncheckedCreateInput;
   }) {

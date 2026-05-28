@@ -112,6 +112,244 @@ describe('BrowserTaskRuntime', () => {
     ]);
   });
 
+  it('does not structurally align an input step to a same-scope control without a semantic anchor', () => {
+    const runtime = new BrowserTaskRuntime();
+    const step = {
+      type: 'input',
+      fieldKey: 'field_2',
+      description: '输入 开始日期',
+      target: {
+        kind: 'text',
+        value: '开始日期',
+        label: '开始日期',
+      },
+    } as any;
+    const snapshot = {
+      snapshotId: 'snapshot-scope',
+      title: '请假申请',
+      url: 'https://example.com/form',
+      generatedAt: new Date().toISOString(),
+      dialogs: [],
+      tables: [],
+      importantTexts: [],
+      structuredText: '请假申请表单',
+      forms: [],
+      regions: [
+        {
+          id: 'frame-1',
+          name: 'Frame 1',
+          role: 'main',
+          summary: 'main frame',
+          elementRefs: ['e1', 'e2'],
+        },
+      ],
+      interactiveElements: [
+        {
+          ref: 'e1',
+          role: 'input',
+          selector: '#field0001',
+          fieldKey: 'field0001',
+          label: '申请时间',
+          regionId: 'frame-1',
+          targetHints: [],
+        },
+        {
+          ref: 'e2',
+          role: 'input',
+          selector: '#field0005',
+          fieldKey: 'field0005',
+          label: '请假开始时间',
+          regionId: 'frame-1',
+          targetHints: [],
+        },
+      ],
+    } as any;
+    const request = {
+      flow: buildFlow({
+        processCode: 'flow_leave',
+        fields: [
+          { key: 'field_2', label: '开始日期', type: 'text' },
+        ],
+      }),
+      payload: {
+        formData: {
+          field_2: '2026-04-20',
+        },
+      },
+    } as any;
+
+    const repaired = (runtime as any).alignStepWithObservedScope(
+      step,
+      { regionId: 'frame-1' },
+      snapshot,
+      request,
+    );
+
+    expect(repaired).toBeNull();
+  });
+
+  it('preserves original field semantics when aligning to an observed element ref', () => {
+    const runtime = new BrowserTaskRuntime();
+    const step = {
+      type: 'select',
+      fieldKey: 'field_choice',
+      description: '选择 材料类型',
+      target: {
+        kind: 'text',
+        value: '材料类型',
+        label: '材料类型',
+      },
+    } as any;
+    const snapshot = {
+      snapshotId: 'snapshot-choice',
+      title: '材料申请',
+      url: 'https://example.com/form',
+      generatedAt: new Date().toISOString(),
+      dialogs: [],
+      tables: [],
+      importantTexts: [],
+      structuredText: '材料申请表单',
+      forms: [],
+      regions: [
+        {
+          id: 'frame-1',
+          name: 'Frame 1',
+          role: 'main',
+          summary: 'main frame',
+          elementRefs: ['e1'],
+        },
+      ],
+      interactiveElements: [
+        {
+          ref: 'e1',
+          role: 'select',
+          selector: '#field-choice',
+          fieldKey: 'field_real_choice',
+          label: '材料类型（请选择材料类型）',
+          regionId: 'frame-1',
+          targetHints: [],
+        },
+      ],
+    } as any;
+    const request = {
+      flow: buildFlow({
+        processCode: 'flow_material',
+        fields: [
+          { key: 'field_choice', label: '材料类型', type: 'select' },
+        ],
+      }),
+      payload: {
+        formData: {
+          field_choice: '证明材料',
+        },
+      },
+    } as any;
+
+    const repaired = (runtime as any).alignStepWithObservedScope(
+      step,
+      { regionId: 'frame-1' },
+      snapshot,
+      request,
+    );
+
+    expect(repaired).toEqual(expect.objectContaining({
+      selector: undefined,
+      target: expect.objectContaining({
+        kind: 'element_ref',
+        value: 'e1',
+        label: '材料类型',
+      }),
+      options: expect.objectContaining({
+        __runtime: expect.objectContaining({
+          repairedElementRef: 'e1',
+          repairedElementSelector: '#field-choice',
+          repairedElementLabel: '材料类型（请选择材料类型）',
+        }),
+      }),
+    }));
+  });
+
+  it('fails a browser step on its own deadline instead of waiting for the whole probe', async () => {
+    jest.useFakeTimers();
+    const runtime = new BrowserTaskRuntime();
+    const captureSnapshot = jest.spyOn(runtime as any, 'captureSnapshot').mockResolvedValue({
+      snapshotId: 'snapshot-start',
+      title: 'Start',
+      url: 'about:blank',
+      generatedAt: new Date().toISOString(),
+      regions: [],
+      tables: [],
+      dialogs: [],
+      importantTexts: [],
+      structuredText: 'Start',
+      forms: [],
+      interactiveElements: [],
+    });
+    const adapter = {
+      provider: 'stub',
+      initialize: jest.fn().mockResolvedValue(undefined),
+      dispose: jest.fn().mockResolvedValue(undefined),
+      navigate: jest.fn().mockReturnValue(new Promise(() => undefined)),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+      click: jest.fn().mockResolvedValue(undefined),
+      input: jest.fn().mockResolvedValue(undefined),
+      select: jest.fn().mockResolvedValue(undefined),
+      upload: jest.fn().mockResolvedValue(undefined),
+      extract: jest.fn().mockResolvedValue(''),
+      download: jest.fn().mockResolvedValue(undefined),
+      screenshot: jest.fn().mockResolvedValue(undefined),
+    };
+    (runtime as any).engineFactory.create = jest.fn().mockReturnValue({
+      adapter,
+      warnings: [],
+    });
+
+    const runPromise = runtime.run({
+      action: 'submit',
+      flow: buildFlow({
+        actions: {
+          submit: {
+            steps: [
+              {
+                type: 'goto',
+                value: 'https://example.com/form',
+                timeoutMs: 1000,
+                description: 'Open page',
+              },
+            ],
+          },
+        },
+      }),
+      runtime: {
+        executorMode: 'browser',
+        browserProvider: 'stub',
+        timeoutMs: 60000,
+      },
+      payload: {
+        formData: {},
+      },
+      ticket: {
+        jumpUrl: 'https://example.com/form',
+      },
+    });
+
+    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(1000);
+    const result = await runPromise;
+
+    expect(result.success).toBe(false);
+    expect(result.errorMessage).toContain('Browser step timed out after 1000ms');
+    expect(result.executedSteps).toEqual([
+      expect.objectContaining({
+        type: 'goto',
+        status: 'failed',
+      }),
+    ]);
+    expect(adapter.dispose).toHaveBeenCalledTimes(1);
+    expect(captureSnapshot).toHaveBeenCalledTimes(1);
+    jest.useRealTimers();
+  });
+
   it('skips a failed text navigation click when the target form is already visible', async () => {
     const runtime = new BrowserTaskRuntime();
     const captureSnapshot = jest.spyOn(runtime as any, 'captureSnapshot');
@@ -601,6 +839,40 @@ describe('BrowserTaskRuntime', () => {
         snapshotId: 'snapshot-synthetic-repair',
       },
     }));
+    (runtime as any).stepRepairEngine.repair = jest.fn().mockImplementation((input: any) => {
+      if (input?.reason === 'pre_execution_scope_alignment') {
+        return Promise.resolve({
+          canRepair: false,
+          repairKind: 'none',
+          source: 'heuristic',
+          confidence: 0.2,
+          reasoning: ['skip scope alignment repair in this test'],
+          llmSucceeded: false,
+        });
+      }
+
+      return Promise.resolve({
+        canRepair: true,
+        repairedStep: {
+          type: 'input',
+          selector: '[name="start_time"]',
+          fieldKey: 'field_1',
+          description: '输入开始日期',
+          target: {
+            kind: 'element_ref',
+            value: 'e1',
+            label: '开始日期',
+          },
+        },
+        matchedElementRef: 'e1',
+        matchedSelector: '[name="start_time"]',
+        repairKind: 'rebind_element',
+        source: 'llm',
+        confidence: 0.92,
+        reasoning: ['test-provided repair result'],
+        llmSucceeded: true,
+      });
+    });
 
     const result = await runtime.run({
       action: 'submit',
@@ -991,6 +1263,369 @@ describe('BrowserTaskRuntime', () => {
         stepIndex: 1,
         reason: expect.stringContaining('step_repair_round_2'),
         recovered: true,
+      }),
+    ]));
+  });
+
+  it('does not repeat the same failed field protocol repair attempt', async () => {
+    const runtime = new BrowserTaskRuntime();
+    const captureSnapshot = jest.spyOn(runtime as any, 'captureSnapshot');
+    const startSnapshot = {
+      snapshotId: 'snapshot-field-ledger-start',
+      title: 'Start',
+      url: 'http://127.0.0.1:8000/start',
+      generatedAt: new Date().toISOString(),
+      regions: [],
+      tables: [],
+      dialogs: [],
+      importantTexts: ['Start'],
+      structuredText: 'Start',
+      forms: [],
+      interactiveElements: [],
+    };
+    const formSnapshot = {
+      snapshotId: 'snapshot-field-ledger-form',
+      title: 'Form',
+      url: 'http://127.0.0.1:8000/form',
+      generatedAt: new Date().toISOString(),
+      regions: [],
+      tables: [],
+      dialogs: [],
+      importantTexts: ['Form'],
+      structuredText: 'Form',
+      forms: [],
+      interactiveElements: [
+        { ref: 'e1', role: 'input', selector: '#date-field', fieldKey: 'field_date', label: '日期字段' },
+      ],
+    };
+    captureSnapshot
+      .mockResolvedValueOnce(startSnapshot)
+      .mockResolvedValueOnce(formSnapshot)
+      .mockResolvedValueOnce(formSnapshot)
+      .mockResolvedValue(formSnapshot);
+
+    const tab = {
+      tabId: 'tab-field-ledger',
+      action: 'submit',
+      url: 'about:blank',
+      title: 'start',
+      history: [],
+      pageVersion: 0,
+      payload: {
+        formData: {
+          field_date: '2026-04-20',
+        },
+      },
+      extractedValues: {},
+      artifacts: {},
+      uploads: [],
+      flow: buildFlow({
+        processCode: 'generic_process',
+        processName: '通用流程',
+        fields: [
+          { key: 'field_date', label: '日期字段', type: 'date', required: true },
+        ],
+        actions: {
+          submit: {
+            steps: [
+              {
+                type: 'goto',
+                target: { kind: 'url', value: 'http://127.0.0.1:8000/form' },
+                description: '打开表单',
+              },
+              {
+                type: 'input',
+                selector: '#legacy-date',
+                fieldKey: 'field_date',
+                description: '填写日期字段',
+              },
+            ],
+          },
+        },
+      }),
+      runtime: {
+        executorMode: 'browser',
+        browserProvider: 'stub',
+        headless: true,
+        maxRetries: 2,
+      },
+      ticket: {
+        jumpUrl: 'http://127.0.0.1:8000/form',
+      },
+    } as any;
+    const session = {
+      sessionId: 'session-field-ledger',
+      provider: 'stub',
+      requestedProvider: 'stub',
+      warnings: [],
+      headless: true,
+    } as any;
+    const adapter = {
+      provider: 'stub',
+      initialize: jest.fn().mockResolvedValue(undefined),
+      dispose: jest.fn().mockResolvedValue(undefined),
+      navigate: jest.fn().mockResolvedValue(undefined),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+      input: jest.fn().mockImplementation((_session, _tab, element) => {
+        if (element?.selector === '#legacy-date') {
+          throw new Error('legacy field missing');
+        }
+        if (element?.selector === '#date-field') {
+          throw new Error('protocol failed');
+        }
+        return Promise.resolve();
+      }),
+      select: jest.fn().mockResolvedValue(undefined),
+      upload: jest.fn().mockResolvedValue(undefined),
+      extract: jest.fn().mockResolvedValue(''),
+      download: jest.fn().mockResolvedValue(undefined),
+      screenshot: jest.fn().mockResolvedValue(undefined),
+      click: jest.fn().mockResolvedValue(undefined),
+    };
+
+    (runtime as any).sessionManager.createSession = jest.fn().mockReturnValue(session);
+    (runtime as any).sessionManager.getActiveTab = jest.fn().mockReturnValue(tab);
+    (runtime as any).engineFactory.create = jest.fn().mockReturnValue({
+      adapter,
+      warnings: [],
+    });
+    (runtime as any).recoveryManager.attemptRecovery = jest.fn().mockImplementation(() => ({
+      attempt: {
+        stepIndex: 1,
+        reason: 'field failed',
+        recovered: false,
+        snapshotId: 'snapshot-field-ledger-synthetic',
+      },
+      snapshot: {
+        ...formSnapshot,
+        snapshotId: 'snapshot-field-ledger-synthetic',
+      },
+    }));
+    (runtime as any).stepRepairEngine.repair = jest.fn()
+      .mockResolvedValueOnce({
+        canRepair: true,
+        repairedStep: {
+          type: 'input',
+          selector: '#date-field',
+          fieldKey: 'field_date',
+          target: {
+            kind: 'element_ref',
+            value: 'e1',
+            label: '日期字段',
+          },
+          description: '填写日期字段',
+        },
+        reasoning: ['first date protocol attempt'],
+        confidence: 0.8,
+      })
+      .mockResolvedValueOnce({
+        canRepair: true,
+        repairedStep: {
+          type: 'input',
+          selector: '#date-field',
+          fieldKey: 'field_date',
+          target: {
+            kind: 'element_ref',
+            value: 'e1',
+            label: '日期字段',
+          },
+          description: '填写日期字段',
+        },
+        reasoning: ['repeat same attempt should be rejected'],
+        confidence: 0.8,
+      });
+
+    const result = await runtime.run({
+      action: 'submit',
+      flow: tab.flow,
+      runtime: tab.runtime,
+      payload: tab.payload,
+      ticket: tab.ticket,
+    });
+
+    expect(result.success).toBe(false);
+    expect((runtime as any).stepRepairEngine.repair).toHaveBeenCalledTimes(2);
+    expect(adapter.input).toHaveBeenCalledTimes(2);
+    expect(result.recoveryAttempts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        stepIndex: 1,
+        reason: expect.stringContaining('step_repair_round_1'),
+        recovered: false,
+      }),
+    ]));
+    expect(result.fieldProbeAttempts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        fieldKey: 'field_date',
+        selector: '#date-field',
+        controlFamily: 'date_family',
+        protocol: 'date_input',
+        success: false,
+      }),
+    ]));
+  });
+
+  it('skips repair planning entirely when the remaining runtime budget is already exhausted', async () => {
+    const runtime = new BrowserTaskRuntime();
+    const captureSnapshot = jest.spyOn(runtime as any, 'captureSnapshot');
+    const initialSnapshot = {
+      snapshotId: 'snapshot-budget-start',
+      title: 'Apply Center',
+      url: 'http://127.0.0.1:8000/apply',
+      generatedAt: new Date().toISOString(),
+      regions: [],
+      tables: [],
+      dialogs: [],
+      importantTexts: ['Apply Center'],
+      structuredText: 'Apply Center',
+      forms: [],
+      interactiveElements: [],
+    };
+    const recoverySnapshot = {
+      snapshotId: 'snapshot-budget-recovery',
+      title: 'Apply Form',
+      url: 'http://127.0.0.1:8000/form',
+      generatedAt: new Date().toISOString(),
+      regions: [],
+      tables: [],
+      dialogs: [],
+      importantTexts: ['Apply Form', 'Submit'],
+      structuredText: 'Apply Form',
+      forms: [],
+      interactiveElements: [
+        { ref: 'e1', role: 'button', selector: '#candidate-1', text: 'First Candidate', label: 'First Candidate' },
+      ],
+    };
+    captureSnapshot
+      .mockResolvedValueOnce(initialSnapshot)
+      .mockResolvedValueOnce(recoverySnapshot)
+      .mockResolvedValue(recoverySnapshot);
+
+    const tab = {
+      tabId: 'tab-budget',
+      action: 'submit',
+      url: 'about:blank',
+      title: 'start',
+      history: [],
+      pageVersion: 0,
+      payload: {
+        formData: {},
+      },
+      extractedValues: {},
+      artifacts: {},
+      uploads: [],
+      flow: buildFlow({
+        processCode: 'generic_submit',
+        processName: 'Generic Submit',
+        fields: [],
+        actions: {
+          submit: {
+            steps: [
+              {
+                type: 'goto',
+                target: { kind: 'url', value: 'http://127.0.0.1:8000/form' },
+                description: 'Open form',
+              },
+              {
+                type: 'click',
+                selector: '#submit',
+                description: 'Click submit',
+              },
+            ],
+          },
+        },
+      }),
+      runtime: {
+        executorMode: 'browser',
+        browserProvider: 'stub',
+        headless: true,
+        timeoutMs: 1000,
+        maxRetries: 2,
+      },
+      ticket: {
+        jumpUrl: 'http://127.0.0.1:8000/form',
+      },
+    } as any;
+    const session = {
+      sessionId: 'session-budget',
+      provider: 'stub',
+      requestedProvider: 'stub',
+      warnings: [],
+      headless: true,
+    } as any;
+    const adapter = {
+      provider: 'stub',
+      initialize: jest.fn().mockResolvedValue(undefined),
+      dispose: jest.fn().mockResolvedValue(undefined),
+      navigate: jest.fn().mockResolvedValue(undefined),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+      input: jest.fn().mockResolvedValue(undefined),
+      select: jest.fn().mockResolvedValue(undefined),
+      upload: jest.fn().mockResolvedValue(undefined),
+      extract: jest.fn().mockResolvedValue(''),
+      download: jest.fn().mockResolvedValue(undefined),
+      screenshot: jest.fn().mockResolvedValue(undefined),
+      click: jest.fn().mockImplementation((_session, _tab, element) => {
+        if (element?.selector === '#submit') {
+          throw new Error('original submit missing');
+        }
+        return Promise.resolve();
+      }),
+    };
+
+    (runtime as any).sessionManager.createSession = jest.fn().mockReturnValue(session);
+    (runtime as any).sessionManager.getActiveTab = jest.fn().mockReturnValue(tab);
+    (runtime as any).engineFactory.create = jest.fn().mockReturnValue({
+      adapter,
+      warnings: [],
+    });
+    (runtime as any).recoveryManager.attemptRecovery = jest.fn().mockImplementation(() => ({
+      attempt: {
+        stepIndex: 1,
+        reason: 'original submit missing',
+        recovered: false,
+        snapshotId: 'snapshot-budget-synthetic',
+      },
+      snapshot: {
+        ...recoverySnapshot,
+        snapshotId: 'snapshot-budget-synthetic',
+      },
+    }));
+    (runtime as any).stepRepairEngine.repair = jest.fn().mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return {
+        canRepair: true,
+        repairedStep: {
+          type: 'click',
+          selector: '#candidate-1',
+          description: 'Click submit repaired candidate 1',
+        },
+        reasoning: ['first candidate'],
+        confidence: 0.78,
+      };
+    });
+
+    const dateNowSpy = jest.spyOn(Date, 'now')
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(0)
+      .mockReturnValue(950);
+
+    const result = await runtime.run({
+      action: 'submit',
+      flow: tab.flow,
+      runtime: tab.runtime,
+      payload: tab.payload,
+      ticket: tab.ticket,
+    });
+
+    dateNowSpy.mockRestore();
+
+    expect(result.success).toBe(false);
+    expect((runtime as any).stepRepairEngine.repair).not.toHaveBeenCalled();
+    expect(result.executedSteps).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        status: 'failed',
       }),
     ]));
   });
@@ -1390,28 +2025,51 @@ describe('BrowserTaskRuntime', () => {
         snapshotId: 'snapshot-scope-synthetic',
       },
     }));
-    (runtime as any).stepRepairEngine.repair = jest.fn().mockResolvedValue({
-      canRepair: true,
-      repairedStep: {
-        type: 'input',
-        selector: '[name=\"start_time\"]',
-        fieldKey: 'field_1',
-        stabilityKey: 'leave_start_time',
-        target: {
-          kind: 'element_ref',
-          value: 'e1',
-          label: '开始日期',
-        },
-        options: {
-          __runtime: {
-            repairedElementRole: 'input',
+    (runtime as any).stepRepairEngine.repair = jest.fn()
+      .mockResolvedValueOnce({
+        canRepair: true,
+        repairedStep: {
+          type: 'input',
+          selector: '[name=\"start_time\"]',
+          fieldKey: 'field_1',
+          stabilityKey: 'leave_start_time',
+          target: {
+            kind: 'element_ref',
+            value: 'e1',
+            label: '开始日期',
           },
+          options: {
+            __runtime: {
+              repairedElementRole: 'input',
+            },
+          },
+          description: '填写开始日期',
         },
-        description: '填写开始日期',
-      },
-      reasoning: ['repair start date field'],
-      confidence: 0.85,
-    });
+        reasoning: ['repair start date field'],
+        confidence: 0.85,
+      })
+      .mockResolvedValueOnce({
+        canRepair: true,
+        repairedStep: {
+          type: 'input',
+          selector: '[name=\"end_time\"]',
+          fieldKey: 'field_2',
+          stabilityKey: 'leave_end_time',
+          target: {
+            kind: 'element_ref',
+            value: 'e2',
+            label: '结束日期',
+          },
+          options: {
+            __runtime: {
+              repairedElementRole: 'input',
+            },
+          },
+          description: '填写结束日期',
+        },
+        reasoning: ['repair end date field'],
+        confidence: 0.83,
+      });
 
     const result = await runtime.run({
       action: 'submit',
@@ -1422,10 +2080,10 @@ describe('BrowserTaskRuntime', () => {
     });
 
     expect(result.success).toBe(true);
-    expect((runtime as any).stepRepairEngine.repair).toHaveBeenCalledTimes(1);
-    expect(adapter.input).toHaveBeenCalledTimes(3);
+    expect((runtime as any).stepRepairEngine.repair).toHaveBeenCalledTimes(2);
+    expect(adapter.input).toHaveBeenCalledTimes(4);
     expect(adapter.input).toHaveBeenNthCalledWith(
-      3,
+      4,
       expect.anything(),
       expect.anything(),
       expect.objectContaining({
@@ -1443,7 +2101,7 @@ describe('BrowserTaskRuntime', () => {
       }),
       expect.objectContaining({
         type: 'input',
-        status: 'executed',
+        status: 'recovered',
         selector: '[name=\"end_time\"]',
         fieldKey: 'field_2',
       }),
@@ -1654,29 +2312,53 @@ describe('BrowserTaskRuntime', () => {
         snapshotId: 'snapshot-frame-synthetic',
       },
     }));
-    (runtime as any).stepRepairEngine.repair = jest.fn().mockResolvedValue({
-      canRepair: true,
-      repairedStep: {
-        type: 'input',
-        selector: '[name=\"start_time_frame\"]',
-        fieldKey: 'field_1',
-        stabilityKey: 'leave_start_time',
-        target: {
-          kind: 'element_ref',
-          value: 'e2',
-          label: '开始日期',
-        },
-        options: {
-          __runtime: {
-            repairedElementRole: 'input',
-            preferredFrameUrl: childFrameUrl,
+    (runtime as any).stepRepairEngine.repair = jest.fn()
+      .mockResolvedValueOnce({
+        canRepair: true,
+        repairedStep: {
+          type: 'input',
+          selector: '[name=\"start_time_frame\"]',
+          fieldKey: 'field_1',
+          stabilityKey: 'leave_start_time',
+          target: {
+            kind: 'element_ref',
+            value: 'e2',
+            label: '开始日期',
           },
+          options: {
+            __runtime: {
+              repairedElementRole: 'input',
+              preferredFrameUrl: childFrameUrl,
+            },
+          },
+          description: '填写开始日期',
         },
-        description: '填写开始日期',
-      },
-      reasoning: ['repair start date field inside frame'],
-      confidence: 0.9,
-    });
+        reasoning: ['repair start date field inside frame'],
+        confidence: 0.9,
+      })
+      .mockResolvedValueOnce({
+        canRepair: true,
+        repairedStep: {
+          type: 'input',
+          selector: '[name=\"end_time_frame\"]',
+          fieldKey: 'field_2',
+          stabilityKey: 'leave_end_time',
+          target: {
+            kind: 'element_ref',
+            value: 'e4',
+            label: '结束日期',
+          },
+          options: {
+            __runtime: {
+              repairedElementRole: 'input',
+              preferredFrameUrl: childFrameUrl,
+            },
+          },
+          description: '填写结束日期',
+        },
+        reasoning: ['repair end date field inside frame'],
+        confidence: 0.88,
+      });
 
     const result = await runtime.run({
       action: 'submit',
@@ -1697,7 +2379,7 @@ describe('BrowserTaskRuntime', () => {
       '2026-04-21',
     );
     expect(adapter.input).toHaveBeenNthCalledWith(
-      3,
+      4,
       expect.anything(),
       expect.anything(),
       expect.objectContaining({
@@ -1726,7 +2408,7 @@ describe('BrowserTaskRuntime', () => {
       }),
       expect.objectContaining({
         type: 'input',
-        status: 'executed',
+        status: 'recovered',
         selector: '[name=\"end_time_frame\"]',
         fieldKey: 'field_2',
       }),
@@ -1857,6 +2539,7 @@ describe('BrowserTaskRuntime', () => {
       title: 'start',
       history: [],
       pageVersion: 0,
+      formValues: {},
       payload: {
         formData: {
           comment: '请尽快处理',
@@ -1963,7 +2646,7 @@ describe('BrowserTaskRuntime', () => {
       expect.objectContaining({ type: 'click', status: 'executed' }),
       expect.objectContaining({
         type: 'input',
-        status: 'executed',
+        status: 'recovered',
         selector: '[name=\"comment_dialog\"]',
         fieldKey: 'comment',
       }),

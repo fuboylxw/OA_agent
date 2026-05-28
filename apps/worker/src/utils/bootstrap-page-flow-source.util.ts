@@ -41,7 +41,10 @@ export function scoreBootstrapPageFlowSourceCandidate(
     const hasQuery = isDirectLink
       ? input.hasDirectLinkStatusCapability(definition)
       : Boolean(nonDirectLinkDefinition.actions?.queryStatus?.steps?.length);
-    return score + (hasSubmit ? 100 : 0) + (hasQuery ? 10 : 0);
+    const directLinkMaturityBonus = isDirectLink
+      ? scoreDirectLinkRuntimeMaturity(definition)
+      : 0;
+    return score + (hasSubmit ? 100 : 0) + (hasQuery ? 10 : 0) + directLinkMaturityBonus;
   }, 0);
 
   const normalizedSourceType = String(source.sourceType || '').trim();
@@ -54,6 +57,17 @@ export function scoreBootstrapPageFlowSourceCandidate(
         : 0;
 
   return capabilityScore * 10 + sourcePriority;
+}
+
+function scoreDirectLinkRuntimeMaturity(definition: PageFlowDefinition) {
+  const runtime = toRecord(definition.runtime);
+  const submitUrl = String(toRecord(runtime.networkSubmit).url || '').trim();
+  const statusUrl = String(toRecord(runtime.networkStatus).url || '').trim();
+  return (isExplicitRuntimeUrl(submitUrl) ? 15 : 0) + (isExplicitRuntimeUrl(statusUrl) ? 5 : 0);
+}
+
+function isExplicitRuntimeUrl(value: string) {
+  return Boolean(value && !value.includes('{{'));
 }
 
 export function normalizeDefinitionsForBootstrapSourceContext(input: {

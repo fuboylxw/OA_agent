@@ -887,6 +887,7 @@ function buildTextGuideFlowFromStepLines(input: {
     fieldDefinitions: input.fieldDefinitions,
     testData: input.testData,
   });
+  const allowStepFieldInference = !hasDeclaredGuideFieldDefinitions(input.fieldDefinitions);
 
   if (entryUrl) {
     steps.push({
@@ -897,29 +898,35 @@ function buildTextGuideFlowFromStepLines(input: {
   }
 
   for (const line of lines) {
-    const urlMatch = line.match(/https?:\/\/\S+/i);
+    const conditionalInstruction = unwrapGuideConditionalInstruction(line);
+    if (conditionalInstruction === '') {
+      continue;
+    }
+    const executableLine = conditionalInstruction || line;
+
+    const urlMatch = executableLine.match(/https?:\/\/\S+/i);
     if (urlMatch) {
       steps.push({
         type: 'goto',
         value: urlMatch[0],
-        description: line,
+        description: executableLine,
       });
       continue;
     }
 
-    const waitMatch = line.match(/^(?:等待|停留)\s*(\d+)\s*(秒|毫秒|ms)?$/u);
+    const waitMatch = executableLine.match(/^(?:等待|停留)\s*(\d+)\s*(秒|毫秒|ms)?$/u);
     if (waitMatch) {
       const amount = Number(waitMatch[1]);
       const unit = (waitMatch[2] || '秒').toLowerCase();
       steps.push({
         type: 'wait',
         timeoutMs: unit === '毫秒' || unit === 'ms' ? amount : amount * 1000,
-        description: line,
+        description: executableLine,
       });
       continue;
     }
 
-    const inputMatch = parseGuideInstruction(line, ['输入', '填写', '填入', '录入']);
+    const inputMatch = parseGuideInstruction(executableLine, ['输入', '填写', '填入', '录入']);
     if (inputMatch) {
       const authKind = detectAuthCredentialFieldKind({ label: inputMatch.label })
         || (/^(用户名|用户账号|登录账号|登录用户名|登录工号|username|login name|login id)$/i.test(inputMatch.label)
@@ -927,12 +934,13 @@ function buildTextGuideFlowFromStepLines(input: {
           : null);
       const fieldKey = authKind
         ? undefined
-        : ensureGuideField(
+        : resolveGuideStepFieldKey({
             fields,
             fieldKeyByLabel,
-            inputMatch.label,
-            normalizeGuideFieldTypeValue(inputMatch.type) || 'text',
-          );
+            label: inputMatch.label,
+            type: normalizeGuideFieldTypeValue(inputMatch.type) || 'text',
+            allowCreate: allowStepFieldInference,
+          });
       const field = fieldKey ? fields.find((item) => item.key === fieldKey) : null;
       mergeGuideFieldInstructionMetadata(field || undefined, inputMatch);
       if (field) {
@@ -941,6 +949,9 @@ function buildTextGuideFlowFromStepLines(input: {
           ...toRecord((field as Record<string, any>).semantic),
           sourceScope: (toRecord((field as Record<string, any>).semantic).sourceScope || 'step_inferred'),
         };
+      }
+      if (!authKind && !fieldKey && !allowStepFieldInference) {
+        continue;
       }
       steps.push({
         type: 'input',
@@ -951,12 +962,12 @@ function buildTextGuideFlowFromStepLines(input: {
           value: inputMatch.label,
           label: inputMatch.label,
         },
-        description: line,
+        description: executableLine,
       });
       continue;
     }
 
-    const selectMatch = parseGuideInstruction(line, ['选择', '选中', '勾选', '勾上', '打勾', '打钩']);
+    const selectMatch = parseGuideInstruction(executableLine, ['选择', '选中', '勾选', '勾上', '打勾', '打钩']);
     if (selectMatch) {
       const selectFieldType = normalizeGuideFieldTypeValue(selectMatch.type)
         || resolveGuideImplicitFieldType({
@@ -964,7 +975,13 @@ function buildTextGuideFlowFromStepLines(input: {
           multiple: selectMatch.multiple,
         })
         || 'select';
-      const fieldKey = ensureGuideField(fields, fieldKeyByLabel, selectMatch.label, selectFieldType);
+      const fieldKey = resolveGuideStepFieldKey({
+        fields,
+        fieldKeyByLabel,
+        label: selectMatch.label,
+        type: selectFieldType,
+        allowCreate: allowStepFieldInference,
+      });
       const field = fields.find((item) => item.key === fieldKey);
       mergeGuideFieldInstructionMetadata(field || undefined, {
         ...selectMatch,
@@ -977,6 +994,9 @@ function buildTextGuideFlowFromStepLines(input: {
           sourceScope: (toRecord((field as Record<string, any>).semantic).sourceScope || 'step_inferred'),
         };
       }
+      if (!fieldKey && !allowStepFieldInference) {
+        continue;
+      }
       steps.push({
         type: 'select',
         fieldKey,
@@ -986,19 +1006,20 @@ function buildTextGuideFlowFromStepLines(input: {
           value: selectMatch.label,
           label: selectMatch.label,
         },
-        description: line,
+        description: executableLine,
       });
       continue;
     }
 
-    const uploadMatch = parseGuideInstruction(line, ['上传', '附加', '添加附件']);
+    const uploadMatch = parseGuideInstruction(executableLine, ['上传', '附加', '添加附件']);
     if (uploadMatch) {
-      const fieldKey = ensureGuideField(
+      const fieldKey = resolveGuideStepFieldKey({
         fields,
         fieldKeyByLabel,
-        uploadMatch.label,
-        normalizeGuideFieldTypeValue(uploadMatch.type) || 'file',
-      );
+        label: uploadMatch.label,
+        type: normalizeGuideFieldTypeValue(uploadMatch.type) || 'file',
+        allowCreate: allowStepFieldInference,
+      });
       const field = fields.find((item) => item.key === fieldKey);
       mergeGuideFieldInstructionMetadata(field || undefined, {
         ...uploadMatch,
@@ -1011,6 +1032,9 @@ function buildTextGuideFlowFromStepLines(input: {
           sourceScope: (toRecord((field as Record<string, any>).semantic).sourceScope || 'step_inferred'),
         };
       }
+      if (!fieldKey && !allowStepFieldInference) {
+        continue;
+      }
       steps.push({
         type: 'upload',
         fieldKey,
@@ -1019,18 +1043,18 @@ function buildTextGuideFlowFromStepLines(input: {
           value: uploadMatch.label,
           label: uploadMatch.label,
         },
-        description: line,
+        description: executableLine,
       });
       continue;
     }
 
-    const successMatch = line.match(/^(?:看到|出现|显示)\s+["“]?(.+?)["”]?(?:\s*(?:就|即|则)?(?:结束|成功|完成))?$/u);
+    const successMatch = executableLine.match(/^(?:看到|出现|显示)\s+["“]?(.+?)["”]?(?:\s*(?:就|即|则)?(?:结束|成功|完成))?$/u);
     if (successMatch) {
       successText = successMatch[1]?.trim() || successText;
       continue;
     }
 
-    const clickTarget = parseGuideClickInstruction(line);
+    const clickTarget = parseGuideClickInstruction(executableLine);
     if (clickTarget) {
       steps.push({
         type: 'click',
@@ -1039,12 +1063,12 @@ function buildTextGuideFlowFromStepLines(input: {
           value: clickTarget,
           label: clickTarget,
         },
-        description: line,
+        description: executableLine,
       });
       continue;
     }
 
-    const label = normalizeGuideLabel(line);
+    const label = normalizeGuideLabel(executableLine);
     steps.push({
       type: 'click',
       target: {
@@ -1052,7 +1076,7 @@ function buildTextGuideFlowFromStepLines(input: {
         value: label,
         label,
       },
-      description: line,
+      description: executableLine,
     });
   }
 
@@ -1565,6 +1589,9 @@ function parseGuideFieldDefinitionLine(line: string, forcedType?: string) {
     if (!label) {
       return null;
     }
+    if (isGuideMetadataOnlyFieldLabel(label)) {
+      return null;
+    }
 
     const type = forcedType || pipeSegments
       .map((segment) => normalizeGuideFieldTypeValue(segment))
@@ -1598,6 +1625,9 @@ function parseGuideFieldDefinitionLine(line: string, forcedType?: string) {
   const assignmentMatch = normalizedLine.match(/^(.+?)(?:\s*[:：]\s*)(.+)$/u);
   if (assignmentMatch) {
     const label = normalizeGuideLabel(assignmentMatch[1]);
+    if (isGuideMetadataOnlyFieldLabel(label)) {
+      return null;
+    }
     const tokens = assignmentMatch[2]
       .split(/[|,，\s]+/)
       .map((item) => item.trim())
@@ -1639,11 +1669,42 @@ function parseGuideFieldDefinitionLine(line: string, forcedType?: string) {
   if (!label) {
     return null;
   }
+  if (isGuideMetadataOnlyFieldLabel(label)) {
+    return null;
+  }
 
   return {
     label,
     ...(forcedType ? { type: forcedType } : {}),
   };
+}
+
+function isGuideMetadataOnlyFieldLabel(label: string) {
+  const normalized = normalizeGuideLabel(label)
+    .replace(/\s+/g, '')
+    .toLowerCase();
+  return [
+    '说明',
+    '解释',
+    '描述',
+    '含义',
+    '用途',
+    '示例',
+    '样例',
+    '例子',
+    '参考值',
+    '填写说明',
+    '上传说明',
+    '特殊说明',
+    '补充说明',
+    '测试样例',
+    '测试数据',
+    'description',
+    'desc',
+    'example',
+    'sample',
+    'samples',
+  ].includes(normalized);
 }
 
 function parseGuideTestDataLine(line: string) {
@@ -2156,6 +2217,43 @@ function ensureGuideField(
   return fieldKey;
 }
 
+function hasDeclaredGuideFieldDefinitions(fieldDefinitions?: Array<{ label?: string }>) {
+  return Array.isArray(fieldDefinitions)
+    && fieldDefinitions.some((definition) => {
+      const label = normalizeGuideLabel(definition?.label);
+      return Boolean(label);
+    });
+}
+
+function resolveGuideStepFieldKey(input: {
+  fields: Array<Record<string, any>>;
+  fieldKeyByLabel: Map<string, string>;
+  label: string;
+  type: string;
+  allowCreate: boolean;
+}) {
+  const label = normalizeGuideLabel(input.label);
+  if (!label) {
+    return undefined;
+  }
+
+  const existingFieldKey = input.fieldKeyByLabel.get(label);
+  if (existingFieldKey) {
+    return existingFieldKey;
+  }
+
+  if (!input.allowCreate) {
+    return undefined;
+  }
+
+  return ensureGuideField(
+    input.fields,
+    input.fieldKeyByLabel,
+    label,
+    input.type,
+  );
+}
+
 function normalizeGuideStepLines(stepSource: string | string[]) {
   const sourceLines = Array.isArray(stepSource) ? stepSource : stepSource.split(/\r?\n+/);
   return sourceLines
@@ -2226,6 +2324,53 @@ function stripGuideLeadWords(value: string) {
   }
 
   return normalized;
+}
+
+function unwrapGuideConditionalInstruction(line: string): string | null {
+  const normalized = String(line || '').trim();
+  if (!normalized || !/^(?:如|若|如果|假如|当)/u.test(normalized)) {
+    return null;
+  }
+
+  const match = normalized.match(/^(?:如|若|如果|假如|当)\s*(.+?)(?:，|,|:|：)\s*(.+)$/u)
+    || normalized.match(/^(?:如|若|如果|假如|当)\s*(.+?)(?:则|就|时|后)\s*(.+)$/u);
+  if (!match) {
+    return null;
+  }
+
+  const condition = String(match[1] || '').trim();
+  const instruction = stripGuideLeadWords(
+    String(match[2] || '')
+      .trim()
+      .replace(/^(?:则|就|请|时|后)\s*/u, ''),
+  );
+  if (!condition || !instruction) {
+    return null;
+  }
+
+  return looksLikeGuideExecutableInstruction(instruction) ? instruction : '';
+}
+
+function looksLikeGuideExecutableInstruction(line: string) {
+  if (/https?:\/\/\S+/iu.test(line)) {
+    return true;
+  }
+  if (/^(?:等待|停留)\s*\d+/u.test(line)) {
+    return true;
+  }
+  if (/^(?:看到|出现|显示)\s+/u.test(line)) {
+    return true;
+  }
+  if (parseGuideInstruction(line, ['输入', '填写', '填入', '录入'])) {
+    return true;
+  }
+  if (parseGuideInstruction(line, ['选择', '选中', '勾选', '勾上', '打勾', '打钩'])) {
+    return true;
+  }
+  if (parseGuideInstruction(line, ['上传', '附加', '添加附件'])) {
+    return true;
+  }
+  return Boolean(parseGuideClickInstruction(line));
 }
 
 function parseGuideInstruction(line: string, commands: string[]) {

@@ -2,6 +2,93 @@ import type { PageStepDefinition } from '@uniflow/shared-types';
 
 const CAPTURE_FORM_SUBMIT_SCRIPT = String.raw`
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const nowMs = () => Date.now();
+const clampNumber = (value, fallback, min, max) => {
+  const next = Number(value);
+  if (!Number.isFinite(next)) {
+    return fallback;
+  }
+  return Math.max(min, Math.min(next, max));
+};
+const runtimeLimits = {
+  maxSemanticFieldNodes: 1800,
+  maxAttachmentFieldNodes: 1200,
+  maxPickerCandidateNodes: 900,
+  maxPickerOptionNodes: 900,
+  maxConfirmButtonNodes: 500,
+  maxChoiceGroupSize: 120,
+  maxChoiceClickTargets: 12,
+  maxSelectOptions: 1200,
+  maxUploadInputs: 120,
+  maxFrames: 80,
+  maxDescendantCountNodes: 80,
+  maxTitleNodes: 80,
+  maxFeedbackNodes: 1200,
+  maxFeedbackRoots: 80,
+  fillBudgetMs: 85000,
+  yieldEvery: 25,
+};
+const mergeRuntimeLimits = (overrides) => {
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
+    return;
+  }
+  runtimeLimits.maxSemanticFieldNodes = clampNumber(overrides.maxSemanticFieldNodes, runtimeLimits.maxSemanticFieldNodes, 100, 10000);
+  runtimeLimits.maxAttachmentFieldNodes = clampNumber(overrides.maxAttachmentFieldNodes, runtimeLimits.maxAttachmentFieldNodes, 50, 10000);
+  runtimeLimits.maxPickerCandidateNodes = clampNumber(overrides.maxPickerCandidateNodes, runtimeLimits.maxPickerCandidateNodes, 50, 10000);
+  runtimeLimits.maxPickerOptionNodes = clampNumber(overrides.maxPickerOptionNodes, runtimeLimits.maxPickerOptionNodes, 50, 10000);
+  runtimeLimits.maxConfirmButtonNodes = clampNumber(overrides.maxConfirmButtonNodes, runtimeLimits.maxConfirmButtonNodes, 20, 5000);
+  runtimeLimits.maxChoiceGroupSize = clampNumber(overrides.maxChoiceGroupSize, runtimeLimits.maxChoiceGroupSize, 10, 2000);
+  runtimeLimits.maxChoiceClickTargets = clampNumber(overrides.maxChoiceClickTargets, runtimeLimits.maxChoiceClickTargets, 2, 100);
+  runtimeLimits.maxSelectOptions = clampNumber(overrides.maxSelectOptions, runtimeLimits.maxSelectOptions, 20, 10000);
+  runtimeLimits.maxUploadInputs = clampNumber(overrides.maxUploadInputs, runtimeLimits.maxUploadInputs, 1, 2000);
+  runtimeLimits.maxFrames = clampNumber(overrides.maxFrames, runtimeLimits.maxFrames, 1, 1000);
+  runtimeLimits.maxDescendantCountNodes = clampNumber(overrides.maxDescendantCountNodes, runtimeLimits.maxDescendantCountNodes, 10, 1000);
+  runtimeLimits.maxTitleNodes = clampNumber(overrides.maxTitleNodes, runtimeLimits.maxTitleNodes, 10, 2000);
+  runtimeLimits.maxFeedbackNodes = clampNumber(overrides.maxFeedbackNodes, runtimeLimits.maxFeedbackNodes, 50, 10000);
+  runtimeLimits.maxFeedbackRoots = clampNumber(overrides.maxFeedbackRoots, runtimeLimits.maxFeedbackRoots, 10, 1000);
+  runtimeLimits.fillBudgetMs = clampNumber(overrides.fillBudgetMs, runtimeLimits.fillBudgetMs, 5000, 115000);
+  runtimeLimits.yieldEvery = clampNumber(overrides.yieldEvery, runtimeLimits.yieldEvery, 5, 500);
+};
+const sliceNodeList = (nodeList, maxNodes) => {
+  const length = Number(nodeList?.length || 0);
+  const limit = Math.max(0, Math.min(length, Number(maxNodes || length)));
+  const nodes = [];
+  for (let index = 0; index < limit; index += 1) {
+    const node = nodeList[index];
+    if (node) {
+      nodes.push(node);
+    }
+  }
+  return nodes;
+};
+const collectLimitedMatches = (root, selector, maxNodes) => {
+  if (!root?.querySelectorAll) {
+    return [];
+  }
+  return sliceNodeList(root.querySelectorAll(selector), maxNodes);
+};
+const countDescendantsUpTo = (element, limit) => {
+  if (!element) {
+    return 0;
+  }
+  const maxCount = Math.max(0, Number(limit || runtimeLimits.maxDescendantCountNodes));
+  if (maxCount <= 0) {
+    return 0;
+  }
+  let count = 0;
+  try {
+    const walker = element.ownerDocument?.createTreeWalker?.(element, NodeFilter.SHOW_ELEMENT);
+    while (walker?.nextNode?.()) {
+      count += 1;
+      if (count >= maxCount) {
+        return count;
+      }
+    }
+    return count;
+  } catch {
+    return Math.min(Number(element.childElementCount || 0), maxCount);
+  }
+};
 const readPath = (input, path) => String(path || '')
   .split('.')
   .filter(Boolean)
@@ -61,9 +148,71 @@ const isUnsafeCapturedAction = (value) => {
     || normalized === 'about:blank'
     || normalized.startsWith('javascript:');
 };
+const normalizeCompletionKind = (value) => {
+  const normalized = normalizeText(value).toLowerCase();
+  return normalized === 'draft' || normalized === 'submitted' ? normalized : '';
+};
+const readCompletionIntentText = (record) => normalizeText([
+  record?.action,
+  record?.url,
+  record?.fields?.managerMethod,
+  record?.fields?.method,
+  record?.fields?.operation,
+  record?.fields?.action,
+  record?.triggerLabel,
+  record?.triggerIntentText,
+  record?.triggerCompletionKind,
+].filter(Boolean).join('\n'));
+const readRequestActionIntentText = (record) => normalizeText([
+  record?.action,
+  record?.url,
+  record?.fields?.managerMethod,
+  record?.fields?.method,
+  record?.fields?.operation,
+  record?.fields?.action,
+].filter(Boolean).join('\n'));
+const isPreTerminalRequestIntent = (record) => {
+  const requestIntentText = readRequestActionIntentText(record);
+  const normalized = normalizeText(requestIntentText);
+  if (!normalized) {
+    return false;
+  }
+  return /(?:^|[\s/?&#._:=-])(check|validate|verify|preview|precheck|before|lock|canuse)(?:$|[\s/?&#._:=-])/i.test(normalized)
+    || /(?:managerMethod|method|action|operation|op|cmd|command|event|type|intent)\s*[:=]\s*(?:check|validate|verify|preview|precheck|before|lock|canuse)/i.test(normalized);
+};
+const hasDraftCompletionIntent = (text) => {
+  const normalized = normalizeText(text);
+  return /save[\s_-]*draft|savedraft|draft/i.test(normalized)
+    || /(保存待发|草稿|待发|暂存)/u.test(normalized);
+};
+const hasSubmittedCompletionIntent = (text) => {
+  const normalized = normalizeText(text);
+  if (!normalized) {
+    return false;
+  }
+  return /(?:^|[\s/?&#._=-])(send|submit|approve|startworkflow|startprocess)(?:$|[\s/?&#._=-])/i.test(normalized)
+    || /(?:method|managerMethod|action|operation|op)\s*[=:]\s*(send|submit|approve|startworkflow|startprocess)(?:\b|[\s&#])/i.test(normalized)
+    || /(提交|发送|发起)/u.test(normalized);
+};
+const isCompletionIntentCompatible = (record, completionKind) => {
+  const expected = normalizeCompletionKind(completionKind);
+  if (!expected) {
+    return true;
+  }
+  const intentText = readCompletionIntentText(record);
+  const hasDraft = hasDraftCompletionIntent(intentText);
+  const hasSubmitted = hasSubmittedCompletionIntent(intentText);
+  if (expected === 'draft' && hasSubmitted && !hasDraft) {
+    return false;
+  }
+  if (expected === 'submitted' && hasDraft && !hasSubmitted) {
+    return false;
+  }
+  return true;
+};
 const getAccessibleWindows = () => {
   const windows = [window];
-  const iframes = Array.from(document.querySelectorAll('iframe'));
+  const iframes = collectLimitedMatches(document, 'iframe', runtimeLimits.maxFrames);
   for (const iframe of iframes) {
     try {
       const frameWindow = iframe.contentWindow;
@@ -126,7 +275,7 @@ const extractTableCellLabel = (element) => {
     if (candidateCell.querySelector('input:not([type="hidden"]), textarea, select, button, [role="textbox"], [role="checkbox"], [role="radio"], [role="combobox"]')) {
       return true;
     }
-    return Array.from(candidateCell.querySelectorAll('div, span, section, label')).some((node) =>
+    return collectLimitedMatches(candidateCell, 'div, span, section, label', runtimeLimits.maxTitleNodes).some((node) =>
       node !== candidateCell
       && (isChoiceLikeElement(node) || isAttachmentLikeElement(node) || isFieldContainerLikeElement(node)));
   };
@@ -151,7 +300,7 @@ const getRowEditableElements = (element) => {
   if (!row?.querySelectorAll) {
     return [];
   }
-  return Array.from(row.querySelectorAll('input, textarea, select'))
+  return collectLimitedMatches(row, 'input, textarea, select', runtimeLimits.maxSemanticFieldNodes)
     .filter((node) => {
       if (!node || node === element) {
         return false;
@@ -173,16 +322,42 @@ const looksLikeDateBoundaryLabel = (value) => {
   }
   return '';
 };
+const collectTargetSemanticHints = (target) => {
+  if (!target || typeof target !== 'object') {
+    return [];
+  }
+  const rawHints = [
+    target.label,
+    target.text,
+    target.placeholder,
+    target.description,
+    ...(Array.isArray(target.semanticHints) ? target.semanticHints : []),
+  ];
+  return Array.from(new Set(rawHints
+    .map((value) => normalizeText(value))
+    .filter((value) => value && !/^field[_\-\d]+$/i.test(value))));
+};
+const normalizeTemporalFamilyLabel = (value) => normalizeComparableLabel(value)
+  .replace(/(?:开始|起始|起|from|start|结束|截止|止|to|end)/giu, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
+const isGenericTemporalFamilyLabel = (value) => /^(?:时间|日期|date|time)$/iu.test(normalizeText(value));
 const resolveRangeFieldAlternativeTarget = (documents, requestedTarget) => {
-  const expectedLabel = normalizeText(requestedTarget?.label || requestedTarget?.text || '');
-  const boundary = looksLikeDateBoundaryLabel(expectedLabel);
+  const semanticHints = collectTargetSemanticHints(requestedTarget);
+  const expectedLabel = semanticHints[0] || '';
+  const boundary = semanticHints
+    .map((hint) => looksLikeDateBoundaryLabel(hint))
+    .find(Boolean) || '';
+  const familyHints = semanticHints
+    .map((hint) => normalizeTemporalFamilyLabel(hint))
+    .filter((hint) => hint && !isGenericTemporalFamilyLabel(hint));
   if (!expectedLabel || !boundary) {
     return null;
   }
 
   for (const entry of documents) {
     const doc = entry.document;
-    const editableFields = Array.from(doc.querySelectorAll('input:not([type="hidden"]), textarea, select'));
+    const editableFields = collectLimitedMatches(doc, 'input:not([type="hidden"]), textarea, select', runtimeLimits.maxSemanticFieldNodes);
     for (const field of editableFields) {
       const rowLabel = extractTableCellLabel(field);
       if (!/(时间|日期|time|date)/iu.test(rowLabel || '')) {
@@ -192,9 +367,28 @@ const resolveRangeFieldAlternativeTarget = (documents, requestedTarget) => {
       if (siblings.length < 2) {
         continue;
       }
-      const target = boundary === 'start'
-        ? siblings[0]
-        : siblings[siblings.length - 1];
+      const sameRowLabels = siblings
+        .map((candidate) => normalizeText(extractElementLabel(candidate) || candidate?.getAttribute?.('placeholder') || candidate?.getAttribute?.('name') || candidate?.getAttribute?.('id') || ''))
+        .filter(Boolean);
+      const boundaryMatches = sameRowLabels.filter((label) => looksLikeDateBoundaryLabel(label) === boundary);
+      const rowFamilies = [
+        normalizeTemporalFamilyLabel(rowLabel || ''),
+        ...sameRowLabels.map((label) => normalizeTemporalFamilyLabel(label)),
+      ].filter((label) => label && !isGenericTemporalFamilyLabel(label));
+      const hasFamilyContextMatch = familyHints.length > 0
+        && rowFamilies.some((familyLabel) =>
+          familyHints.some((hint) => labelsRoughlyMatch(familyLabel, hint)));
+      const target = siblings.find((candidate) => looksLikeDateBoundaryLabel(
+        normalizeText(extractElementLabel(candidate) || candidate?.getAttribute?.('placeholder') || candidate?.getAttribute?.('name') || candidate?.getAttribute?.('id') || ''),
+      ) === boundary)
+        || (
+          hasFamilyContextMatch && siblings.length >= 2
+            ? (boundary === 'start' ? siblings[0] : siblings[siblings.length - 1])
+            : null
+        );
+      if (boundaryMatches.length === 0 && !hasFamilyContextMatch) {
+        continue;
+      }
       if (target) {
         return { element: target, document: doc, window: entry.window };
       }
@@ -275,7 +469,7 @@ const scoreSemanticFieldRootCandidate = (candidate) => {
   if (findSemanticTitleNode(candidate)) {
     score += 6;
   }
-  const descendantCount = Number(candidate?.querySelectorAll?.('*')?.length || 0);
+  const descendantCount = countDescendantsUpTo(candidate, runtimeLimits.maxDescendantCountNodes);
   score -= Math.min(descendantCount, 80) / 10;
   const textLength = normalizeText(candidate?.textContent || '').length;
   score -= Math.min(textLength, 240) / 60;
@@ -309,9 +503,36 @@ const findSemanticTitleNode = (container) => {
   if (!container?.querySelectorAll) {
     return null;
   }
-  return Array.from(container.querySelectorAll(
+  return collectLimitedMatches(container,
     'label, legend, th, td, h1, h2, h3, h4, [role="heading"], [class*="title"], [class*="label"], [class*="name"], [class*="caption"], [class*="header"], [class*="left"]',
-  )).find((node) => normalizeText(node?.textContent || '').length > 0) || null;
+    runtimeLimits.maxTitleNodes,
+  ).find((node) => normalizeText(node?.textContent || '').length > 0) || null;
+};
+const readOwnActionElementLabel = (element) => {
+  if (!element) {
+    return '';
+  }
+  const tagName = normalizeText(element.tagName || '').toLowerCase();
+  const role = normalizeText(element.getAttribute?.('role') || '').toLowerCase();
+  const inputType = normalizeText(element.getAttribute?.('type') || element.type || '').toLowerCase();
+  const isActionElement = tagName === 'button'
+    || tagName === 'a'
+    || role === 'button'
+    || role === 'link'
+    || (tagName === 'input' && ['button', 'submit', 'reset'].includes(inputType));
+  if (!isActionElement) {
+    return '';
+  }
+  const directText = normalizeText(
+    ('value' in element && typeof element.value === 'string' ? element.value : '')
+    || element.getAttribute?.('aria-label')
+    || element.getAttribute?.('title')
+    || '',
+  ) || normalizeText(Array.from(element.childNodes || [])
+    .filter((node) => node?.nodeType === Node.TEXT_NODE)
+    .map((node) => node.textContent || '')
+    .join(' '));
+  return directText || normalizeText(element.textContent || '');
 };
 const collectSemanticFieldCandidates = (doc, expectedKind) => {
   if (!doc?.querySelectorAll) {
@@ -320,22 +541,34 @@ const collectSemanticFieldCandidates = (doc, expectedKind) => {
   const selector = expectedKind === 'attachment'
     ? 'input[type="file"], button, a, div, span, label, section'
     : 'input, textarea, select, button, a, div, span, label, section, [role="textbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="group"]';
+  const maxNodes = expectedKind === 'attachment'
+    ? runtimeLimits.maxAttachmentFieldNodes
+    : runtimeLimits.maxSemanticFieldNodes;
   const seen = new Set();
-  return Array.from(doc.querySelectorAll(selector))
-    .map((node) => expectedKind === 'attachment'
+  const results = [];
+  const nodes = collectLimitedMatches(doc, selector, maxNodes);
+  for (const node of nodes) {
+    const root = expectedKind === 'attachment'
       ? closestMatchingAncestor(node, isAttachmentLikeElement, 8)
-      : findSemanticFieldRoot(node))
-    .filter((node) => {
-      if (!node || seen.has(node)) {
-        return false;
-      }
-      seen.add(node);
-      return expectedKind === 'attachment' ? isAttachmentLikeElement(node) : true;
-    });
+      : findSemanticFieldRoot(node);
+    if (!root || seen.has(root)) {
+      continue;
+    }
+    seen.add(root);
+    if (expectedKind === 'attachment' && !isAttachmentLikeElement(root)) {
+      continue;
+    }
+    results.push(root);
+  }
+  return results;
 };
 const extractElementLabel = (element) => {
   if (!element) {
     return '';
+  }
+  const ownActionLabel = readOwnActionElementLabel(element);
+  if (ownActionLabel) {
+    return ownActionLabel;
   }
   const fieldRoot = findSemanticFieldRoot(element);
   const titleNode = findSemanticTitleNode(fieldRoot);
@@ -497,6 +730,49 @@ const createSubmitRecord = (input) => {
     })(),
   };
 };
+const buildTriggerSubmitAttributeCandidates = (trigger) => {
+  if (!trigger) {
+    return [];
+  }
+  const ownerWindow = trigger?.ownerDocument?.defaultView || window;
+  const form = trigger?.closest?.('form') || trigger?.form || null;
+  const actionCandidates = [
+    trigger?.getAttribute?.('formaction'),
+    trigger?.getAttribute?.('data-action'),
+    trigger?.getAttribute?.('data-url'),
+    trigger?.getAttribute?.('href'),
+  ].filter(Boolean);
+  const candidates = [];
+  for (const action of actionCandidates) {
+    try {
+      const method = trigger?.getAttribute?.('formmethod')
+        || form?.getAttribute?.('method')
+        || form?.method
+        || 'post';
+      const body = form ? new ownerWindow.FormData(form) : {};
+      const candidate = createSubmitRecord({
+        type: 'trigger.attribute',
+        action,
+        method,
+        body,
+        enctype: form?.getAttribute?.('enctype') || form?.enctype || '',
+        ownerWindow,
+      });
+      if (!candidate.action || isUnsafeCapturedAction(candidate.action)) {
+        continue;
+      }
+      candidates.push({
+        ...candidate,
+        synthetic: true,
+        source: 'trigger_attribute',
+        fieldCount: Object.keys(candidate.fields || {}).length,
+      });
+    } catch {
+      // Ignore attributes that cannot be normalized into a submit request.
+    }
+  }
+  return candidates;
+};
 const isLikelyTerminalSubmitRecord = (record) => {
   if (!record || typeof record !== 'object') {
     return false;
@@ -515,7 +791,8 @@ const isLikelyTerminalSubmitRecord = (record) => {
     || rawBody.includes('csrftoken'),
   );
   const isValidationLike = /check|validate|verify|canuse|preview|precheck/i.test(action)
-    || /checktemplatecanuse|validate|verify|preview/i.test(rawBody);
+    || /checktemplatecanuse|validate|verify|preview/i.test(rawBody)
+    || isPreTerminalRequestIntent(record);
   if (isValidationLike) {
     return false;
   }
@@ -525,14 +802,14 @@ const isLikelyTerminalSubmitRecord = (record) => {
   if (type === 'form.submit' || type === 'form.requestsubmit') {
     return true;
   }
+  if (/saveorupdate/i.test(action)) {
+    return false;
+  }
   if (/(savedraft|submit|send|approve|apply|startworkflow|startprocess)/i.test(action)) {
     return true;
   }
-  if (/(savedraft|submit|send|approve|apply|startworkflow|startprocess)/i.test(rawBody)) {
+  if (/(savedraft|submit|send|approve|apply|startworkflow|startprocess)/i.test(readRequestActionIntentText(record))) {
     return true;
-  }
-  if (/saveorupdate/i.test(action)) {
-    return false;
   }
   return ['post', 'put', 'patch'].includes(method) && hasStructuredPayload && fieldCount >= 3;
 };
@@ -556,7 +833,8 @@ const createStubResponsePayload = (record) => {
     contentType: 'text/plain',
   };
 };
-const createSyntheticSubmitCandidates = (documents, trigger) => {
+const createSyntheticSubmitCandidates = (documents, trigger, options = {}) => {
+  const completionKind = normalizeCompletionKind(options.completionKind);
   const triggerLabel = normalizeText(
     extractElementLabel(trigger)
     || trigger?.textContent
@@ -576,7 +854,7 @@ const createSyntheticSubmitCandidates = (documents, trigger) => {
 
   for (const entry of documents) {
     const doc = entry.document;
-    const visibleForms = Array.from(doc.querySelectorAll('form'))
+    const visibleForms = collectLimitedMatches(doc, 'form', runtimeLimits.maxSemanticFieldNodes)
       .filter((form) => computeElementVisibility(form).visible || Boolean(trigger && form.contains(trigger)));
     for (const form of visibleForms) {
       if (seenForms.has(form)) {
@@ -588,12 +866,23 @@ const createSyntheticSubmitCandidates = (documents, trigger) => {
   }
 
   const candidates = [];
+  for (const candidate of buildTriggerSubmitAttributeCandidates(trigger)) {
+    const terminalLike = isCompletionIntentCompatible(candidate, completionKind);
+    if (!terminalLike && completionKind) {
+      continue;
+    }
+    candidates.push({
+      ...candidate,
+      triggerLabel,
+      terminalLike,
+    });
+  }
   for (const form of forms) {
     const ownerWindow = form?.ownerDocument?.defaultView || window;
     const formText = normalizeText(form?.textContent || '');
     const formCompact = normalizeComparableLabel(formText).replace(/\s+/g, '');
     const buttonTextMatches = triggerCompact
-      && Array.from(form?.querySelectorAll?.('button, a, input[type="submit"], input[type="button"], [role="button"], [role="link"]') || [])
+      && collectLimitedMatches(form, 'button, a, input[type="submit"], input[type="button"], [role="button"], [role="link"]', runtimeLimits.maxConfirmButtonNodes)
         .some((button) => {
           const buttonText = normalizeText(
             ('value' in button && typeof button.value === 'string' ? button.value : '')
@@ -635,13 +924,18 @@ const createSyntheticSubmitCandidates = (documents, trigger) => {
     if (fieldCount === 0 && !buttonTextMatches && triggerForm !== form) {
       continue;
     }
-    candidates.push({
+    const candidateWithMetadata = {
       ...candidate,
       synthetic: true,
       source: 'form_snapshot',
       triggerLabel,
       fieldCount,
-      terminalLike: true,
+    };
+    const compatibleWithCompletion = isCompletionIntentCompatible(candidateWithMetadata, completionKind);
+    candidates.push({
+      ...candidateWithMetadata,
+      terminalLike: compatibleWithCompletion,
+      completionIntentMismatch: !compatibleWithCompletion,
     });
   }
 
@@ -710,7 +1004,7 @@ const scoreResolvedElementCandidate = (element, expectedLabel, options = {}) => 
     score += Math.max(0, 12 - Math.min(textLength, 120) / 10);
   }
 
-  const descendantCount = Number(componentRoot?.querySelectorAll?.('*')?.length || 0);
+  const descendantCount = countDescendantsUpTo(componentRoot, runtimeLimits.maxDescendantCountNodes);
   score -= Math.min(descendantCount, 80) / 10;
   if (componentRoot === element) {
     score += 2;
@@ -757,13 +1051,17 @@ const pickBestResolvedElementCandidate = (documents, target, options = {}) => {
 
   return bestMatch;
 };
-const scoreCapturedRequest = (record, pattern) => {
+const scoreCapturedRequest = (record, pattern, options = {}) => {
   if (!record) {
     return -1;
   }
   let score = 0;
+  const completionKind = normalizeCompletionKind(options.completionKind);
   const action = normalizeText(record.action || record.url || '').toLowerCase();
   if (isUnsafeCapturedAction(action)) {
+    return -1;
+  }
+  if (!isCompletionIntentCompatible(record, completionKind)) {
     return -1;
   }
   const type = normalizeText(record.type || '').toLowerCase();
@@ -790,7 +1088,7 @@ const scoreCapturedRequest = (record, pattern) => {
   if (/savedraft|submit|send|collaboration/i.test(action)) {
     score += 18;
   }
-  if (/checktemplatecanuse|check|validate|verify/i.test(action)) {
+  if (/checktemplatecanuse|check|validate|verify/i.test(action) || isPreTerminalRequestIntent(record)) {
     score -= 28;
   }
   if (method === 'post') {
@@ -811,12 +1109,30 @@ const scoreCapturedRequest = (record, pattern) => {
   if (/managerMethod=saveDraft|method=saveDraft|_json_params|CSRFTOKEN/i.test(rawBody)) {
     score += 14;
   }
-  if (/managerMethod=checkTemplateCanUse|checkTemplateCanUse/i.test(rawBody)) {
+  if (/managerMethod=checkTemplateCanUse|checkTemplateCanUse/i.test(rawBody) || isPreTerminalRequestIntent(record)) {
     score -= 24;
+  }
+  const intentText = readCompletionIntentText(record);
+  const hasDraftIntent = hasDraftCompletionIntent(intentText);
+  const hasSubmittedIntent = hasSubmittedCompletionIntent(intentText);
+  if (completionKind === 'draft') {
+    if (hasDraftIntent) {
+      score += 60;
+    }
+    if (hasSubmittedIntent && !hasDraftIntent) {
+      score -= 80;
+    }
+  } else if (completionKind === 'submitted') {
+    if (hasSubmittedIntent) {
+      score += 60;
+    }
+    if (hasDraftIntent && !hasSubmittedIntent) {
+      score -= 80;
+    }
   }
   return score;
 };
-const rankCapturedRequests = (records, pattern) => {
+const rankCapturedRequests = (records, pattern, options = {}) => {
   if (!Array.isArray(records) || records.length === 0) {
     return [];
   }
@@ -824,8 +1140,8 @@ const rankCapturedRequests = (records, pattern) => {
     .map((record, index) => ({
       record,
       index,
-      score: scoreCapturedRequest(record, pattern),
-      terminalLike: isLikelyTerminalSubmitRecord(record),
+      score: scoreCapturedRequest(record, pattern, options),
+      terminalLike: isLikelyTerminalSubmitRecord(record) && isCompletionIntentCompatible(record, options.completionKind),
     }))
     .filter((entry) => entry.score >= 0 && !isUnsafeCapturedAction(normalizeText(entry.record?.action || entry.record?.url || '').toLowerCase()))
     .sort((left, right) => {
@@ -838,11 +1154,17 @@ const rankCapturedRequests = (records, pattern) => {
       return right.index - left.index;
     });
 };
-const pickBestCapturedRequest = (matches, pattern) => {
+const pickBestCapturedRequest = (matches, pattern, options = {}) => {
   if (!Array.isArray(matches) || matches.length === 0) {
     return null;
   }
-  return rankCapturedRequests(matches, pattern)[0]?.record || null;
+  return rankCapturedRequests(matches, pattern, options)[0]?.record || null;
+};
+const pickBestTerminalCapturedRequest = (matches, pattern, options = {}) => {
+  if (!Array.isArray(matches) || matches.length === 0) {
+    return null;
+  }
+  return rankCapturedRequests(matches, pattern, options).find((entry) => entry.terminalLike)?.record || null;
 };
 const resolveNamedElement = (documents, target, options = {}) => {
   if (!Array.isArray(documents) || !target || typeof target !== 'object') {
@@ -890,6 +1212,12 @@ const resolveNamedElement = (documents, target, options = {}) => {
   if (!expectedLabel) {
     return null;
   }
+  if (!expectAttachmentComponent) {
+    const rangeTarget = resolveRangeFieldAlternativeTarget(documents, target);
+    if (rangeTarget) {
+      return rangeTarget;
+    }
+  }
   const scoredMatch = pickBestResolvedElementCandidate(documents, target, {
     allowFileInput,
     expectAttachmentComponent,
@@ -901,12 +1229,6 @@ const resolveNamedElement = (documents, target, options = {}) => {
       window: scoredMatch.window,
     };
   }
-  if (!expectAttachmentComponent) {
-    const rangeTarget = resolveRangeFieldAlternativeTarget(documents, target);
-    if (rangeTarget) {
-      return rangeTarget;
-    }
-  }
   if (expectAttachmentComponent) {
     return null;
   }
@@ -916,7 +1238,7 @@ const resolveNamedElement = (documents, target, options = {}) => {
   const uploadCandidates = [];
   for (const entry of documents) {
     const doc = entry.document;
-    const fileInputs = Array.from(doc.querySelectorAll('input[type="file"]'));
+    const fileInputs = collectLimitedMatches(doc, 'input[type="file"]', runtimeLimits.maxUploadInputs);
     for (let index = 0; index < fileInputs.length; index += 1) {
       const input = fileInputs[index];
       const directMeta = normalizeText([
@@ -960,7 +1282,7 @@ const resolveNamedElement = (documents, target, options = {}) => {
     return uploadCandidates[0];
   }
   const allFileInputs = documents.flatMap((entry) =>
-    Array.from(entry.document?.querySelectorAll?.('input[type="file"]') || []).map((element) => ({
+    collectLimitedMatches(entry.document, 'input[type="file"]', runtimeLimits.maxUploadInputs).map((element) => ({
       element,
       document: entry.document,
       window: entry.window,
@@ -1059,9 +1381,9 @@ const resolveChoiceGroup = (target, inputType) => {
   const normalizedName = normalizeText(target?.getAttribute?.('name') || target?.name || '');
   if (normalizedType && normalizedName) {
     try {
-      const namedGroup = Array.from(ownerDocument.querySelectorAll(
+      const namedGroup = sliceNodeList(ownerDocument.querySelectorAll(
         'input[type="' + normalizedType + '"][name="' + escapeCssValue(normalizedName) + '"]',
-      ));
+      ), runtimeLimits.maxChoiceGroupSize);
       if (namedGroup.length > 0) {
         return namedGroup;
       }
@@ -1071,7 +1393,7 @@ const resolveChoiceGroup = (target, inputType) => {
   }
   const container = target.closest?.('fieldset, tr, .form-row, .ant-form-item, .el-form-item, .layui-form-item, td, li, div, section');
   if (container && normalizedType) {
-    const localGroup = Array.from(container.querySelectorAll('input[type="' + normalizedType + '"]'));
+    const localGroup = collectLimitedMatches(container, 'input[type="' + normalizedType + '"]', runtimeLimits.maxChoiceGroupSize);
     if (localGroup.length > 0) {
       return localGroup;
     }
@@ -1116,19 +1438,37 @@ const findBindingContainer = (element) => {
   if (!element) {
     return null;
   }
-  return closestMatchingAncestor(
-    element,
-    (candidate) => Boolean(
-      normalizeText(
+  const semanticRoot = findSemanticFieldRoot(element) || element;
+  const bindingContainer = closestMatchingAncestor(
+    semanticRoot,
+    (candidate) => {
+      const identity = normalizeText(
         candidate?.id
         || candidate?.getAttribute?.('name')
         || candidate?.dataset?.fieldName
         || candidate?.dataset?.name
         || '',
-      ),
-    ),
+      );
+      if (!identity) {
+        return false;
+      }
+      const tagName = normalizeText(candidate?.tagName || '').toLowerCase();
+      const role = normalizeText(candidate?.getAttribute?.('role') || '').toLowerCase();
+      const className = normalizeText(candidate?.getAttribute?.('class') || '').toLowerCase();
+      return (
+        tagName === 'input'
+        || tagName === 'textarea'
+        || tagName === 'select'
+        || role === 'textbox'
+        || role === 'combobox'
+        || role === 'checkbox'
+        || role === 'radio'
+        || /(?:field|input|textarea|select|checkbox|radio|upload|attach|picker|choice|form-item|cap-field|field-content)/i.test(className)
+      );
+    },
     8,
-  ) || element;
+  );
+  return bindingContainer || semanticRoot;
 };
 const buildResolvedTargetDescriptor = (target, requestedTarget, mapping) => {
   if (!target) {
@@ -1216,8 +1556,25 @@ const buildResolvedTargetDescriptor = (target, requestedTarget, mapping) => {
     },
   };
 };
+const withResolutionTargetHints = (target, mapping) => {
+  if (!target || typeof target !== 'object') {
+    return target;
+  }
+  const semanticHints = Array.from(new Set([
+    ...(Array.isArray(target.semanticHints) ? target.semanticHints : []),
+    normalizeText(target.description || ''),
+    normalizeText(mapping?.description || ''),
+  ].filter(Boolean)));
+  return semanticHints.length > 0
+    ? {
+        ...target,
+        semanticHints,
+      }
+    : target;
+};
 const resolveExecutableMappings = (documents, mapping) => {
-  const originalMatch = resolveNamedElement(documents, mapping?.target, { allowFileInput: false });
+  const resolutionTarget = withResolutionTargetHints(mapping?.target, mapping);
+  const originalMatch = resolveNamedElement(documents, resolutionTarget, { allowFileInput: false });
   const originalTarget = originalMatch?.element;
   const originalComponentRoot = findSemanticFieldRoot(originalTarget) || originalTarget;
   const originalEditableTarget = resolveEditableTarget(originalComponentRoot);
@@ -1234,9 +1591,9 @@ const resolveExecutableMappings = (documents, mapping) => {
   }
   const expanded = options.map((option) => {
     const aliases = collectOptionAliases(option);
-    const optionLabel = aliases[0] || normalizeText(mapping?.target?.label);
+    const optionLabel = aliases[0] || normalizeText(resolutionTarget?.label);
     const optionTarget = {
-      ...(mapping?.target && typeof mapping.target === 'object' ? mapping.target : {}),
+      ...(resolutionTarget && typeof resolutionTarget === 'object' ? resolutionTarget : {}),
       ...(optionLabel ? { label: optionLabel } : {}),
     };
     const optionMatch = resolveNamedElement(documents, optionTarget, { allowFileInput: false });
@@ -1282,6 +1639,9 @@ const collectChoiceClickTargets = (choiceRoot) => {
   const results = [];
   const seen = new Set();
   selectors.forEach((selector) => {
+    if (results.length >= runtimeLimits.maxChoiceClickTargets) {
+      return;
+    }
     const matched = choiceRoot.querySelector?.(selector);
     if (!matched || seen.has(matched)) {
       return;
@@ -1291,6 +1651,9 @@ const collectChoiceClickTargets = (choiceRoot) => {
   });
   const titleNode = findSemanticTitleNode(choiceRoot);
   [titleNode, choiceRoot].filter(Boolean).forEach((item) => {
+    if (results.length >= runtimeLimits.maxChoiceClickTargets) {
+      return;
+    }
     if (seen.has(item)) {
       return;
     }
@@ -1322,7 +1685,7 @@ const readChoiceCheckedState = (choiceRoot) => {
   }
   const iconCandidates = [
     checkboxRoot,
-    ...Array.from(checkboxRoot?.querySelectorAll?.('[class*="icon"], [class*="check"], [class*="radio"], [class*="choice"]') || []),
+    ...collectLimitedMatches(checkboxRoot, '[class*="icon"], [class*="check"], [class*="radio"], [class*="choice"]', runtimeLimits.maxChoiceClickTargets),
   ].filter(Boolean);
   for (const iconCandidate of iconCandidates) {
     const iconClass = normalizeText(iconCandidate?.getAttribute?.('class')).toLowerCase();
@@ -1372,7 +1735,7 @@ const collectPickerCandidates = (documents, hint) => {
   const candidates = [];
   for (const entry of documents) {
     const doc = entry.document;
-    const nodes = Array.from(doc.querySelectorAll([
+    const nodes = collectLimitedMatches(doc, [
       'input',
       'textarea',
       'select',
@@ -1394,7 +1757,7 @@ const collectPickerCandidates = (documents, hint) => {
       '[class*="associate"]',
       '[class*="search"]',
       '[class*="choose"]',
-    ].join(', ')));
+    ].join(', '), runtimeLimits.maxPickerCandidateNodes);
     for (const node of nodes) {
       const componentRoot = findSemanticFieldRoot(node) || node;
       const label = extractElementLabel(node) || extractElementLabel(componentRoot);
@@ -1444,7 +1807,7 @@ const findConfirmButton = (documents, labels) => {
     : ['确定', '确认', '完成', '保存', '选择', '提交', 'OK', 'Ok'];
   for (const entry of documents) {
     const doc = entry.document;
-    const nodes = Array.from(doc.querySelectorAll('button, a, input[type="button"], input[type="submit"], [role="button"]'));
+    const nodes = collectLimitedMatches(doc, 'button, a, input[type="button"], input[type="submit"], [role="button"]', runtimeLimits.maxConfirmButtonNodes);
     for (const node of nodes) {
       const text = normalizeText([
         node.value,
@@ -1496,7 +1859,7 @@ const fillMappedField = async (target, resolvedValue, mapping) => {
   }
   if (tagName === 'select') {
     const choices = splitChoiceValues(resolvedValue);
-    const optionElements = Array.from(editableTarget.options || []);
+    const optionElements = sliceNodeList(editableTarget.options || [], runtimeLimits.maxSelectOptions);
     let matchedCount = 0;
     if (editableTarget.multiple) {
       optionElements.forEach((optionElement) => {
@@ -1603,11 +1966,11 @@ const fillMappedField = async (target, resolvedValue, mapping) => {
       triggerChoiceClick(pickerTarget);
       dispatchFieldEvents(pickerTarget);
       await wait(120);
-      const pickerScopeDocuments = getAccessibleDocuments().length > 0 ? getAccessibleDocuments() : [{ window, document }];
-      const candidateNodes = [
-        ...pickerCandidates,
-        ...pickerScopeDocuments.flatMap((entry) => Array.from(entry.document.querySelectorAll('[role="option"], [role="treeitem"], li, tr, .option, .tree-node, .selected-item, .result-item, .search-result, .dialog-item'))),
-      ];
+	      const pickerScopeDocuments = getAccessibleDocuments().length > 0 ? getAccessibleDocuments() : [{ window, document }];
+	      const candidateNodes = [
+	        ...pickerCandidates,
+	        ...pickerScopeDocuments.flatMap((entry) => collectLimitedMatches(entry.document, '[role="option"], [role="treeitem"], li, tr, .option, .tree-node, .selected-item, .result-item, .search-result, .dialog-item', runtimeLimits.maxPickerOptionNodes)),
+	      ].slice(0, runtimeLimits.maxPickerCandidateNodes + runtimeLimits.maxPickerOptionNodes);
       const expected = splitChoiceValues(resolvedValue);
       let selectedNode = null;
       for (const candidate of candidateNodes) {
@@ -1678,12 +2041,457 @@ const fillMappedField = async (target, resolvedValue, mapping) => {
   dispatchFieldEvents(editableTarget);
   return Boolean(nextValue);
 };
+const sanitizeFeedbackFieldLabel = (value) => normalizeText(value)
+  .replace(/^(?:系统提示|提示|错误|警告|校验失败|表单校验)[:：\s]*/iu, '')
+  .replace(/(?:确定|确认|关闭|知道了|ok)$/iu, '')
+  .replace(/^[“"'‘’]+|[”"'‘’]+$/gu, '')
+  .replace(/[：:，,。；;\s]+$/gu, '')
+  .trim();
+const inferFeedbackRepairHints = (signals) => {
+  const hints = [];
+  const seen = new Set();
+  const addHint = (label, fieldType, reason) => {
+    const normalizedLabel = sanitizeFeedbackFieldLabel(label);
+    if (!normalizedLabel || normalizedLabel.length > 60) {
+      return;
+    }
+    const key = normalizeComparableLabel(normalizedLabel) + '|' + fieldType;
+    if (seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    hints.push({
+      label: normalizedLabel,
+      fieldType,
+      reason: normalizeText(reason || ''),
+    });
+  };
+
+  for (const signal of Array.isArray(signals) ? signals : []) {
+    const message = normalizeText(signal?.message || signal?.signal || signal?.text || '');
+    if (!message || signal?.blocking === false) {
+      continue;
+    }
+    const datetimeMatch = message.match(/(.{1,80}?)(?:为|是)?(?:日期时间|时间日期|datetime|date\s*time)(?:类型)?[^，。；;]*?(?:格式|类型|不正确|错误|无效|invalid)/iu);
+    if (datetimeMatch?.[1]) {
+      addHint(datetimeMatch[1], 'datetime', message);
+      continue;
+    }
+    const dateMatch = message.match(/(.{1,80}?)(?:为|是)?(?:日期|date)(?:类型)?[^，。；;]*?(?:格式|类型|不正确|错误|无效|invalid)/iu);
+    if (dateMatch?.[1]) {
+      addHint(dateMatch[1], 'date', message);
+      continue;
+    }
+    const requiredMatch = message.match(/(?:请(?:填写|输入|录入)|请输入|请填写)(.{1,60}?)(?:[，。；;]|$)/iu)
+      || message.match(/(.{1,60}?)(?:不能为空|不得为空|必填|为必填项|是必填项)/iu);
+    if (requiredMatch?.[1]) {
+      addHint(requiredMatch[1], 'text', message);
+    }
+  }
+  return hints;
+};
+const inferTemporalKindFromTarget = (target, fallbackType) => {
+  const blob = normalizeText([
+    fallbackType,
+    target?.getAttribute?.('validate'),
+    target?.getAttribute?.('formatType'),
+    target?.getAttribute?.('format-type'),
+    target?.getAttribute?.('pattern'),
+    target?.getAttribute?.('dateFormat'),
+    target?.getAttribute?.('date-format'),
+    target?.getAttribute?.('data-format'),
+    target?.getAttribute?.('data-date-format'),
+    target?.getAttribute?.('comp'),
+    target?.getAttribute?.('comptype'),
+    target?.getAttribute?.('format'),
+    target?.getAttribute?.('placeholder'),
+    target?.getAttribute?.('class'),
+    target?.type,
+  ].filter(Boolean).join(' ')).toLowerCase();
+  if (/datetime|date\s*time|日期时间|showstime\s*:\s*true|%h|hh|小时|时分|minute/i.test(blob)) {
+    return 'datetime';
+  }
+  if (/date|calendar|日期/i.test(blob)) {
+    return 'date';
+  }
+  return fallbackType === 'datetime' || fallbackType === 'date' ? fallbackType : 'text';
+};
+const readTemporalFormatHint = (target) => normalizeText([
+  target?.getAttribute?.('format'),
+  target?.getAttribute?.('formatType'),
+  target?.getAttribute?.('format-type'),
+  target?.getAttribute?.('pattern'),
+  target?.getAttribute?.('dateFormat'),
+  target?.getAttribute?.('date-format'),
+  target?.getAttribute?.('data-format'),
+  target?.getAttribute?.('data-date-format'),
+  target?.getAttribute?.('placeholder'),
+  target?.getAttribute?.('validate'),
+].filter(Boolean).join(' '));
+const formatTemporalRepairValue = (kind, target) => {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, '0');
+  const year = String(now.getFullYear());
+  const month = pad(now.getMonth() + 1);
+  const day = pad(now.getDate());
+  const hour = pad(now.getHours());
+  const minute = pad(now.getMinutes());
+  const second = pad(now.getSeconds());
+  const formatHint = readTemporalFormatHint(target);
+  const lowerFormatHint = formatHint.toLowerCase();
+  const datePart = [
+    year,
+    month,
+    day,
+  ].join('-');
+  if (kind === 'datetime') {
+    if (/yyyy\/mm\/dd/i.test(formatHint)) {
+      return year + '/' + month + '/' + day + ' ' + hour + ':' + minute + (/ss|秒/i.test(lowerFormatHint) ? ':' + second : '');
+    }
+    if (/yyyy年mm月dd日/i.test(formatHint)) {
+      return year + '年' + month + '月' + day + '日 ' + hour + ':' + minute + (/ss|秒/i.test(lowerFormatHint) ? ':' + second : '');
+    }
+    if (/t\d{2}:?\d{2}|datetime-local/i.test(lowerFormatHint) || target?.type === 'datetime-local') {
+      return datePart + 'T' + hour + ':' + minute;
+    }
+    return datePart + ' ' + hour + ':' + minute + (/ss|秒/i.test(lowerFormatHint) ? ':' + second : '');
+  }
+  if (/yyyy\/mm\/dd/i.test(formatHint)) {
+    return year + '/' + month + '/' + day;
+  }
+  if (/yyyy年mm月dd日/i.test(formatHint)) {
+    return year + '年' + month + '月' + day + '日';
+  }
+  return datePart;
+};
+const resolveFeedbackRepairValue = (hint, target) => {
+  const kind = inferTemporalKindFromTarget(target, hint?.fieldType);
+  if (kind === 'datetime' || kind === 'date') {
+    return formatTemporalRepairValue(kind, target);
+  }
+  const existing = readElementCurrentValue(target);
+  if (normalizeText(existing)) {
+    return existing;
+  }
+  return '自动校验补充值';
+};
+const dismissFeedbackDialogs = async (documents) => {
+  const labels = ['确定', '确认', '关闭', '知道了', 'OK', 'Ok', 'ok'];
+  let clicked = 0;
+  for (const entry of documents) {
+    const doc = entry?.document;
+    if (!doc || clicked >= 3) {
+      continue;
+    }
+    const nodes = collectLimitedMatches(
+      doc,
+      'button, a, input[type="button"], input[type="submit"], [role="button"], span, div',
+      runtimeLimits.maxConfirmButtonNodes,
+    );
+    for (const node of nodes) {
+      if (clicked >= 3) {
+        break;
+      }
+      if (!computeElementVisibility(node).visible) {
+        continue;
+      }
+      const text = normalizeText(
+        ('value' in node && typeof node.value === 'string' ? node.value : '')
+        || node.textContent
+        || node.getAttribute?.('aria-label')
+        || node.getAttribute?.('title')
+        || '',
+      );
+      if (!labels.some((label) => normalizeComparableLabel(text) === normalizeComparableLabel(label))) {
+        continue;
+      }
+      triggerChoiceClick(node);
+      dispatchFieldEvents(node);
+      clicked += 1;
+      await wait(80);
+    }
+  }
+  return clicked;
+};
+const applyFeedbackDrivenRepairs = async (signals) => {
+  const hints = inferFeedbackRepairHints(signals);
+  if (hints.length === 0) {
+    return {
+      attemptedCount: 0,
+      appliedCount: 0,
+      dismissedDialogCount: 0,
+      hints: [],
+    };
+  }
+  const documents = frameDocuments.length > 0 ? frameDocuments : rootDocuments;
+  const dismissedDialogCount = await dismissFeedbackDialogs(getAccessibleDocuments());
+  const applied = [];
+  for (const hint of hints.slice(0, 5)) {
+    const targetMatch = resolveFeedbackRepairTarget(documents, hint);
+    const target = targetMatch?.element;
+    if (!target) {
+      applied.push({
+        label: hint.label,
+        fieldType: hint.fieldType,
+        applied: false,
+        reason: 'target_not_found',
+      });
+      continue;
+    }
+    const resolvedType = inferTemporalKindFromTarget(target, hint.fieldType);
+    const resolvedValue = resolveFeedbackRepairValue({ ...hint, fieldType: resolvedType }, target);
+    const mapping = {
+      fieldKey: hint.label,
+      fieldType: resolvedType,
+      target: { label: hint.label },
+      sources: [hint.label],
+      defaultValue: resolvedValue,
+    };
+    const resolvedTarget = buildResolvedTargetDescriptor(target, mapping.target, mapping);
+    if (resolvedTarget?.descriptor) {
+      resolvedFieldMappings.push({
+        ...mapping,
+        target: resolvedTarget.descriptor,
+      });
+    }
+    if (resolvedTarget?.binding) {
+      upsertResolvedFieldBinding(resolvedTarget.binding);
+    }
+    const filled = await fillMappedField(target, resolvedValue, mapping);
+    const targetKey = resolvedTarget?.descriptor?.id
+      || resolvedTarget?.descriptor?.name
+      || resolvedTarget?.descriptor?.label
+      || resolvedTarget?.descriptor?.selector
+      || hint.label;
+    filledFields[targetKey] = filled;
+    filledFields[hint.label] = filled;
+    applied.push({
+      label: hint.label,
+      fieldType: resolvedType,
+      value: resolvedValue,
+      applied: filled,
+      source: targetMatch?.source || undefined,
+      targetSelector: resolvedTarget?.descriptor?.selector || undefined,
+      requestFieldName: resolvedTarget?.descriptor?.requestFieldName || undefined,
+    });
+  }
+  return {
+    attemptedCount: hints.length,
+    appliedCount: applied.filter((item) => item.applied).length,
+    dismissedDialogCount,
+    hints: applied,
+  };
+};
 const resolveTriggerElement = (trigger, rootDocuments, frameDocuments) => {
+  const completionKind = normalizeCompletionKind(trigger?.completionKind);
   const candidates = trigger?.scope === 'root'
     ? rootDocuments
     : trigger?.scope === 'frame'
       ? frameDocuments
       : [...frameDocuments, ...rootDocuments].filter(Boolean);
+  const readTriggerCandidateText = (element) => normalizeText(
+    extractElementLabel(element)
+    || ('value' in element && typeof element.value === 'string' ? element.value : '')
+    || element.textContent
+    || element.getAttribute?.('aria-label')
+    || element.getAttribute?.('title')
+    || '',
+  );
+  const readTriggerCandidateIntentText = (element) => {
+    if (!element) {
+      return '';
+    }
+    const attributeValues = [];
+    try {
+      const attributes = Array.from(element.attributes || []).slice(0, 24);
+      for (const attribute of attributes) {
+        const name = normalizeText(attribute?.name || '').toLowerCase();
+        const value = normalizeText(attribute?.value || '');
+        if (!value) {
+          continue;
+        }
+        if (
+          name === 'id'
+          || name === 'name'
+          || name === 'class'
+          || name === 'type'
+          || name === 'role'
+          || name === 'title'
+          || name === 'aria-label'
+          || name === 'href'
+          || name === 'onclick'
+          || name.startsWith('data-')
+        ) {
+          attributeValues.push(value);
+        }
+      }
+    } catch {
+      // ignore attribute enumeration issues
+    }
+    return normalizeText([
+      readTriggerCandidateText(element),
+      element.getAttribute?.('id'),
+      element.getAttribute?.('name'),
+      element.getAttribute?.('class'),
+      element.getAttribute?.('type'),
+      element.getAttribute?.('role'),
+      element.getAttribute?.('title'),
+      element.getAttribute?.('aria-label'),
+      element.getAttribute?.('href'),
+      element.getAttribute?.('onclick'),
+      ...attributeValues,
+    ].filter(Boolean).join('\n'));
+  };
+  const isTriggerCandidateCompletionCompatible = (element, expectedCompletionKind) => {
+    const normalizedCompletionKind = normalizeCompletionKind(expectedCompletionKind);
+    if (!normalizedCompletionKind) {
+      return true;
+    }
+    const intentText = readTriggerCandidateIntentText(element);
+    const hasDraftIntent = hasDraftCompletionIntent(intentText);
+    const hasSubmittedIntent = hasSubmittedCompletionIntent(intentText);
+    if (normalizedCompletionKind === 'draft' && hasSubmittedIntent && !hasDraftIntent) {
+      return false;
+    }
+    if (normalizedCompletionKind === 'submitted' && hasDraftIntent && !hasSubmittedIntent) {
+      return false;
+    }
+    return true;
+  };
+  const scoreTriggerElementCandidate = (element, expectedText, options = {}) => {
+    if (!element) {
+      return -1;
+    }
+    const visibility = computeElementVisibility(element);
+    if (!visibility.visible) {
+      return -1;
+    }
+    const normalizedExpectedText = normalizeText(expectedText);
+    const expectedCompact = normalizeComparableLabel(normalizedExpectedText).replace(/\s+/g, '');
+    const candidateText = readTriggerCandidateText(element);
+    const candidateCompact = normalizeComparableLabel(candidateText).replace(/\s+/g, '');
+    const ownText = normalizeText(
+      ('value' in element && typeof element.value === 'string' ? element.value : '')
+      || element.getAttribute?.('aria-label')
+      || element.getAttribute?.('title')
+      || '',
+    ) || normalizeText(Array.from(element.childNodes || [])
+      .filter((node) => node?.nodeType === Node.TEXT_NODE)
+      .map((node) => node.textContent || '')
+      .join(' '));
+    const ownCompact = normalizeComparableLabel(ownText).replace(/\s+/g, '');
+    const exact = options.exact !== false;
+    if (!isTriggerCandidateCompletionCompatible(element, options.completionKind)) {
+      return -1;
+    }
+
+    let score = 0;
+    const tagName = normalizeText(element.tagName || '').toLowerCase();
+    const inputType = normalizeText(element.getAttribute?.('type') || element.type || '').toLowerCase();
+    const role = normalizeText(element.getAttribute?.('role') || '').toLowerCase();
+    const hasExplicitClickHandler = Boolean(element.getAttribute?.('onclick')) || typeof element.onclick === 'function';
+    const tabIndex = Number(element.getAttribute?.('tabindex') || element.tabIndex || -1);
+    const isInteractiveTrigger = tagName === 'button'
+      || tagName === 'input'
+      || tagName === 'a'
+      || role === 'button'
+      || role === 'link'
+      || hasExplicitClickHandler
+      || tabIndex >= 0;
+    const descendantTriggerControls = !isInteractiveTrigger
+      ? collectLimitedMatches(
+          element,
+          'button, a, input, [role="button"], [role="link"]',
+          12,
+        ).filter((node) => node !== element && computeElementVisibility(node).visible).length
+      : 0;
+    if (options.completionKind && !normalizedExpectedText && !isInteractiveTrigger && descendantTriggerControls > 0) {
+      return -1;
+    }
+    if (tagName === 'button') {
+      score += 24;
+    } else if (tagName === 'input') {
+      score += 20;
+    } else if (tagName === 'a') {
+      score += 18;
+    } else if (tagName === 'label') {
+      score += 8;
+    }
+    if (role === 'button' || role === 'link') {
+      score += 14;
+    }
+    if (hasExplicitClickHandler || tabIndex >= 0) {
+      score += 10;
+    }
+    if (inputType === 'submit' || inputType === 'button') {
+      score += 14;
+    }
+    if (!visibility.disabled) {
+      score += 6;
+    }
+    if (!visibility.readonly) {
+      score += 2;
+    }
+
+    if (expectedCompact) {
+      const ownExactMatch = ownText === normalizedExpectedText || ownCompact === expectedCompact;
+      const exactMatch = ownExactMatch || candidateText === normalizedExpectedText || candidateCompact === expectedCompact;
+      const looseMatch = Boolean(
+        candidateCompact
+        && (
+          candidateCompact.includes(expectedCompact)
+          || expectedCompact.includes(candidateCompact)
+        ),
+      );
+      if (exactMatch) {
+        score += 140;
+      } else if (!exact && looseMatch) {
+        score += 64;
+      } else if (!options.completionKind) {
+        return -1;
+      }
+      if (descendantTriggerControls > 0 && !ownExactMatch) {
+        score -= 180;
+      }
+    }
+
+    const intentText = readTriggerCandidateIntentText(element);
+    if (options.completionKind === 'draft' && hasDraftCompletionIntent(intentText)) {
+      score += 120;
+    }
+    if (options.completionKind === 'submitted' && hasSubmittedCompletionIntent(intentText)) {
+      score += 120;
+    }
+    if (!candidateText && !intentText) {
+      return -1;
+    }
+    return score;
+  };
+  let bestMatch = null;
+  const consider = (element, entry, source) => {
+    const baseScore = scoreTriggerElementCandidate(
+      element,
+      normalizeText(trigger?.text),
+      {
+        exact: trigger?.exact !== false,
+        completionKind,
+      },
+    );
+    if (baseScore < 0) {
+      return;
+    }
+    const rootDocumentTriggerScoreBoost = !trigger?.scope && rootDocuments.includes(entry) ? 18 : 0;
+    const score = baseScore + rootDocumentTriggerScoreBoost;
+    if (!bestMatch || score > bestMatch.score) {
+      bestMatch = {
+        score,
+        source,
+        element,
+        document: entry.document,
+        window: entry.window,
+      };
+    }
+  };
   for (const entry of candidates) {
     const scope = entry?.document;
     if (!scope) {
@@ -1692,38 +2500,63 @@ const resolveTriggerElement = (trigger, rootDocuments, frameDocuments) => {
     if (trigger?.selector) {
       const selectorMatch = scope.querySelector(trigger.selector);
       if (selectorMatch) {
-        return { element: selectorMatch, document: scope, window: entry.window };
+        consider(selectorMatch, entry, 'selector');
       }
     }
   }
   const expectedText = normalizeText(trigger?.text);
-  if (!expectedText) {
-    return null;
-  }
-  const exact = trigger?.exact !== false;
   for (const entry of candidates) {
     const scope = entry?.document;
-    const nodes = Array.from(scope.querySelectorAll('button, a, span, div, input')).filter((element) => {
-      const text = normalizeText(
-        ('value' in element && typeof element.value === 'string' ? element.value : '')
-        || element.textContent
-        || element.getAttribute('title')
-        || element.getAttribute('aria-label')
-        || ''
-      );
-      return exact ? text === expectedText : false;
-    });
-    if (nodes[0]) {
-      return { element: nodes[0], document: scope, window: entry.window };
+    if (!scope) {
+      continue;
+    }
+    const nodes = collectLimitedMatches(
+      scope,
+      'button, a, input, [role="button"], [role="link"], label, span, div',
+      runtimeLimits.maxConfirmButtonNodes,
+    );
+    for (const element of nodes) {
+      consider(element, entry, 'semantic');
     }
   }
-  return null;
+  return bestMatch ? {
+    element: bestMatch.element,
+    document: bestMatch.document,
+    window: bestMatch.window,
+  } : null;
 };
 const ensureCaptureStore = (windows, actionPattern) => {
   const pattern = actionPattern ? new RegExp(String(actionPattern), 'i') : null;
+  const captureTriggerPolicy = normalizeText(options.capture?.triggerPolicy || 'click_first').toLowerCase();
+  const shouldPassThroughNonTerminalByDefault = captureTriggerPolicy === 'click_first'
+    || captureTriggerPolicy === 'always_click';
+  const stubNonTerminalNetwork = options.capture?.stubNonTerminalNetwork !== undefined
+    ? options.capture.stubNonTerminalNetwork !== false
+    : (
+        options.capture?.allowRealNonTerminalNetwork !== true
+        && !shouldPassThroughNonTerminalByDefault
+      );
   const store = window.__uniflowSubmitCaptureStore || {
     events: [],
     matches: [],
+    dialogs: [],
+  };
+  if (!Array.isArray(store.dialogs)) {
+    store.dialogs = [];
+  }
+  const attachActiveTriggerContext = (record) => {
+    const activeTrigger = store.activeTriggerContext && typeof store.activeTriggerContext === 'object'
+      ? store.activeTriggerContext
+      : null;
+    if (!activeTrigger) {
+      return record;
+    }
+    return {
+      ...record,
+      triggerLabel: normalizeText(activeTrigger.label || ''),
+      triggerIntentText: normalizeText(activeTrigger.intentText || ''),
+      triggerCompletionKind: normalizeCompletionKind(activeTrigger.completionKind),
+    };
   };
   window.__uniflowSubmitCaptureStore = store;
   for (const currentWindow of windows) {
@@ -1737,13 +2570,28 @@ const ensureCaptureStore = (windows, actionPattern) => {
     const originalOpen = currentWindow.XMLHttpRequest?.prototype?.open;
     const originalSend = currentWindow.XMLHttpRequest?.prototype?.send;
     const originalSetRequestHeader = currentWindow.XMLHttpRequest?.prototype?.setRequestHeader;
+    const originalAlert = currentWindow.alert;
+    const originalConfirm = currentWindow.confirm;
+    const originalPrompt = currentWindow.prompt;
     const recordRequest = (record) => {
-      store.events.push(record);
-      if (shouldMatchCaptureRecord(record, pattern)) {
-        store.matches.push(record);
+      const enrichedRecord = attachActiveTriggerContext(record);
+      store.events.push(enrichedRecord);
+      if (shouldMatchCaptureRecord(enrichedRecord, pattern)) {
+        store.matches.push(enrichedRecord);
         return true;
       }
       return false;
+    };
+    const recordNativeDialog = (kind, message, defaultValue) => {
+      const text = normalizeText(message);
+      const normalizedKind = normalizeText(kind || 'dialog').toLowerCase() || 'dialog';
+      store.dialogs.push({
+        kind: normalizedKind,
+        message: text,
+        defaultValue: normalizeText(defaultValue),
+        at: Date.now(),
+        origin: normalizeText(currentWindow.location?.origin || ''),
+      });
     };
     const recordSubmission = function (form, type = 'form.submit') {
       const ownerWindow = form?.ownerDocument?.defaultView || currentWindow;
@@ -1765,7 +2613,7 @@ const ensureCaptureStore = (windows, actionPattern) => {
         return;
       }
       const matched = recordSubmission(form, 'form.submit_event');
-      if (matched) {
+      if (matched || stubNonTerminalNetwork) {
         event.preventDefault?.();
         event.stopPropagation?.();
         event.stopImmediatePropagation?.();
@@ -1777,7 +2625,13 @@ const ensureCaptureStore = (windows, actionPattern) => {
       // ignore inaccessible documents
     }
     currentWindow.HTMLFormElement.prototype.submit = function () {
-      recordSubmission(this, 'form.submit');
+      const matched = recordSubmission(this, 'form.submit');
+      if (matched || stubNonTerminalNetwork) {
+        return undefined;
+      }
+      if (typeof originalSubmit === 'function') {
+        return originalSubmit.call(this);
+      }
       return undefined;
     };
     currentWindow.HTMLFormElement.prototype.requestSubmit = function (submitter) {
@@ -1812,7 +2666,7 @@ const ensureCaptureStore = (windows, actionPattern) => {
           ownerWindow: currentWindow,
         });
         const matched = recordRequest(record);
-        if (matched) {
+        if (matched || stubNonTerminalNetwork) {
           const stub = createStubResponsePayload(record);
           return new currentWindow.Response(stub.body, {
             status: 200,
@@ -1854,7 +2708,7 @@ const ensureCaptureStore = (windows, actionPattern) => {
           ownerWindow: currentWindow,
         });
         const matched = recordRequest(record);
-        if (!matched) {
+        if (!matched && !stubNonTerminalNetwork) {
           return originalSend.apply(this, arguments);
         }
         const stub = createStubResponsePayload(record);
@@ -1885,8 +2739,37 @@ const ensureCaptureStore = (windows, actionPattern) => {
         return undefined;
       };
     }
+    if (typeof originalAlert === 'function') {
+      currentWindow.alert = function (message) {
+        recordNativeDialog('alert', message);
+        return undefined;
+      };
+    }
+    if (typeof originalConfirm === 'function') {
+      currentWindow.confirm = function (message) {
+        recordNativeDialog('confirm', message);
+        return true;
+      };
+    }
+    if (typeof originalPrompt === 'function') {
+      currentWindow.prompt = function (message, defaultValue) {
+        recordNativeDialog('prompt', message, defaultValue);
+        return defaultValue === undefined || defaultValue === null ? '' : String(defaultValue);
+      };
+    }
     currentWindow.__uniflowSubmitCaptureStoreInstalled = true;
     currentWindow.__uniflowSubmitCaptureStore = store;
+    currentWindow.__uniflowNativeDialogRestore = () => {
+      if (typeof originalAlert === 'function') {
+        currentWindow.alert = originalAlert;
+      }
+      if (typeof originalConfirm === 'function') {
+        currentWindow.confirm = originalConfirm;
+      }
+      if (typeof originalPrompt === 'function') {
+        currentWindow.prompt = originalPrompt;
+      }
+    };
     currentWindow.__uniflowSubmitCaptureStoreRestore = () => {
       if (typeof originalSubmit === 'function') {
         currentWindow.HTMLFormElement.prototype.submit = originalSubmit;
@@ -1906,6 +2789,7 @@ const ensureCaptureStore = (windows, actionPattern) => {
       if (typeof originalSetRequestHeader === 'function') {
         currentWindow.XMLHttpRequest.prototype.setRequestHeader = originalSetRequestHeader;
       }
+      currentWindow.__uniflowNativeDialogRestore?.();
       try {
         currentWindow.document?.removeEventListener?.('submit', submitEventListener, false);
       } catch {
@@ -1918,6 +2802,7 @@ const ensureCaptureStore = (windows, actionPattern) => {
 };
 
 const options = context.step?.options || {};
+mergeRuntimeLimits(options.runtimeLimits || options.limits);
 const output = options.output || {};
 const captureKey = output.captureKey || 'submitCapture';
 const fieldsKey = output.fieldsKey || 'submitFields';
@@ -1926,6 +2811,7 @@ const filledFieldsKey = output.filledFieldsKey || 'filledFields';
 const captureEventCountKey = output.captureEventCountKey || 'captureEventCount';
 const captureCandidatesKey = output.captureCandidatesKey || 'submitCaptureCandidates';
 const captureEventsKey = output.captureEventsKey || 'submitCaptureEvents';
+const captureFailureKey = output.captureFailureKey || 'submitCaptureFailure';
 const bodyModeKey = output.bodyModeKey || 'submitBodyMode';
 const originKey = output.originKey || 'submitOrigin';
 const attachmentFieldMapKey = output.attachmentFieldMapKey || 'attachmentFieldMap';
@@ -1936,15 +2822,28 @@ const postSubmitSignalsKey = output.postSubmitSignalsKey || 'postSubmitSignals';
 const resolvedFieldBindingsKey = output.resolvedFieldBindingsKey || 'resolvedFieldBindings';
 const resolvedFieldMappingsKey = output.resolvedFieldMappingsKey || 'resolvedFieldMappings';
 const branchObservationsKey = output.branchObservationsKey || 'branchObservations';
+const timingsKey = output.timingsKey || 'submitCaptureTimings';
 const rootDocuments = getAccessibleDocuments().filter((entry) => entry.document === document);
 const frameDocuments = resolveDocuments(options.frame);
 const allWindows = getAccessibleWindows();
 const captureStore = ensureCaptureStore(allWindows, options.capture?.actionPattern);
 const previousMatchCount = captureStore.matches.length;
 const previousEventCount = captureStore.events.length;
+const previousDialogCount = Array.isArray(captureStore.dialogs) ? captureStore.dialogs.length : 0;
 const fieldMappings = Array.isArray(options.fieldMappings) ? options.fieldMappings : [];
 const fileMappings = Array.isArray(options.fileMappings) ? options.fileMappings : [];
-const filledFields = {};
+const priorExtractedValues = context.extractedValues && typeof context.extractedValues === 'object'
+  ? context.extractedValues
+  : {};
+const priorFilledFields = priorExtractedValues.filledFields && typeof priorExtractedValues.filledFields === 'object' && !Array.isArray(priorExtractedValues.filledFields)
+  ? priorExtractedValues.filledFields
+  : {};
+const priorFieldOutcomes = priorExtractedValues.fieldOutcomes && typeof priorExtractedValues.fieldOutcomes === 'object' && !Array.isArray(priorExtractedValues.fieldOutcomes)
+  ? priorExtractedValues.fieldOutcomes
+  : {};
+const filledFields = { ...priorFilledFields };
+const priorFieldOutcomeEntries = Object.entries(priorFieldOutcomes).filter((entry) =>
+  entry[1] && typeof entry[1] === 'object' && !Array.isArray(entry[1]));
 const attachmentFieldMap = {};
 const resolvedFieldBindings = [];
 const resolvedFieldBindingIndex = {};
@@ -1955,6 +2854,23 @@ const pickerInteractions = [];
 const pickerInteractionIndex = {};
 const postSubmitSignals = [];
 const postSubmitSignalIndex = {};
+const phaseTimings = {};
+const phaseCounters = {};
+const recordPhase = (name, startedAt, extra) => {
+  const endedAt = nowMs();
+  const safeStart = typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : endedAt;
+  phaseTimings[name] = Math.max(0, endedAt - safeStart);
+  if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+    phaseCounters[name] = {
+      ...(phaseCounters[name] && typeof phaseCounters[name] === 'object' && !Array.isArray(phaseCounters[name])
+        ? phaseCounters[name]
+        : {}),
+      ...extra,
+    };
+  }
+  return endedAt;
+};
+const totalStartedAt = nowMs();
 const computeElementVisibility = (element) => {
   if (!element) {
     return {
@@ -1986,7 +2902,7 @@ const countVisibleDescendants = (element, selector) => {
   if (!element?.querySelectorAll) {
     return 0;
   }
-  return Array.from(element.querySelectorAll(selector))
+  return collectLimitedMatches(element, selector, runtimeLimits.maxSemanticFieldNodes)
     .filter((candidate) => computeElementVisibility(candidate).visible)
     .length;
 };
@@ -2012,6 +2928,14 @@ const readPostSubmitSignalText = (element) => normalizeText(
   || element?.getAttribute?.('title')
   || ''
 );
+const normalizeFeedbackText = (value) => normalizeText(value).slice(0, 240);
+const isLikelyFeedbackText = (value) => {
+  const text = normalizeFeedbackText(value);
+  if (!text || text.length < 2 || text.length > 240) {
+    return false;
+  }
+  return /(required|invalid|error|warning|failed|failure|success|saved|submitted|complete|please|missing|format|type|confirm|continue|必填|不能为空|不正确|错误|失败|成功|保存|提交|完成|确认|确定|继续|请选择|请填写|请上传|格式|类型|校验|验证|缺失|未通过|待发|草稿)/iu.test(text);
+};
 const buildPostSubmitSignalFingerprint = (element) => {
   const role = normalizeText(element?.getAttribute?.('role') || element?.tagName || '').toLowerCase();
   const identity = normalizeText(
@@ -2029,28 +2953,49 @@ const snapshotPostSubmitSignalCandidates = () => {
   const documents = getAccessibleDocuments();
   const seen = new Set();
   const entries = [];
+  const scanMode = normalizeText(options.capture?.signalScanMode || 'minimal').toLowerCase();
+  const selectors = scanMode === 'full'
+    ? [
+        'dialog',
+        '[role="dialog"]',
+        '[role="alertdialog"]',
+        '[role="alert"]',
+        '[role="status"]',
+        '[aria-live]',
+        'input:not([type="hidden"])',
+        'textarea',
+        'select',
+        'button',
+        'a',
+        '[role="button"]',
+        '[role="link"]',
+        '[role="checkbox"]',
+        '[role="radio"]',
+        '[role="textbox"]',
+        '[role="combobox"]',
+      ].join(', ')
+    : [
+        'dialog',
+        '[role="dialog"]',
+        '[role="alertdialog"]',
+        '[role="alert"]',
+        '[role="status"]',
+        '[aria-live]',
+      ].join(', ');
+  const maxRoots = Math.max(10, Math.min(Number(options.capture?.maxSignalRoots || (scanMode === 'full' ? 200 : 60)), 800));
+  const maxNodes = Math.max(50, Math.min(Number(options.capture?.maxSignalNodes || (scanMode === 'full' ? 5000 : 800)), 40000));
+  const scanTimeoutMs = Math.max(100, Math.min(Number(options.capture?.signalScanTimeoutMs || (scanMode === 'full' ? 4000 : 1200)), 15000));
+  const scanStartedAt = Date.now();
   for (const entry of documents) {
+    if (entries.length >= maxRoots || (Date.now() - scanStartedAt) > scanTimeoutMs) {
+      break;
+    }
     const doc = entry.document;
-    const nodes = Array.from(doc.querySelectorAll([
-      'dialog',
-      '[role="dialog"]',
-      '[role="alertdialog"]',
-      '[role="alert"]',
-      '[role="status"]',
-      '[aria-live]',
-      'input:not([type="hidden"])',
-      'textarea',
-      'select',
-      'button',
-      'a',
-      '[role="button"]',
-      '[role="link"]',
-      '[role="checkbox"]',
-      '[role="radio"]',
-      '[role="textbox"]',
-      '[role="combobox"]',
-    ].join(', ')));
+    const nodes = collectLimitedMatches(doc, selectors, maxNodes);
     for (const node of nodes) {
+      if (entries.length >= maxRoots || (Date.now() - scanStartedAt) > scanTimeoutMs) {
+        break;
+      }
       const root = resolvePostSubmitSignalRoot(node);
       if (!root || seen.has(root) || !computeElementVisibility(root).visible) {
         continue;
@@ -2062,6 +3007,70 @@ const snapshotPostSubmitSignalCandidates = () => {
       seen.add(root);
       entries.push({
         element: root,
+        fingerprint,
+      });
+    }
+  }
+  return entries;
+};
+const snapshotFeedbackSignals = (baselineFingerprints = new Set()) => {
+  const documents = getAccessibleDocuments();
+  const seen = new Set();
+  const entries = [];
+  const selectors = [
+    'dialog',
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[role="alert"]',
+    '[role="status"]',
+    '[aria-live]',
+    '.error',
+    '.errors',
+    '.errorMsg',
+    '.error-msg',
+    '.warning',
+    '.warn',
+    '.message',
+    '.msg',
+    '.notice',
+    '.tip',
+    '.tips',
+    '.toast',
+    '.alert',
+    '.validation',
+    '.invalid',
+    '.required',
+    'table',
+    'tr',
+    'td',
+    'th',
+    'span',
+    'div',
+  ].join(', ');
+  for (const entry of documents) {
+    if (entries.length >= runtimeLimits.maxFeedbackRoots) {
+      break;
+    }
+    const doc = entry.document;
+    const nodes = collectLimitedMatches(doc, selectors, runtimeLimits.maxFeedbackNodes);
+    for (const node of nodes) {
+      if (entries.length >= runtimeLimits.maxFeedbackRoots) {
+        break;
+      }
+      if (!node || seen.has(node) || !computeElementVisibility(node).visible) {
+        continue;
+      }
+      const message = normalizeFeedbackText(readPostSubmitSignalText(node));
+      if (!isLikelyFeedbackText(message)) {
+        continue;
+      }
+      const fingerprint = buildPostSubmitSignalFingerprint(node) || message;
+      if (!fingerprint || baselineFingerprints.has(fingerprint)) {
+        continue;
+      }
+      seen.add(node);
+      entries.push({
+        element: node,
         fingerprint,
       });
     }
@@ -2116,7 +3125,8 @@ const capturePostSubmitSignal = (element) => {
   const actionDescendants = countVisibleDescendants(element, 'button, a, [role="button"], [role="link"]');
   const modalLike = ['dialog', 'alertdialog', 'alert'].includes(role);
   const required = uploadDescendants > 0 || fieldLikeDescendants > 0;
-  const blocking = required || (modalLike ? actionDescendants > 2 : actionDescendants > 0);
+  const feedbackLike = isLikelyFeedbackText(message);
+  const blocking = required || feedbackLike || (modalLike ? actionDescendants > 2 : actionDescendants > 0);
   const pending = !blocking && !modalLike && actionDescendants > 0 && Boolean(message);
   upsertPostSubmitSignal({
     fieldKey: normalizeText(
@@ -2134,7 +3144,30 @@ const capturePostSubmitSignal = (element) => {
     blocking,
     pending,
     required,
+    feedback: feedbackLike,
   });
+};
+const captureNativeDialogSignals = (fromIndex = 0) => {
+  const dialogs = Array.isArray(captureStore.dialogs)
+    ? captureStore.dialogs.slice(Math.max(0, Number(fromIndex || 0)))
+    : [];
+  for (const dialog of dialogs) {
+    const message = normalizeFeedbackText(dialog?.message || '');
+    if (!message) {
+      continue;
+    }
+    upsertPostSubmitSignal({
+      actionType: 'native_dialog',
+      label: normalizeText(dialog?.kind || 'dialog'),
+      message,
+      signal: message,
+      blocking: true,
+      pending: false,
+      required: false,
+      feedback: isLikelyFeedbackText(message),
+      nativeDialog: true,
+    });
+  }
 };
 const upsertBranchObservation = (observation) => {
   if (!observation || typeof observation !== 'object') {
@@ -2239,17 +3272,253 @@ const upsertResolvedFieldBinding = (binding) => {
     ...nextBinding,
   };
 };
+const fieldIdentityMatches = (left, right) => {
+  const normalizedLeft = normalizeText(left).replace(/[：:]+$/g, '').trim();
+  const normalizedRight = normalizeText(right).replace(/[：:]+$/g, '').trim();
+  if (!normalizedLeft || !normalizedRight) {
+    return false;
+  }
+  return normalizedLeft === normalizedRight
+    || normalizedLeft.startsWith(normalizedRight)
+    || normalizedRight.startsWith(normalizedLeft);
+};
+const readFieldOutcomeIdentities = (outcome) => Array.from(new Set([
+  normalizeText(outcome?.requestFieldKey || ''),
+  normalizeText(outcome?.requestFieldLabel || ''),
+  normalizeText(outcome?.requestFieldSelector || ''),
+  normalizeText(outcome?.actualFieldKey || ''),
+  normalizeText(outcome?.actualFieldLabel || ''),
+  normalizeText(outcome?.actualFieldId || ''),
+  normalizeText(outcome?.actualFieldName || ''),
+  normalizeText(outcome?.actualFieldSelector || ''),
+  normalizeText(outcome?.fieldKey || ''),
+  normalizeText(outcome?.fieldLabel || outcome?.label || ''),
+  normalizeText(outcome?.fieldName || ''),
+  normalizeText(outcome?.fieldId || ''),
+  normalizeText(outcome?.fieldSelector || outcome?.selector || ''),
+].filter(Boolean)));
+const findPriorFieldOutcomeForHint = (hint) => {
+  const hintLabel = normalizeText(hint?.label || '');
+  if (!hintLabel) {
+    return null;
+  }
+  for (const [, rawOutcome] of priorFieldOutcomeEntries) {
+    const outcome = rawOutcome && typeof rawOutcome === 'object' ? rawOutcome : null;
+    if (!outcome || !isSuccessfulFieldOutcome(outcome)) {
+      continue;
+    }
+    const identities = readFieldOutcomeIdentities(outcome);
+    if (identities.some((identity) => fieldIdentityMatches(identity, hintLabel))) {
+      return outcome;
+    }
+  }
+  return null;
+};
+const resolveFeedbackRepairTarget = (documents, hint) => {
+  const directTarget = resolveNamedElement(documents, { label: hint?.label }, { allowFileInput: false });
+  if (directTarget?.element) {
+    return {
+      ...directTarget,
+      source: 'feedback_label',
+    };
+  }
+
+  const outcome = findPriorFieldOutcomeForHint(hint);
+  const selector = normalizeText(
+    outcome?.actualFieldSelector
+    || outcome?.fieldSelector
+    || outcome?.selector
+    || outcome?.requestFieldSelector
+    || '',
+  );
+  if (!selector) {
+    return null;
+  }
+
+  const outcomeTarget = resolveNamedElement(documents, {
+    selector,
+    id: outcome?.actualFieldId || outcome?.fieldId,
+    name: outcome?.actualFieldName || outcome?.fieldName,
+    label: outcome?.actualFieldLabel || outcome?.fieldLabel || hint?.label,
+  }, { allowFileInput: false });
+  if (!outcomeTarget?.element) {
+    return null;
+  }
+
+  return {
+    ...outcomeTarget,
+    source: 'prior_field_outcome',
+    outcome,
+  };
+};
+const readElementCurrentValue = (element) => {
+  if (!element) {
+    return '';
+  }
+  if (typeof element.value === 'string') {
+    return element.value;
+  }
+  return String(element.textContent || '').trim();
+};
+const restoreElementValue = (element, previousValue) => {
+  if (!element) {
+    return false;
+  }
+  const nextValue = typeof previousValue === 'string' ? previousValue : '';
+  if ('value' in element) {
+    element.value = nextValue;
+  } else {
+    element.textContent = nextValue;
+  }
+  dispatchFieldEvents(element);
+  return readElementCurrentValue(element) === nextValue;
+};
+const revertSupersededFieldTargets = (mapping, target, currentValue) => {
+  const fieldKey = normalizeText(mapping?.fieldKey || '');
+  if (!fieldKey || !target) {
+    return [];
+  }
+  const reverted = [];
+  const nextFieldIdentities = Array.from(new Set([
+    fieldKey,
+    normalizeText(mapping?.target?.label || ''),
+    normalizeText(mapping?.target?.text || ''),
+    normalizeText(mapping?.target?.name || ''),
+    normalizeText(mapping?.target?.id || ''),
+    normalizeText(mapping?.target?.selector || ''),
+  ].filter(Boolean)));
+  for (const [, rawOutcome] of priorFieldOutcomeEntries) {
+    const outcome = rawOutcome && typeof rawOutcome === 'object' ? rawOutcome : null;
+    if (!outcome) {
+      continue;
+    }
+    const outcomeIdentities = readFieldOutcomeIdentities(outcome);
+    if (!outcomeIdentities.some((identity) => nextFieldIdentities.some((candidate) => fieldIdentityMatches(identity, candidate)))) {
+      continue;
+    }
+    const previousSelector = normalizeText(
+      outcome.actualFieldSelector
+      || outcome.requestFieldSelector
+      || outcome.fieldSelector
+      || outcome.selector
+      || '',
+    );
+    if (!previousSelector || fieldIdentityMatches(previousSelector, mapping?.target?.selector || '')) {
+      continue;
+    }
+    const previousFieldKey = normalizeText(outcome.requestFieldKey || outcome.actualFieldKey || outcome.fieldKey || fieldKey);
+    const previousMatches = resolveNamedElement(
+      frameDocuments.length > 0 ? frameDocuments : rootDocuments,
+      {
+        selector: previousSelector,
+        label: outcome.actualFieldLabel || outcome.fieldLabel || outcome.label,
+        name: outcome.actualFieldName || outcome.fieldName,
+        id: outcome.actualFieldId || outcome.fieldId,
+      },
+      { allowFileInput: false },
+    );
+    const previousElement = previousMatches?.element;
+    if (!previousElement || previousElement === target) {
+      continue;
+    }
+    const beforeValue = readElementCurrentValue(previousElement);
+    if (normalizeText(beforeValue) !== normalizeText(currentValue)) {
+      continue;
+    }
+    const restored = restoreElementValue(previousElement, outcome.previousValue);
+    reverted.push({
+      selector: previousSelector,
+      restored,
+      previousValue: typeof outcome.previousValue === 'string' ? outcome.previousValue : '',
+      fieldKey: previousFieldKey,
+    });
+  }
+  return reverted;
+};
+const isSuccessfulFieldOutcome = (outcome) => {
+  const state = normalizeText(outcome?.state || '').toLowerCase();
+  return state === 'filled'
+    || state === 'choice_selected'
+    || state === 'upload_attached'
+    || state === 'system_derived';
+};
+const isFieldAlreadySatisfied = (mapping, targetKey) => {
+  const candidates = Array.from(new Set([
+    normalizeText(mapping?.fieldKey || ''),
+    normalizeText(mapping?.target?.label || ''),
+    normalizeText(mapping?.target?.text || ''),
+    normalizeText(mapping?.target?.name || ''),
+    normalizeText(mapping?.target?.id || ''),
+    normalizeText(mapping?.target?.selector || ''),
+    normalizeText(targetKey || ''),
+  ].filter(Boolean)));
+  return candidates.some((candidate) =>
+    priorFilledFields[candidate] === true
+    || isSuccessfulFieldOutcome(priorFieldOutcomes[candidate]));
+};
+
+const fillPhaseStartedAt = nowMs();
+let fieldMappingCount = 0;
+let executableMappingCount = 0;
+let attemptedFieldFillCount = 0;
+let successfulFieldFillCount = 0;
+let skippedSatisfiedMappingCount = 0;
+let missingTargetMappingCount = 0;
+let missingValueMappingCount = 0;
+let budgetSkippedMappingCount = 0;
+let fillLoopIterations = 0;
+let fillBudgetExceeded = false;
+const isFillBudgetExceeded = () => nowMs() - fillPhaseStartedAt > runtimeLimits.fillBudgetMs;
 
 for (const mapping of fieldMappings) {
+  if (isFillBudgetExceeded()) {
+    fillBudgetExceeded = true;
+    budgetSkippedMappingCount += 1;
+    continue;
+  }
+  fillLoopIterations += 1;
+  if (fillLoopIterations % runtimeLimits.yieldEvery === 0) {
+    await wait(0);
+  }
+  fieldMappingCount += 1;
+  if (isFieldAlreadySatisfied(mapping, mapping?.target?.id || mapping?.target?.name || mapping?.target?.label || mapping?.target?.selector || mapping?.fieldKey)) {
+    skippedSatisfiedMappingCount += 1;
+    const fieldKey = normalizeText(mapping?.fieldKey || '');
+    const targetKey = mapping?.target?.id
+      || mapping?.target?.name
+      || mapping?.target?.label
+      || mapping?.target?.selector
+      || mapping?.fieldKey
+      || 'unknown';
+    filledFields[targetKey] = true;
+    if (fieldKey) {
+      filledFields[fieldKey] = true;
+    }
+    if (mapping?.target?.label) {
+      filledFields[mapping.target.label] = true;
+    }
+    continue;
+  }
   const executableMappings = resolveExecutableMappings(
     frameDocuments.length > 0 ? frameDocuments : rootDocuments,
     mapping,
   );
+  executableMappingCount += executableMappings.length;
   for (const executable of executableMappings) {
+    if (isFillBudgetExceeded()) {
+      fillBudgetExceeded = true;
+      budgetSkippedMappingCount += 1;
+      break;
+    }
+    fillLoopIterations += 1;
+    if (fillLoopIterations % runtimeLimits.yieldEvery === 0) {
+      await wait(0);
+    }
     const nextMapping = executable?.mapping || mapping;
+    const resolutionTarget = withResolutionTargetHints(nextMapping?.target, nextMapping);
     const targetMatch = executable?.targetMatch || resolveNamedElement(
       frameDocuments.length > 0 ? frameDocuments : rootDocuments,
-      nextMapping?.target,
+      resolutionTarget,
       { allowFileInput: false },
     );
     const target = targetMatch?.element;
@@ -2260,11 +3529,26 @@ for (const mapping of fieldMappings) {
       || nextMapping?.fieldKey
       || 'unknown';
     const fieldKey = normalizeText(nextMapping?.fieldKey || '');
+    if (isFieldAlreadySatisfied(nextMapping, targetKey)) {
+      filledFields[targetKey] = true;
+      if (fieldKey) {
+        filledFields[fieldKey] = true;
+      }
+      if (nextMapping?.target?.label) {
+        filledFields[nextMapping.target.label] = true;
+      }
+      continue;
+    }
     const resolvedValue = resolveSourceValue(nextMapping);
     if (fieldKey && filledFields[fieldKey] === undefined) {
       filledFields[fieldKey] = false;
     }
     if (!target || resolvedValue === undefined || resolvedValue === null) {
+      if (!target) {
+        missingTargetMappingCount += 1;
+      } else {
+        missingValueMappingCount += 1;
+      }
       filledFields[targetKey] = false;
       continue;
     }
@@ -2279,13 +3563,49 @@ for (const mapping of fieldMappings) {
     if (resolvedTarget?.binding) {
       upsertResolvedFieldBinding(resolvedTarget.binding);
     }
+    attemptedFieldFillCount += 1;
     const filled = await fillMappedField(target, resolvedValue, nextMapping);
+    if (filled) {
+      successfulFieldFillCount += 1;
+      const revertedTargets = revertSupersededFieldTargets(nextMapping, target, normalizeValue(resolvedValue));
+      if (revertedTargets.length > 0) {
+        for (const revertedTarget of revertedTargets) {
+          const revertedKey = normalizeText(revertedTarget?.fieldKey || '');
+          const revertedSelector = normalizeText(revertedTarget?.selector || '');
+          if (revertedKey) {
+            filledFields[revertedKey] = false;
+          }
+          if (revertedSelector) {
+            filledFields[revertedSelector] = false;
+          }
+        }
+        upsertBranchObservation({
+          fieldKey,
+          targetLabel: normalizeText(nextMapping?.target?.label || ''),
+          targetSelector: normalizeText(nextMapping?.target?.selector || ''),
+          branchType: 'superseded_target_reverted',
+          revertedTargets,
+        });
+      }
+    }
     filledFields[targetKey] = filled;
     if (fieldKey) {
       filledFields[fieldKey] = Boolean(filledFields[fieldKey]) || filled;
     }
   }
 }
+recordPhase('fill_fields', fillPhaseStartedAt, {
+  fieldMappingCount,
+  executableMappingCount,
+  attemptedFieldFillCount,
+  successfulFieldFillCount,
+  skippedSatisfiedMappingCount,
+	  missingTargetMappingCount,
+	  missingValueMappingCount,
+  budgetSkippedMappingCount,
+  fillBudgetExceeded,
+  fillBudgetMs: runtimeLimits.fillBudgetMs,
+});
 
 for (const mapping of fileMappings) {
   const targetMatch = resolveNamedElement(
@@ -2306,6 +3626,21 @@ for (const mapping of fileMappings) {
     || '',
   );
   const fieldKey = normalizeText(mapping?.fieldKey || mapping?.source || '');
+  const targetKey = mapping?.target?.id
+    || mapping?.target?.name
+    || mapping?.target?.label
+    || mapping?.target?.selector
+    || fieldKey
+    || 'unknown';
+  if (isFieldAlreadySatisfied(mapping, targetKey)) {
+    if (fieldKey) {
+      filledFields[fieldKey] = true;
+    }
+    if (mapping?.target?.label) {
+      filledFields[mapping.target.label] = true;
+    }
+    continue;
+  }
   const resolvedTarget = target
     ? buildResolvedTargetDescriptor(target, mapping?.target, {
         ...mapping,
@@ -2338,48 +3673,167 @@ for (const mapping of fileMappings) {
   }
 }
 
+const preTriggerStartedAt = nowMs();
 await wait(Number(options.beforeTriggerDelayMs || 500));
+recordPhase('pre_trigger_wait', preTriggerStartedAt, {
+  beforeTriggerDelayMs: Number(options.beforeTriggerDelayMs || 500),
+});
+
+const baselineSignalsStartedAt = nowMs();
 const baselinePostSubmitSignals = snapshotPostSubmitSignalCandidates();
-const triggerMatch = resolveTriggerElement(options.trigger, rootDocuments, frameDocuments);
+const baselineFeedbackSignals = snapshotFeedbackSignals();
+recordPhase('baseline_post_submit_signals', baselineSignalsStartedAt, {
+  baselineSignalRoots: Array.isArray(baselinePostSubmitSignals) ? baselinePostSubmitSignals.length : 0,
+  baselineFeedbackRoots: Array.isArray(baselineFeedbackSignals) ? baselineFeedbackSignals.length : 0,
+});
+
+const completionKind = normalizeCompletionKind(options.completionKind || options.capture?.completionKind);
+const triggerResolveStartedAt = nowMs();
+const triggerMatch = resolveTriggerElement({
+  ...(options.trigger || {}),
+  completionKind,
+}, rootDocuments, frameDocuments);
 const trigger = triggerMatch?.element;
 if (!trigger) {
   throw new Error('Configured submit trigger not found');
 }
-if (typeof trigger.click === 'function') {
+const triggerLabel = normalizeText(
+  extractElementLabel(trigger)
+  || ('value' in trigger && typeof trigger.value === 'string' ? trigger.value : '')
+  || trigger.textContent
+  || trigger.getAttribute?.('aria-label')
+  || trigger.getAttribute?.('title')
+  || '',
+);
+const triggerIntentText = normalizeText([
+  triggerLabel,
+  trigger.getAttribute?.('id'),
+  trigger.getAttribute?.('name'),
+  trigger.getAttribute?.('class'),
+  trigger.getAttribute?.('type'),
+  trigger.getAttribute?.('role'),
+  trigger.getAttribute?.('href'),
+  trigger.getAttribute?.('onclick'),
+  trigger.getAttribute?.('data-action'),
+  trigger.getAttribute?.('data-method'),
+  trigger.getAttribute?.('data-operation'),
+].filter(Boolean).join('\n'));
+captureStore.activeTriggerContext = {
+  label: triggerLabel,
+  intentText: triggerIntentText,
+  completionKind,
+};
+recordPhase('resolve_trigger', triggerResolveStartedAt, {
+  triggerScope: normalizeText(options.trigger?.scope || ''),
+  hasSelector: Boolean(options.trigger?.selector),
+  hasText: Boolean(options.trigger?.text),
+});
+const capturePattern = options.capture?.actionPattern ? new RegExp(String(options.capture.actionPattern), 'i') : null;
+const preTriggerSyntheticStartedAt = nowMs();
+const preTriggerSyntheticCandidates = createSyntheticSubmitCandidates(
+  [...frameDocuments, ...rootDocuments].filter(Boolean),
+  trigger,
+  { completionKind },
+);
+const preTriggerRankedCandidates = rankCapturedRequests(preTriggerSyntheticCandidates, capturePattern, { completionKind });
+const preTriggerBestEntry = preTriggerRankedCandidates.find((entry) => entry.terminalLike) || null;
+const preTriggerBestCandidate = preTriggerBestEntry?.record || null;
+const triggerPolicy = normalizeText(options.capture?.triggerPolicy || 'click_first').toLowerCase();
+const canUsePreTriggerSynthetic = Boolean(preTriggerBestCandidate)
+  && triggerPolicy !== 'click_first'
+  && triggerPolicy !== 'always_click'
+  && options.capture?.requireTriggerClick !== true;
+recordPhase('pre_trigger_synthetic_candidates', preTriggerSyntheticStartedAt, {
+  syntheticCandidateCount: Array.isArray(preTriggerSyntheticCandidates) ? preTriggerSyntheticCandidates.length : 0,
+  rankedSyntheticCandidateCount: preTriggerRankedCandidates.length,
+  hasUsableSyntheticCandidate: Boolean(preTriggerBestCandidate),
+  completionKind,
+  triggerPolicy,
+});
+let triggerClicked = false;
+const triggerClickStartedAt = nowMs();
+if (canUsePreTriggerSynthetic) {
+  recordPhase('click_trigger', triggerClickStartedAt, {
+    skipped: true,
+    reason: 'pre_trigger_synthetic_candidate',
+  });
+} else if (typeof trigger.click === 'function') {
   trigger.click();
+  triggerClicked = true;
 } else {
   trigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  triggerClicked = true;
+}
+if (triggerClicked) {
+  recordPhase('click_trigger', triggerClickStartedAt, { skipped: false });
 }
 
-const timeoutMs = Number(options.capture?.timeoutMs || 10000);
+const configuredCaptureTimeoutMs = Number(options.capture?.timeoutMs || 0);
+const stepTimeoutBudgetMs = Number(context.step?.timeoutMs || 0);
+const timeoutSafetyMarginMs = Math.max(1000, Math.min(Number(options.capture?.timeoutSafetyMarginMs || 3000), 10000));
+const rawTimeoutMs = configuredCaptureTimeoutMs > 0 ? configuredCaptureTimeoutMs : 10000;
+const outerSafeTimeoutMs = stepTimeoutBudgetMs > timeoutSafetyMarginMs
+  ? Math.max(1000, stepTimeoutBudgetMs - timeoutSafetyMarginMs)
+  : rawTimeoutMs;
+const timeoutMs = Math.max(500, Math.min(rawTimeoutMs, outerSafeTimeoutMs));
 const startedAt = Date.now();
 const nonTerminalGraceMs = Math.max(500, Math.min(Number(options.capture?.nonTerminalGraceMs || 3000), timeoutMs));
 let lastObservedEventCount = captureStore.events.length;
 let lastObservedAt = startedAt;
-while (captureStore.matches.length <= previousMatchCount) {
+while (triggerClicked) {
   const now = Date.now();
   if (captureStore.events.length !== lastObservedEventCount) {
     lastObservedEventCount = captureStore.events.length;
     lastObservedAt = now;
   }
-  if (now - startedAt > timeoutMs) {
+  const currentNewMatches = captureStore.matches.length > previousMatchCount
+    ? captureStore.matches.slice(previousMatchCount)
+    : [];
+  const currentNewEvents = captureStore.events.slice(previousEventCount);
+  const currentTerminalCandidate = pickBestTerminalCapturedRequest(
+    currentNewMatches.length > 0 ? currentNewMatches : currentNewEvents,
+    capturePattern,
+    { completionKind },
+  );
+  if (currentTerminalCandidate) {
     break;
   }
-  if (captureStore.events.length > previousEventCount && now - lastObservedAt > nonTerminalGraceMs) {
+  if (now - startedAt > timeoutMs) {
     break;
   }
   await wait(250);
 }
+recordPhase('capture_wait_loop', startedAt, {
+  timeoutMs,
+  skipped: !triggerClicked,
+  previousMatchCount,
+  previousEventCount,
+  matchCount: Array.isArray(captureStore.matches) ? captureStore.matches.length : 0,
+  eventCount: Array.isArray(captureStore.events) ? captureStore.events.length : 0,
+});
 const settleDelayMs = Math.max(250, Math.min(Number(options.capture?.settleDelayMs || 1200), 4000));
-await wait(settleDelayMs);
+const settleStartedAt = nowMs();
+if (triggerClicked) {
+  await wait(settleDelayMs);
+}
+recordPhase('capture_settle_wait', settleStartedAt, {
+  settleDelayMs,
+  skipped: !triggerClicked,
+});
 const baselinePostSubmitSignalFingerprints = new Set(baselinePostSubmitSignals.map((entry) => entry.fingerprint));
-const nextPostSubmitSignals = snapshotPostSubmitSignalCandidates();
+const nextSignalsStartedAt = nowMs();
+const nextPostSubmitSignals = triggerClicked ? snapshotPostSubmitSignalCandidates() : [];
+recordPhase('next_post_submit_signals', nextSignalsStartedAt, {
+  skipped: !triggerClicked,
+  nextSignalRoots: Array.isArray(nextPostSubmitSignals) ? nextPostSubmitSignals.length : 0,
+});
 for (const entry of nextPostSubmitSignals) {
   if (baselinePostSubmitSignalFingerprints.has(entry.fingerprint)) {
     continue;
   }
   capturePostSubmitSignal(entry.element);
 }
+captureNativeDialogSignals(previousDialogCount);
 for (const target of trackedBranchTargets) {
   const after = computeElementVisibility(target.element);
   if (after.visible !== target.before.visible || after.disabled !== target.before.disabled || after.readonly !== target.before.readonly) {
@@ -2396,46 +3850,166 @@ for (const target of trackedBranchTargets) {
     });
   }
 }
-const capturePattern = options.capture?.actionPattern ? new RegExp(String(options.capture.actionPattern), 'i') : null;
 const newMatches = captureStore.matches.length > previousMatchCount
   ? captureStore.matches.slice(previousMatchCount)
   : [];
 const newEvents = captureStore.events.slice(previousEventCount);
-let matched = pickBestCapturedRequest(
+const clickedRuntimeCandidate = pickBestCapturedRequest(
   newMatches.length > 0 ? newMatches : newEvents,
   capturePattern,
-) || pickBestCapturedRequest(captureStore.matches, capturePattern);
+  { completionKind },
+) || pickBestCapturedRequest(captureStore.matches, capturePattern, { completionKind });
+let matched = clickedRuntimeCandidate
+  || (!triggerClicked ? preTriggerBestCandidate : null);
+let feedbackRepairResult = null;
+let reclickedAfterFeedbackRepair = false;
+let captureFailureReason = '';
+if (!matched && triggerClicked) {
+  const baselineFeedbackFingerprints = new Set([
+    ...baselinePostSubmitSignals.map((entry) => entry.fingerprint),
+    ...baselineFeedbackSignals.map((entry) => entry.fingerprint),
+  ]);
+  const feedbackScanStartedAt = nowMs();
+  const feedbackSignals = snapshotFeedbackSignals(baselineFeedbackFingerprints);
+  for (const entry of feedbackSignals) {
+    capturePostSubmitSignal(entry.element);
+  }
+  recordPhase('feedback_signal_scan', feedbackScanStartedAt, {
+    feedbackSignalRoots: Array.isArray(feedbackSignals) ? feedbackSignals.length : 0,
+    skipped: false,
+  });
+  const blockingFeedbackSignals = postSubmitSignals.filter((signal) => signal?.blocking === true && signal?.feedback === true);
+  if (blockingFeedbackSignals.length > 0) {
+    const feedbackRepairStartedAt = nowMs();
+    feedbackRepairResult = await applyFeedbackDrivenRepairs(blockingFeedbackSignals);
+    recordPhase('feedback_driven_repair', feedbackRepairStartedAt, {
+      attemptedCount: feedbackRepairResult.attemptedCount,
+      appliedCount: feedbackRepairResult.appliedCount,
+      dismissedDialogCount: feedbackRepairResult.dismissedDialogCount,
+    });
+    if (feedbackRepairResult.appliedCount > 0) {
+      const retryStartedAt = Date.now();
+      const retryPreviousEventCount = captureStore.events.length;
+      const retryPreviousMatchCount = captureStore.matches.length;
+      const retryTriggerMatch = resolveTriggerElement({
+        ...(options.trigger || {}),
+        completionKind,
+      }, rootDocuments, frameDocuments);
+      const retryTrigger = retryTriggerMatch?.element;
+      if (retryTrigger) {
+        if (typeof retryTrigger.click === 'function') {
+          retryTrigger.click();
+        } else {
+          retryTrigger.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        }
+        reclickedAfterFeedbackRepair = true;
+        let retryLastEventCount = captureStore.events.length;
+        let retryLastObservedAt = retryStartedAt;
+        while (true) {
+          const now = Date.now();
+          if (captureStore.events.length !== retryLastEventCount) {
+            retryLastEventCount = captureStore.events.length;
+            retryLastObservedAt = now;
+          }
+          const currentRetryMatches = captureStore.matches.length > retryPreviousMatchCount
+            ? captureStore.matches.slice(retryPreviousMatchCount)
+            : [];
+          const currentRetryEvents = captureStore.events.slice(retryPreviousEventCount);
+          const currentRetryTerminalCandidate = pickBestTerminalCapturedRequest(
+            currentRetryMatches.length > 0 ? currentRetryMatches : currentRetryEvents,
+            capturePattern,
+            { completionKind },
+          );
+          if (currentRetryTerminalCandidate) {
+            break;
+          }
+          if (now - retryStartedAt > timeoutMs) {
+            break;
+          }
+          await wait(250);
+        }
+        const retryNewMatches = captureStore.matches.length > retryPreviousMatchCount
+          ? captureStore.matches.slice(retryPreviousMatchCount)
+          : [];
+        const retryNewEvents = captureStore.events.slice(retryPreviousEventCount);
+        captureNativeDialogSignals(previousDialogCount);
+        matched = pickBestCapturedRequest(
+          retryNewMatches.length > 0 ? retryNewMatches : retryNewEvents,
+          capturePattern,
+          { completionKind },
+        ) || pickBestCapturedRequest(captureStore.matches, capturePattern, { completionKind });
+        recordPhase('feedback_repair_retry_capture', retryStartedAt, {
+          previousMatchCount: retryPreviousMatchCount,
+          previousEventCount: retryPreviousEventCount,
+          matchCount: Array.isArray(captureStore.matches) ? captureStore.matches.length : 0,
+          eventCount: Array.isArray(captureStore.events) ? captureStore.events.length : 0,
+          matched: Boolean(matched),
+        });
+      }
+    }
+  }
+}
 if (!matched) {
-  const syntheticCandidates = createSyntheticSubmitCandidates(
-    [...frameDocuments, ...rootDocuments].filter(Boolean),
-    trigger,
-  );
-  matched = pickBestCapturedRequest(syntheticCandidates, capturePattern);
+  if (triggerClicked) {
+    recordPhase('synthetic_candidates', nowMs(), {
+      syntheticCandidateCount: 0,
+      skipped: true,
+      reason: 'clicked_runtime_requires_real_candidate',
+    });
+    captureFailureReason = 'Clicked submit trigger did not yield a real terminal submit candidate';
+  } else {
+    const syntheticStartedAt = nowMs();
+    const syntheticCandidates = createSyntheticSubmitCandidates(
+      [...frameDocuments, ...rootDocuments].filter(Boolean),
+      trigger,
+      { completionKind },
+    );
+    matched = pickBestCapturedRequest(syntheticCandidates, capturePattern, { completionKind });
+    recordPhase('synthetic_candidates', syntheticStartedAt, {
+      syntheticCandidateCount: Array.isArray(syntheticCandidates) ? syntheticCandidates.length : 0,
+    });
+  }
 }
 const rankedCandidates = rankCapturedRequests(
   newMatches.length > 0 ? newMatches : newEvents,
   capturePattern,
+  { completionKind },
 );
-const syntheticRankedCandidates = rankedCandidates.length === 0
+const syntheticRankedCandidates = rankedCandidates.length === 0 && preTriggerRankedCandidates.length === 0 && !triggerClicked
   ? rankCapturedRequests(
       createSyntheticSubmitCandidates(
         [...frameDocuments, ...rootDocuments].filter(Boolean),
         trigger,
+        { completionKind },
       ),
       capturePattern,
+      { completionKind },
     )
   : [];
-const finalRankedCandidates = rankedCandidates.length > 0 ? rankedCandidates : syntheticRankedCandidates;
+const finalRankedCandidates = rankedCandidates.length > 0
+  ? rankedCandidates
+  : preTriggerRankedCandidates.length > 0
+    ? preTriggerRankedCandidates
+    : syntheticRankedCandidates;
 const serializedCandidates = finalRankedCandidates.slice(0, Number(options.capture?.maxCandidates || 12)).map((entry) => ({
   ...entry.record,
   score: entry.score,
   terminalLike: entry.terminalLike,
 }));
+for (const currentWindow of allWindows) {
+  try {
+    currentWindow.__uniflowNativeDialogRestore?.();
+  } catch {
+    // ignore restore failures
+  }
+}
+captureStore.activeTriggerContext = null;
 return {
   [csrfKey]: matched?.fields?.CSRFTOKEN ?? '',
   [captureKey]: matched,
   [captureCandidatesKey]: serializedCandidates,
   [captureEventsKey]: newEvents.slice(-Number(options.capture?.maxEvents || 20)),
+  [captureFailureKey]: captureFailureReason,
   [fieldsKey]: matched?.fields || {},
   [filledFieldsKey]: filledFields,
   [captureEventCountKey]: Array.isArray(captureStore.events) ? captureStore.events.length : 0,
@@ -2449,7 +4023,134 @@ return {
   [resolvedFieldBindingsKey]: resolvedFieldBindings,
   [resolvedFieldMappingsKey]: resolvedFieldMappings,
   [branchObservationsKey]: branchObservations,
+  [timingsKey]: {
+    phases: phaseTimings,
+    counters: phaseCounters,
+    totalElapsedMs: Math.max(0, nowMs() - totalStartedAt),
+  },
+  feedbackRepair: feedbackRepairResult,
+  reclickedAfterFeedbackRepair,
   pickerInteractions,
+};
+`.trim();
+
+const VERIFY_BUSINESS_RECORD_READBACK_SCRIPT = String.raw`
+const normalizeText = (value) => String(value === undefined || value === null ? '' : value).replace(/\s+/g, ' ').trim();
+const options = context.step?.options || {};
+const payload = context.payload || {};
+const completionKind = normalizeText(options.completionKind || payload.completionKind || 'draft') || 'draft';
+const rawIds = [
+  payload.submissionId,
+  payload.businessRecordId,
+  ...(Array.isArray(payload.businessRecordIds) ? payload.businessRecordIds : []),
+  ...(Array.isArray(options.recordIds) ? options.recordIds : []),
+].map(normalizeText).filter(Boolean);
+const recordIds = Array.from(new Set(rawIds.filter((value) => value && !/^\{\{.*\}\}$/.test(value))));
+const expectedFields = Array.isArray(options.expectedFields)
+  ? options.expectedFields
+    .map((field) => {
+      const values = Array.isArray(field?.value)
+        ? field.value.map((item) => normalizeText(item)).filter(Boolean)
+        : String(field?.value || '')
+          .split(/[,\n，、;；]/g)
+          .map((item) => normalizeText(item))
+          .filter(Boolean);
+      return {
+        fieldKey: normalizeText(field?.fieldKey || field?.key || ''),
+        label: normalizeText(field?.label || ''),
+        value: values.join('、'),
+        values,
+      };
+    })
+    .filter((field) =>
+      field.fieldKey
+      && field.values.length > 0
+      && field.values.every((value) => !/^\{\{.*\}\}$/.test(value)))
+  : [];
+const documents = [];
+const visitWindow = (targetWindow) => {
+  try {
+    const doc = targetWindow?.document;
+    if (doc && !documents.includes(doc)) {
+      documents.push(doc);
+      const frames = Array.from(targetWindow.frames || []);
+      for (const frame of frames) {
+        visitWindow(frame);
+      }
+    }
+  } catch {
+    // Ignore cross-origin frames.
+  }
+};
+visitWindow(window);
+const evidence = [];
+const seen = new Set();
+const addEvidence = (source, value, url) => {
+  const text = normalizeText(value);
+  if (!text) return;
+  for (const id of recordIds) {
+    if (!id || !text.includes(id)) continue;
+    const key = source + '|' + id + '|' + text.slice(0, 200);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    evidence.push({ source, recordId: id, text: text.slice(0, 240), url: normalizeText(url) || undefined });
+  }
+};
+for (const doc of documents) {
+  addEvidence('document.url', doc.location?.href || '');
+  addEvidence('document.title', doc.title || '', doc.location?.href || '');
+  addEvidence('document.text', doc.body?.innerText || doc.documentElement?.innerText || '', doc.location?.href || '');
+  const nodes = Array.from(doc.querySelectorAll('a[href], form[action], input, textarea, select, [data-id], [data-key], [data-value], [title], [aria-label]')).slice(0, 5000);
+  for (const node of nodes) {
+    addEvidence('element.text', node.textContent || '', doc.location?.href || '');
+    addEvidence('element.value', node.value || node.getAttribute?.('value') || '', doc.location?.href || '');
+    addEvidence('element.href', node.href || node.getAttribute?.('href') || '', doc.location?.href || '');
+    addEvidence('element.action', node.action || node.getAttribute?.('action') || '', doc.location?.href || '');
+    addEvidence('element.title', node.getAttribute?.('title') || '', doc.location?.href || '');
+    addEvidence('element.ariaLabel', node.getAttribute?.('aria-label') || '', doc.location?.href || '');
+    addEvidence('element.dataset', JSON.stringify(node.dataset || {}), doc.location?.href || '');
+  }
+}
+const matchedRecordIds = Array.from(new Set(evidence.map((item) => item.recordId).filter(Boolean)));
+const exists = matchedRecordIds.length > 0;
+const fieldReadbackEvidence = [];
+const fieldReadbackPaths = {};
+if (expectedFields.length > 0) {
+  const seenFieldEvidence = new Set();
+  for (const doc of documents) {
+    const pageText = normalizeText(doc.body?.innerText || doc.documentElement?.innerText || '');
+    for (const field of expectedFields) {
+      if (!pageText || !field.values.every((value) => pageText.includes(value))) continue;
+      const key = field.fieldKey + '|document.text|' + field.value;
+      if (seenFieldEvidence.has(key)) continue;
+      seenFieldEvidence.add(key);
+      fieldReadbackEvidence.push({
+        fieldKey: field.fieldKey,
+        label: field.label,
+        value: field.value,
+        source: 'document.text',
+        text: pageText.slice(Math.max(0, pageText.indexOf(field.value) - 80), Math.min(pageText.length, pageText.indexOf(field.value) + field.value.length + 80)),
+        url: normalizeText(doc.location?.href || ''),
+      });
+      fieldReadbackPaths[field.fieldKey] = 'document.text';
+    }
+  }
+}
+const status = exists ? (completionKind === 'submitted' ? 'submitted' : 'draft_saved') : 'not_found';
+return {
+  status,
+  exists,
+  found: exists,
+  recordExists: exists,
+  businessRecordExists: exists,
+  businessRecordIds: matchedRecordIds,
+  businessRecordId: matchedRecordIds[0] || '',
+  submissionId: matchedRecordIds[0] || '',
+  message: exists ? 'business record read back from business page' : 'business record id not found on current business page',
+  readbackEvidence: evidence.slice(0, Number(options.maxEvidence || 20)),
+  fieldReadbackEvidence: fieldReadbackEvidence.slice(0, Number(options.maxFieldEvidence || 50)),
+  fieldReadbackPaths,
+  readbackPageUrl: normalizeText(window.location?.href || ''),
 };
 `.trim();
 
@@ -2458,6 +4159,8 @@ export class BrowserEvaluateBuiltinRegistry {
     switch (step.builtin) {
       case 'capture_form_submit':
         return CAPTURE_FORM_SUBMIT_SCRIPT;
+      case 'verify_business_record_readback':
+        return VERIFY_BUSINESS_RECORD_READBACK_SCRIPT;
       default:
         throw new Error(`Unsupported browser evaluate builtin: ${String(step.builtin || '')}`);
     }

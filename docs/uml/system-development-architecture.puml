@@ -1,0 +1,99 @@
+@startuml
+title 系统总体开发架构图
+
+top to bottom direction
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam componentStyle rectangle
+skinparam defaultTextAlignment center
+
+actor "终端用户" as EndUser
+actor "管理员" as AdminUser
+
+node "前端层" {
+  component "Web 前端\nNext.js + React + TailwindCSS" as Web
+}
+
+node "应用层" {
+  component "API 服务\nNestJS" as Api
+  component "Worker 服务\nNestJS + Bull" as Worker
+}
+
+node "共享能力层" {
+  component "shared-types\n共享类型/状态契约" as SharedTypes
+  component "shared-schema\nZod 共享结构" as SharedSchema
+  component "oa-adapters\nOA 适配器注册与实现" as OAAdapters
+  component "compat-engine\nOCL/FAL/推断与判定" as CompatEngine
+  component "agent-kernel\nLLM/诊断基础设施" as AgentKernel
+}
+
+node "基础设施层" {
+  database "PostgreSQL\nPrisma" as Postgres
+  queue "Redis\n队列/缓存/心跳" as Redis
+  storage "MinIO / 文件存储\n附件与对象资源" as Storage
+}
+
+cloud "外部系统" {
+  component "统一认证平台" as OAuthPlatform
+  component "外部 OA 系统" as OASystem
+}
+
+EndUser --> Web
+AdminUser --> Web
+
+Web --> Api : HTTP / REST / SSE
+
+Api --> Worker : Bull 队列投递
+Api --> Postgres
+Api --> Redis
+Api --> Storage
+Api --> OAuthPlatform
+Api --> OASystem
+
+Worker --> Postgres
+Worker --> Redis
+Worker --> Storage
+Worker --> OASystem
+
+Api --> SharedTypes
+Api --> SharedSchema
+Api --> OAAdapters
+Api --> CompatEngine
+Api --> AgentKernel
+
+Worker --> SharedTypes
+Worker --> SharedSchema
+Worker --> OAAdapters
+Worker --> CompatEngine
+Worker --> AgentKernel
+
+Web --> SharedTypes
+
+note right of Api
+核心模块：
+- 认证与会话
+- 助手对话
+- 提交与状态
+- 初始化中心
+- 连接器/流程库
+end note
+
+note right of Worker
+异步处理：
+- bootstrap:process
+- submit:execute
+- sync:run
+- webhook:process
+end note
+
+note bottom of CompatEngine
+负责能力识别、OCL/FAL 计算、
+系统形态推断、运行时状态判定
+end note
+
+note bottom of OAAdapters
+负责 API / URL / Vision 相关
+外部 OA 接入适配
+end note
+
+@enduml

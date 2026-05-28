@@ -1,0 +1,48 @@
+@startuml
+title 登录系统用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 75
+skinparam nodesep 50
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "用户" as User
+actor "统一认证平台" as OAuthProvider
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "登录系统" as UC_Login
+  usecase "发起统一\n认证" as UC_StartOAuth
+  usecase "接收认证\n回调" as UC_HandleCallback
+  usecase "建立本地\n登录态" as UC_CreateSession
+  usecase "获取当前\n用户信息" as UC_LoadProfile
+
+  UC_Login -[hidden]-> UC_StartOAuth
+  UC_StartOAuth -[hidden]-> UC_HandleCallback
+  UC_HandleCallback -[hidden]down-> UC_CreateSession
+  UC_CreateSession -[hidden]-> UC_LoadProfile
+}
+
+User --> UC_Login
+
+UC_Login ..> UC_StartOAuth : <<include>>
+UC_Login ..> UC_HandleCallback : <<include>>
+UC_Login ..> UC_CreateSession : <<include>>
+UC_Login ..> UC_LoadProfile : <<include>>
+
+OAuthProvider --> UC_StartOAuth
+OAuthProvider --> UC_HandleCallback
+
+@enduml

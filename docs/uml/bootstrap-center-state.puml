@@ -1,0 +1,63 @@
+@startuml
+title 初始化中心状态图
+
+left to right direction
+hide empty description
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 85
+skinparam nodesep 50
+skinparam ArrowFontSize 11
+skinparam stateFontSize 12
+
+state "已创建" as Created
+state "发现中" as Discovering
+state "解析中" as Parsing
+state "认证探测\n中" as AuthProbing
+state "校验中" as Validating
+state "自修复\n中" as SelfHealing
+state "重新校验\n中" as Revalidating
+state "等待认证" as AuthPending
+state "自动恢复\n中" as AutoRecovering
+state "标准化\n中" as Normalizing
+state "编译发布\n中" as Compiling
+state "已发布" as Published
+state "部分发布" as PartiallyPublished
+state "校验失败" as ValidationFailed
+state "失败" as Failed
+state "校验决策" as ValidationChoice <<choice>>
+
+[*] --> Created
+Created --> Discovering : 开始处理
+Discovering --> Parsing : 发现完成
+Parsing --> AuthProbing : 解析完成
+AuthProbing --> Validating : 认证探测完成
+Validating --> ValidationChoice
+ValidationChoice --> SelfHealing : [校验失败\n且可修复]
+ValidationChoice --> AuthPending : [缺少外部系统\n授权]
+ValidationChoice --> Normalizing : [校验通过\n或允许发布]
+ValidationChoice --> ValidationFailed : [无可发布\n流程]
+ValidationChoice --> Failed : [不可恢复\n异常]
+SelfHealing --> Revalidating : 修复完成
+Revalidating --> Validating : 重新校验
+AuthPending --> AutoRecovering : 授权补齐
+AutoRecovering --> Validating : 恢复处理
+Normalizing --> Compiling : 标准化完成
+Compiling --> Published : [全部流程\n发布成功]
+Compiling --> PartiallyPublished : [部分流程\n发布成功]
+
+Created --> Failed : 异常终止
+Discovering --> Failed : 异常终止
+Parsing --> Failed : 异常终止
+AuthProbing --> Failed : 异常终止
+SelfHealing --> Failed : 异常终止
+Revalidating --> Failed : 异常终止
+Normalizing --> Failed : 异常终止
+Compiling --> Failed : 异常终止
+
+Published --> [*]
+PartiallyPublished --> [*]
+ValidationFailed --> [*]
+Failed --> [*]
+
+@enduml

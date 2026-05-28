@@ -6,7 +6,13 @@ import type { StatusResult, SubmitResult } from '@uniflow/oa-adapters';
 import { BrowserPageFlowExecutor } from '../adapter-runtime/browser-page-flow-executor';
 import { LocalPageFlowExecutor } from '../adapter-runtime/local-page-flow-executor';
 import type { DeliveryStatusExecutionResult, DeliverySubmitExecutionResult } from './delivery-agent.types';
+import { isStubDeliveryAllowed } from './delivery-mode.util';
 import type { UrlDeliveryExecutionContext } from './delivery-bootstrap.types';
+import {
+  notifyRuntimeStage,
+  throwIfRuntimeAborted,
+  type RuntimeExecutionObserver,
+} from './runtime-execution-observer';
 import { UrlNetworkExecutionError, UrlNetworkSubmitService } from './url-network-submit.service';
 
 interface BasePageFlowExecutionInput {
@@ -16,6 +22,7 @@ interface BasePageFlowExecutionInput {
   processName: string;
   taskId: string;
   traceId?: string;
+  runtimeObserver?: RuntimeExecutionObserver;
   context: UrlDeliveryExecutionContext;
 }
 
@@ -109,6 +116,9 @@ export class PageFlowDeliveryService {
       artifactRefs: ArtifactReference[];
       summary: string;
     };
+    const statusOutput = result.statusResult.status === 'error'
+      ? undefined
+      : this.buildStatusPacketOutput(result.statusResult);
 
     return {
       statusResult: result.statusResult,
@@ -116,14 +126,7 @@ export class PageFlowDeliveryService {
         taskId: input.taskId,
         agentType: input.path,
         success: result.statusResult.status !== 'error',
-        output: result.statusResult.status === 'error'
-          ? undefined
-          : {
-              status: result.statusResult.status,
-              message: typeof result.statusResult.statusDetail?.message === 'string'
-                ? result.statusResult.statusDetail.message
-                : undefined,
-            },
+        output: statusOutput,
         fallbackHint: result.statusResult.status === 'error'
           ? {
               shouldFallback: true,
@@ -158,11 +161,16 @@ export class PageFlowDeliveryService {
     if (!pageFlow) {
       throw new Error(`No page flow is available for ${input.processCode}`);
     }
+    notifyRuntimeStage(input.runtimeObserver, `page_flow_${action}_entered`, {
+      processCode: input.processCode,
+      path: input.path,
+    });
+    throwIfRuntimeAborted(input.runtimeObserver);
     const definition = pageFlow.definition;
     const runtime = this.buildRuntime(input.context.runtime);
     const ticket = input.context.ticket;
 
-    if (runtime.executorMode === 'stub') {
+    if (runtime.executorMode === 'stub' && isStubDeliveryAllowed()) {
       const metadata = sanitizeStructuredData({
         mode: 'stub',
         action,
@@ -190,12 +198,16 @@ export class PageFlowDeliveryService {
             } satisfies StatusResult,
             artifactRefs: [] as ArtifactReference[],
             summary: `${input.processName} status queried in stub ${input.path} mode`,
-          };
+      };
     }
 
     const endpoint = action === 'submit' ? runtime.submitEndpoint : runtime.statusEndpoint;
     if (endpoint) {
       try {
+        notifyRuntimeStage(input.runtimeObserver, `page_flow_${action}_external_endpoint_started`, {
+          endpoint,
+        });
+        throwIfRuntimeAborted(input.runtimeObserver);
         const response = await this.client.post(
           endpoint,
           {
@@ -216,6 +228,9 @@ export class PageFlowDeliveryService {
           },
         );
         const body = (response.data || {}) as Record<string, any>;
+        notifyRuntimeStage(input.runtimeObserver, `page_flow_${action}_external_endpoint_completed`, {
+          status: response.status,
+        });
         const metadata = sanitizeStructuredData({
           ...body,
           flowCode: pageFlow.processCode,
@@ -244,6 +259,9 @@ export class PageFlowDeliveryService {
             };
       } catch (error: any) {
         const message = error.message || `${input.path} endpoint execution failed`;
+        notifyRuntimeStage(input.runtimeObserver, `page_flow_${action}_external_endpoint_failed`, {
+          reason: message,
+        });
         return action === 'submit'
           ? {
               submitResult: {
@@ -282,6 +300,8 @@ export class PageFlowDeliveryService {
       : runtime.networkStatus;
     if (internalNetworkDefinition?.url) {
       try {
+        notifyRuntimeStage(input.runtimeObserver, `page_flow_${action}_url_network_started`);
+        throwIfRuntimeAborted(input.runtimeObserver);
         return await this.urlNetworkSubmitService.execute({
           action,
           connectorId: input.connectorId,
@@ -289,9 +309,13 @@ export class PageFlowDeliveryService {
           processName: input.processName,
           context: input.context,
           payload,
+          runtimeObserver: input.runtimeObserver,
         });
       } catch (error: any) {
         const message = error.message || `${input.path} internal network execution failed`;
+        notifyRuntimeStage(input.runtimeObserver, `page_flow_${action}_url_network_failed`, {
+          reason: message,
+        });
         const diagnostics = error instanceof UrlNetworkExecutionError
           ? error.diagnostics
           : null;
@@ -342,6 +366,10 @@ export class PageFlowDeliveryService {
     const executor = executorMode === 'browser'
       ? this.browserExecutor
       : this.localExecutor;
+    notifyRuntimeStage(input.runtimeObserver, `page_flow_${action}_${executorMode}_executor_started`, {
+      executorMode,
+    });
+    throwIfRuntimeAborted(input.runtimeObserver);
     const executionResult = await executor.execute({
       action,
       flow: definition,
@@ -351,6 +379,12 @@ export class PageFlowDeliveryService {
         auth: input.context.authConfig,
       },
       ticket,
+      runtimeObserver: input.runtimeObserver,
+    });
+    notifyRuntimeStage(input.runtimeObserver, `page_flow_${action}_${executorMode}_executor_completed`, {
+      success: executionResult.success,
+      executedStepCount: executionResult.executedSteps?.length || 0,
+      snapshotCount: executionResult.snapshots?.length || 0,
     });
 
     const metadata = sanitizeStructuredData({
@@ -382,8 +416,12 @@ export class PageFlowDeliveryService {
       : {
           statusResult: {
             status: executionResult.success ? String(executionResult.status || 'submitted') : 'error',
+            ...this.extractBusinessRecordStatusFields(executionResult),
             statusDetail: executionResult.success
-              ? metadata
+              ? {
+                  ...metadata,
+                  ...this.extractBusinessRecordStatusFields(executionResult),
+                }
               : {
                   error: executionResult.message,
                   ...metadata,
@@ -397,6 +435,135 @@ export class PageFlowDeliveryService {
 
   private buildRuntime(runtime: PageRuntimeDefinition | undefined) {
     return runtime || {};
+  }
+
+  private extractBusinessRecordStatusFields(executionResult: {
+    exists?: boolean | null;
+    found?: boolean | null;
+    recordExists?: boolean | null;
+    businessRecordExists?: boolean | null;
+    businessRecordId?: string | null;
+    submissionId?: string | null;
+    businessRecordIds?: string[];
+  }) {
+    const businessRecordIds = this.dedupeStrings(this.asStringArray(executionResult.businessRecordIds));
+    const businessRecordId = this.normalizeString(executionResult.businessRecordId)
+      || this.normalizeString(executionResult.submissionId)
+      || businessRecordIds[0];
+    const explicitExists = this.firstBoolean([
+      executionResult.exists,
+      executionResult.found,
+      executionResult.recordExists,
+      executionResult.businessRecordExists,
+    ]);
+
+    if (explicitExists !== true && businessRecordIds.length === 0 && !businessRecordId) {
+      return explicitExists === false
+        ? {
+            exists: false,
+            found: false,
+            recordExists: false,
+            businessRecordExists: false,
+          }
+        : {};
+    }
+
+    return {
+      exists: true,
+      found: true,
+      recordExists: true,
+      businessRecordExists: true,
+      ...(businessRecordId ? {
+        businessRecordId,
+        submissionId: businessRecordId,
+      } : {}),
+      ...(businessRecordIds.length > 0 ? { businessRecordIds } : {}),
+    };
+  }
+
+  private buildStatusPacketOutput(statusResult: StatusResult): NonNullable<DeliveryStatusExecutionResult['packet']['output']> {
+    const statusDetail = this.asRecord(statusResult.statusDetail);
+    const businessRecordIds = this.dedupeStrings([
+      ...this.asStringArray((statusResult as Record<string, any>).businessRecordIds),
+      ...this.asStringArray(statusDetail.businessRecordIds),
+    ]);
+    const businessRecordId = this.normalizeString((statusResult as Record<string, any>).businessRecordId)
+      || this.normalizeString((statusResult as Record<string, any>).submissionId)
+      || this.normalizeString(statusDetail.businessRecordId)
+      || this.normalizeString(statusDetail.submissionId)
+      || this.normalizeString(statusDetail.applicationId)
+      || this.normalizeString(statusDetail.businessId)
+      || this.normalizeString(statusDetail.workId)
+      || this.normalizeString(statusDetail.instanceId)
+      || this.normalizeString(statusDetail.processInstanceId)
+      || businessRecordIds[0];
+    const explicitExists = this.firstBoolean([
+      (statusResult as Record<string, any>).exists,
+      (statusResult as Record<string, any>).found,
+      (statusResult as Record<string, any>).recordExists,
+      (statusResult as Record<string, any>).businessRecordExists,
+      statusDetail.exists,
+      statusDetail.found,
+      statusDetail.recordExists,
+      statusDetail.businessRecordExists,
+    ]);
+    const businessRecordExists = explicitExists === true
+      || Boolean(businessRecordId)
+      || businessRecordIds.length > 0;
+
+    return {
+      status: statusResult.status,
+      message: this.normalizeString(statusDetail.message) || undefined,
+      ...(businessRecordExists ? {
+        exists: true,
+        found: true,
+        recordExists: true,
+        businessRecordExists: true,
+      } : {}),
+      ...(businessRecordId ? {
+        submissionId: businessRecordId,
+        businessRecordId,
+      } : {}),
+      ...(businessRecordIds.length > 0 ? {
+        businessRecordIds,
+      } : {}),
+    };
+  }
+
+  private firstBoolean(values: unknown[]) {
+    for (const value of values) {
+      if (value === true || value === false) {
+        return value;
+      }
+    }
+    return undefined;
+  }
+
+  private asRecord(value: unknown): Record<string, any> {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, any>
+      : {};
+  }
+
+  private asStringArray(value: unknown) {
+    if (!Array.isArray(value)) {
+      return [];
+    }
+    return value
+      .map((item) => this.normalizeString(item))
+      .filter((item): item is string => Boolean(item));
+  }
+
+  private dedupeStrings(values: string[]) {
+    return [...new Set(values.map((value) => this.normalizeString(value)).filter((value): value is string => Boolean(value)))];
+  }
+
+  private normalizeString(value: unknown) {
+    if (value === null || value === undefined) {
+      return undefined;
+    }
+    const normalized = String(value).trim();
+    return normalized || undefined;
   }
 
   private toArtifactRefs(snapshots: Array<{ snapshotId: string; title?: string; url?: string }> | undefined) {

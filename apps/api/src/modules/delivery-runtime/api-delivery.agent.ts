@@ -20,6 +20,9 @@ export class ApiDeliveryAgent implements DeliveryAgent {
   constructor(private readonly apiDeliveryBootstrapService: ApiDeliveryBootstrapService) {}
 
   async submit(input: ResolvedDeliverySubmitRequest): Promise<DeliverySubmitExecutionResult> {
+    input.runtimeObserver?.stage('api_delivery_prepare_started', {
+      processCode: input.processCode,
+    });
     const { adapter } = await this.apiDeliveryBootstrapService.prepare({
       templateId: input.templateId,
       connectorId: input.connectorId,
@@ -63,11 +66,18 @@ export class ApiDeliveryAgent implements DeliveryAgent {
       };
     }
 
+    input.runtimeObserver?.stage('api_delivery_submit_started', {
+      processCode: input.processCode,
+    });
     const result = await adapter.submit({
       flowCode: input.processCode,
       formData: input.formData,
       idempotencyKey: input.idempotencyKey,
       attachments: input.attachments,
+    });
+    input.runtimeObserver?.stage('api_delivery_submit_completed', {
+      success: result.success,
+      hasSubmissionId: Boolean(result.submissionId),
     });
 
     return {
@@ -112,6 +122,9 @@ export class ApiDeliveryAgent implements DeliveryAgent {
   }
 
   async queryStatus(input: ResolvedDeliveryStatusRequest): Promise<DeliveryStatusExecutionResult> {
+    input.runtimeObserver?.stage('api_delivery_status_prepare_started', {
+      processCode: input.processCode,
+    });
     const { adapter } = await this.apiDeliveryBootstrapService.prepare({
       templateId: input.templateId,
       connectorId: input.connectorId,
@@ -155,7 +168,13 @@ export class ApiDeliveryAgent implements DeliveryAgent {
       };
     }
 
+    input.runtimeObserver?.stage('api_delivery_status_query_started', {
+      processCode: input.processCode,
+    });
     const result = await adapter.queryStatus(input.submissionId);
+    input.runtimeObserver?.stage('api_delivery_status_query_completed', {
+      status: result.status,
+    });
     return {
       statusResult: {
         ...result,

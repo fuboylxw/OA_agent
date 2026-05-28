@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../services/prisma.service';
 import type {
   BootstrapFlowModelArtifact,
+  BootstrapRuntimeFieldContractArtifact,
   BootstrapRuntimeContract,
   BootstrapRuntimeEvidence,
   BootstrapValidationDecision,
@@ -14,6 +15,34 @@ import { ModelingAgent } from './agents/modeling.agent';
 import { RuntimeAgent } from './agents/runtime.agent';
 import { CriticAgent } from './agents/critic.agent';
 import { SharedToolsService } from './tools/shared-tools.service';
+
+type RuntimeValidationInputResult = {
+  processCode: string;
+  overall: string;
+  failureType?: string;
+  reason?: string;
+  submit?: unknown;
+  query?: unknown;
+  runtimeFieldContracts?: BootstrapRuntimeFieldContractArtifact[];
+  declaredFieldCoverage?: Array<Record<string, any>>;
+  fieldProbeResults?: Array<Record<string, any>>;
+  fieldProbeSummary?: Record<string, any>;
+  businessRecordEvidence?: Record<string, any>;
+  probeAttempts?: Array<Record<string, any>>;
+  probeSummary?: {
+    totalAttempts: number;
+    submitAttempts: number;
+    fieldProbeAttempts: number;
+    statusQueryAttempts: number;
+    llmAssistUsed: boolean;
+    confirmedBy?: 'declared_query_status' | 'dynamic_query_status' | 'field_probe' | null;
+  };
+  endpointChecks?: Array<{
+    category?: string;
+    status?: string;
+    usable?: boolean;
+  }>;
+};
 
 @Injectable()
 export class BootstrapOrchestratorService {
@@ -188,19 +217,7 @@ export class BootstrapOrchestratorService {
 
   async evaluateRuntimeValidationGate(input: {
     bootstrapJobId: string;
-    validationResults: Array<{
-      processCode: string;
-      overall: string;
-      failureType?: string;
-      reason?: string;
-      submit?: unknown;
-      query?: unknown;
-      endpointChecks?: Array<{
-        category?: string;
-        status?: string;
-        usable?: boolean;
-      }>;
-    }>;
+    validationResults: RuntimeValidationInputResult[];
     flowModels?: BootstrapFlowModelArtifact[];
   }): Promise<{
     runtimeEvidence: BootstrapRuntimeEvidence;
@@ -310,20 +327,7 @@ export class BootstrapOrchestratorService {
 
   async runRuntimeValidationRound(input: {
     bootstrapJobId: string;
-    validationResults: Array<{
-      processCode: string;
-      overall: string;
-      failureType?: string;
-      reason?: string;
-      submit?: unknown;
-      query?: unknown;
-      runtimeFieldContracts?: Array<Record<string, any>>;
-      endpointChecks?: Array<{
-        category?: string;
-        status?: string;
-        usable?: boolean;
-      }>;
-    }>;
+    validationResults: RuntimeValidationInputResult[];
     flowModels?: BootstrapFlowModelArtifact[];
   }): Promise<{
     runtimeEvidence: BootstrapRuntimeEvidence;
@@ -345,7 +349,12 @@ export class BootstrapOrchestratorService {
         overall: result.overall,
         failureType: result.failureType,
         reason: result.reason,
+        runtimeFieldContracts: result.runtimeFieldContracts,
+        fieldProbeSummary: result.fieldProbeSummary,
+        fieldProbeResults: result.fieldProbeResults,
+        businessRecordEvidence: result.businessRecordEvidence,
       })),
+      flowModels: input.flowModels,
     });
 
     return {
@@ -365,7 +374,12 @@ export class BootstrapOrchestratorService {
       overall: string;
       failureType?: string;
       reason?: string;
+      runtimeFieldContracts?: Array<Record<string, any>>;
+      fieldProbeSummary?: Record<string, any>;
+      fieldProbeResults?: Array<Record<string, any>>;
+      businessRecordEvidence?: Record<string, any>;
     }>;
+    flowModels?: BootstrapFlowModelArtifact[];
   }): Promise<BootstrapRuntimeContract> {
     const publishTask = await this.taskService.createTaskRun({
       bootstrapJobId: input.bootstrapJobId,
@@ -379,6 +393,7 @@ export class BootstrapOrchestratorService {
       const runtimeContract = this.publisher.buildRuntimeContract({
         decision: input.decision,
         validationResults: input.validationResults,
+        flowModels: input.flowModels,
       });
       await this.artifactService.createArtifact({
         bootstrapJobId: input.bootstrapJobId,

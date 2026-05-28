@@ -71,6 +71,119 @@ describe('StructuredGuideToolsService', () => {
     ]));
   });
 
+  it('does not create extra runtime fields from steps when a field list is declared', () => {
+    const service = new StructuredGuideToolsService();
+
+    const definitions = service.compileToFlowDefinitions({
+      content: [
+        '# 系统基本信息',
+        '系统网址: https://oa.example.com',
+        '## 流程: 事项申请',
+        '用户办理时需要补充的信息:',
+        '- 事项名称 | 必填 | 说明: 申请事项名称 | 示例: 网络开通申请',
+        '- 办理附件 | 选填 | 说明: 支撑材料 | 示例: 材料.pdf',
+        '办理步骤:',
+        '- 输入 事项名称',
+        '- 输入 页面说明',
+        '- 上传 办理附件',
+        '- 上传 系统提示附件',
+        '- 点击 保存待发',
+        '测试样例:',
+        '- 事项名称: 网络开通申请',
+        '- 页面说明: 这只是页面说明，不是用户字段',
+        '- 系统提示附件: 这只是测试说明，不是用户字段',
+      ].join('\n'),
+      connectorBaseUrl: 'https://oa.example.com',
+      defaultAccessMode: 'direct_link',
+    });
+
+    expect(definitions).toHaveLength(1);
+    const flow = definitions[0] as any;
+    const labels = Array.isArray(flow.fields)
+      ? flow.fields.map((field: any) => String(field.label || '').trim())
+      : [];
+
+    expect(labels).toEqual(['事项名称', '办理附件']);
+
+    const submitSteps = flow.actions?.submit?.steps || flow.runtime?.preflight?.steps || [];
+    const inputStep = submitSteps.find((step: any) => step.description === '输入 页面说明');
+    const uploadStep = submitSteps.find((step: any) => step.description === '上传 系统提示附件');
+    expect(inputStep).toBeUndefined();
+    expect(uploadStep).toBeUndefined();
+  });
+
+  it('normalizes conditional user-provided steps into executable field actions', () => {
+    const service = new StructuredGuideToolsService();
+
+    const definitions = service.compileToFlowDefinitions({
+      content: [
+        '# 系统基本信息',
+        '系统网址: https://oa.example.com',
+        '## 流程: 信访登记',
+        '用户办理时需要补充的信息:',
+        '- 登记人 | 选填 | 示例: 张三',
+        '- 材料附件 | 选填 | 示例: 材料.pdf | 上传要求: 支持上传文件',
+        '办理步骤:',
+        '- 如用户提供 登记人，则输入 登记人',
+        '- 如用户提供 材料附件，则上传 材料附件',
+        '- 点击 保存待发',
+        '- 看到 保存待发成功 就结束',
+        '测试样例:',
+        '- 登记人: 张三',
+        '- 材料附件: 材料.pdf',
+      ].join('\n'),
+      connectorBaseUrl: 'https://oa.example.com',
+      defaultAccessMode: 'direct_link',
+    });
+
+    expect(definitions).toHaveLength(1);
+    const flow = definitions[0] as any;
+    const preflightSteps = flow.runtime?.preflight?.steps || [];
+
+    expect(flow.runtime?.networkSubmit?.completionKind).toBe('draft');
+    expect(preflightSteps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'input', description: '输入 登记人' }),
+      expect.objectContaining({ type: 'upload', description: '上传 材料附件' }),
+      expect.objectContaining({
+        type: 'evaluate',
+        builtin: 'capture_form_submit',
+        options: expect.objectContaining({
+          trigger: expect.objectContaining({ text: '保存待发' }),
+          completionKind: 'draft',
+        }),
+      }),
+    ]));
+    expect(preflightSteps).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'click', description: expect.stringContaining('如用户提供') }),
+    ]));
+  });
+
+  it('ignores description and example lines inside the field section', () => {
+    const service = new StructuredGuideToolsService();
+
+    const definitions = service.compileToFlowDefinitions({
+      content: [
+        '# 系统基本信息',
+        '系统网址: https://oa.example.com',
+        '## 流程: 信息登记',
+        '用户办理时需要补充的信息:',
+        '- 事项名称 | 必填',
+        '- 说明: 这里解释事项名称怎么填写',
+        '- 示例: 网络开通申请',
+        '办理步骤:',
+        '- 输入 事项名称',
+        '- 点击 保存待发',
+      ].join('\n'),
+      connectorBaseUrl: 'https://oa.example.com',
+      defaultAccessMode: 'direct_link',
+    });
+
+    expect(definitions).toHaveLength(1);
+    const flow = definitions[0] as any;
+    const labels = flow.fields.map((field: any) => String(field.label || '').trim());
+    expect(labels).toEqual(['事项名称']);
+  });
+
   it('compiles a structured guide document into a direct-link flow definition', () => {
     const service = new StructuredGuideToolsService();
 

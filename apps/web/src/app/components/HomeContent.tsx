@@ -46,6 +46,15 @@ interface HomeContentCache {
   displayName: string;
 }
 
+interface HomeDataPayload {
+  user?: {
+    displayName?: string;
+  };
+  stats?: Stats;
+  recentActivity?: Activity[];
+  featuredProcesses?: FeaturedProcess[];
+}
+
 const DEFAULT_STATS: Stats = {
   totalSubmissions: 0,
   monthlySubmissions: 0,
@@ -122,12 +131,29 @@ const formatActivityStatus = (status: string) => {
   }
 };
 
-export default function HomeContent() {
+function normalizeHomeData(data?: HomeDataPayload | null): HomeContentCache | null {
+  if (!data) {
+    return null;
+  }
+
+  return {
+    stats: data.stats || DEFAULT_STATS,
+    recentActivity: Array.isArray(data.recentActivity) ? data.recentActivity : [],
+    featuredProcesses: Array.isArray(data.featuredProcesses) ? data.featuredProcesses : [],
+    displayName: data.user?.displayName || '',
+  };
+}
+
+export default function HomeContent({ initialHomeData }: { initialHomeData?: HomeDataPayload | null }) {
   const snapshot = useSyncExternalStore(
     subscribeClientAuth,
     getClientAuthSnapshot,
     getClientAuthServerSnapshot,
   );
+  const initialCache = normalizeHomeData(initialHomeData);
+  if (initialCache) {
+    homeContentCache = initialCache;
+  }
   const cachedHomeData = homeContentCache;
   const [stats, setStats] = useState<Stats>(cachedHomeData?.stats || DEFAULT_STATS);
   const [recentActivity, setRecentActivity] = useState<Activity[]>(cachedHomeData?.recentActivity || []);
@@ -141,33 +167,17 @@ export default function HomeContent() {
     let cancelled = false;
 
     const loadHomeData = async () => {
-      const [overviewResult, libraryResult] = await Promise.allSettled([
-        apiClient.get('/dashboard/overview'),
-        apiClient.get('/process-library'),
-      ]);
+      const homeResult = await apiClient.get('/dashboard/home');
 
       if (cancelled) {
         return;
       }
 
-      let nextStats = homeContentCache?.stats || DEFAULT_STATS;
-      let nextRecentActivity = homeContentCache?.recentActivity || [];
-      let nextFeaturedProcesses = homeContentCache?.featuredProcesses || [];
-      let nextDisplayName = homeContentCache?.displayName || snapshot.displayName || snapshot.username || '用户';
-
-      if (overviewResult.status === 'fulfilled') {
-        const data = overviewResult.value.data || {};
-        nextStats = data.stats || DEFAULT_STATS;
-        nextRecentActivity = Array.isArray(data.recentActivity) ? data.recentActivity : [];
-        nextDisplayName = data.user?.displayName || nextDisplayName;
-      }
-
-      if (libraryResult.status === 'fulfilled') {
-        const data = Array.isArray(libraryResult.value.data) ? libraryResult.value.data : [];
-        nextFeaturedProcesses = data
-          .filter((item) => item?.processCode && item?.processName)
-          .slice(0, 4);
-      }
+      const data = normalizeHomeData(homeResult.data);
+      const nextStats = data?.stats || homeContentCache?.stats || DEFAULT_STATS;
+      const nextRecentActivity = data?.recentActivity || homeContentCache?.recentActivity || [];
+      const nextFeaturedProcesses = data?.featuredProcesses || homeContentCache?.featuredProcesses || [];
+      const nextDisplayName = data?.displayName || homeContentCache?.displayName || snapshot.displayName || snapshot.username || '用户';
 
       homeContentCache = {
         stats: nextStats,
@@ -183,12 +193,14 @@ export default function HomeContent() {
       setHomeLoading(false);
     };
 
-    void loadHomeData();
+    if (!cachedHomeData) {
+      void loadHomeData();
+    }
 
     return () => {
       cancelled = true;
     };
-  }, [snapshot.displayName, snapshot.username]);
+  }, [cachedHomeData, snapshot.displayName, snapshot.username]);
 
   const mobileRecentActivity = recentActivity
     .filter((activity) => activity.type !== 'bootstrap')

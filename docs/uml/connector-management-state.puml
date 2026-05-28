@@ -1,0 +1,34 @@
+@startuml
+title 连接器管理功能状态图
+
+left to right direction
+hide empty description
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 75
+skinparam nodesep 45
+skinparam ArrowFontSize 11
+skinparam stateFontSize 12
+
+state "已创建" as Created
+state "已配置" as Configured
+state "已发布\n可用" as Active
+state "健康检查\n中" as Checking
+state "异常" as Error
+state "已更新" as Updated
+state "已删除" as Deleted
+
+[*] --> Created
+Created --> Configured : 配置认证 /\n能力 / 密钥
+Configured --> Active : 初始化中心\n发布成功
+Active --> Checking : 执行健康检查
+Checking --> Active : [检查通过]
+Checking --> Error : [检查失败]
+Error --> Configured : 修正连接器\n配置
+Active --> Updated : 修改连接器\n信息
+Updated --> Active : 保存成功
+Active --> Deleted : 删除连接器
+Error --> Deleted : 删除连接器
+Deleted --> [*]
+
+@enduml

@@ -32,8 +32,16 @@ export class ProcessLibraryController {
     @Query('tenantId') tenantId: string,
     @Query('category') category?: string,
     @Query('connectorId') connectorId?: string,
+    @Query('view') view?: string,
   ) {
     const auth = await this.requestAuth.resolveUser(req, { tenantId, requireUser: true });
+    if (view === 'summary') {
+      return this.processLibraryService.listSummary(auth.tenantId, category, connectorId, {
+        identityType: auth.identityType,
+        roles: auth.roles,
+      });
+    }
+
     return this.processLibraryService.list(auth.tenantId, category, connectorId, {
       identityType: auth.identityType,
       roles: auth.roles,

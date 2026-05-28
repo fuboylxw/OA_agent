@@ -1,0 +1,61 @@
+@startuml
+title 创建连接器用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 85
+skinparam nodesep 50
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "系统管理员" as Admin
+actor "外部系统" as ExternalSystem
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "创建连接器" as UC_CreateConnector
+  usecase "填写连接器\n基本信息" as UC_FillBasicInfo
+  usecase "选择接入\n方式" as UC_SelectAccessMode
+  usecase "上传接口\n文档" as UC_UploadApiDoc
+  usecase "上传页面\n流程" as UC_UploadPageFlow
+  usecase "录入文字\n示教" as UC_InputTextGuide
+  usecase "提交初始化\n任务" as UC_SubmitBootstrap
+  usecase "校验接入\n配置" as UC_ValidateConfig
+  usecase "生成连接器" as UC_GenerateConnector
+
+  UC_CreateConnector -[hidden]-> UC_FillBasicInfo
+  UC_FillBasicInfo -[hidden]-> UC_SelectAccessMode
+  UC_SelectAccessMode -[hidden]-> UC_SubmitBootstrap
+  UC_SubmitBootstrap -[hidden]-> UC_ValidateConfig
+  UC_ValidateConfig -[hidden]-> UC_GenerateConnector
+  UC_UploadApiDoc -[hidden]-> UC_UploadPageFlow
+  UC_UploadPageFlow -[hidden]-> UC_InputTextGuide
+  UC_SelectAccessMode -[hidden]down-> UC_UploadApiDoc
+}
+
+Admin --> UC_CreateConnector
+
+UC_CreateConnector ..> UC_FillBasicInfo : <<include>>
+UC_CreateConnector ..> UC_SelectAccessMode : <<include>>
+UC_CreateConnector ..> UC_SubmitBootstrap : <<include>>
+UC_CreateConnector ..> UC_ValidateConfig : <<include>>
+UC_CreateConnector ..> UC_GenerateConnector : <<include>>
+
+UC_CreateConnector ..> UC_UploadApiDoc : <<extend>>
+UC_CreateConnector ..> UC_UploadPageFlow : <<extend>>
+UC_CreateConnector ..> UC_InputTextGuide : <<extend>>
+
+ExternalSystem --> UC_ValidateConfig
+ExternalSystem --> UC_GenerateConnector
+
+@enduml

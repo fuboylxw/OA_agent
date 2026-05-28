@@ -1,0 +1,37 @@
+@startuml
+title 登录认证功能时序图
+
+actor 用户 as User
+participant "Web前端" as Web
+participant "AuthController" as AuthController
+participant "AuthService" as AuthService
+participant "统一认证平台" as OAuth2
+database "Prisma(User)" as Prisma
+participant "DelegatedCredentialService" as DelegatedCredentialService
+participant "SessionToken" as SessionToken
+
+User -> Web : 点击登录
+Web -> AuthController : GET /auth/oauth2/start
+AuthController -> AuthService : buildOauth2AuthorizationUrl(req, returnTo)
+AuthService --> AuthController : authorizeUrl
+AuthController --> Web : 302 跳转
+Web -> OAuth2 : 打开统一认证页并登录
+OAuth2 --> Web : code + state
+Web -> AuthController : POST /auth/oauth2/exchange
+AuthController -> AuthService : exchangeOauth2Code(code, state)
+AuthService -> AuthService : verifyOauthState(state)
+AuthService -> OAuth2 : exchangeAuthorizationCode(code, redirectUri)
+OAuth2 --> AuthService : accessToken
+AuthService -> OAuth2 : fetchOauthUserProfile(accessToken)
+OAuth2 --> AuthService : userProfile
+AuthService -> Prisma : upsertOauthUser(profile)
+Prisma --> AuthService : user
+AuthService -> DelegatedCredentialService : seedMockCredentialsForUser()
+DelegatedCredentialService --> AuthService : ok
+AuthService -> SessionToken : issueAuthSessionToken(userClaims)
+SessionToken --> AuthService : sessionToken + expiresAt
+AuthService --> AuthController : localSession + redirectTo
+AuthController --> Web : sessionToken / userInfo
+Web --> User : 登录成功
+
+@enduml

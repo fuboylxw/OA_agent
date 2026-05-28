@@ -1,11 +1,19 @@
 import {
   RuntimeJudgementEngine,
   inferExternalStatusHeuristically,
+  normalizeExternalSubmissionId as normalizeExternalSubmissionIdShared,
 } from '@uniflow/compat-engine';
 
 const runtimeJudgementEngine = new RuntimeJudgementEngine();
 
-export const ACTIVE_SUBMISSION_STATUSES = ['pending', 'submitted'] as const;
+export const ACTIVE_SUBMISSION_STATUSES = [
+  'pending',
+  'accepted',
+  'confirming',
+  'submitted_unconfirmed',
+  'draft_unconfirmed',
+  'submitted',
+] as const;
 
 const UNSUPPORTED_STATUS_QUERY_ERROR_PATTERNS = [
   'no rpa status query flow configured',
@@ -41,6 +49,40 @@ function stringifySafely(value: unknown) {
   } catch {
     return String(value);
   }
+}
+
+function asStringArray(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .map((item) => (item === null || item === undefined ? '' : String(item).trim()))
+    .filter(Boolean);
+}
+
+export function resolveSubmissionQueryId(submitResult: unknown): string | undefined {
+  const result = asRecord(submitResult);
+  if (!result) {
+    return undefined;
+  }
+
+  const metadata = asRecord(result.metadata) || {};
+  const candidates = [
+    result.submissionId,
+    metadata.querySubmissionId,
+    metadata.businessRecordId,
+    metadata.draftId,
+    ...asStringArray(metadata.businessRecordIds),
+  ];
+
+  for (const candidate of candidates) {
+    const normalized = normalizeExternalSubmissionIdShared(candidate);
+    if (normalized) {
+      return normalized;
+    }
+  }
+
+  return undefined;
 }
 
 export function inferSubmissionCompletionKind(
@@ -101,8 +143,12 @@ export function normalizeSubmissionStatus(
     return '';
   }
 
-  if (normalized === 'draft' || normalized === 'draft_saved') {
+  if (normalized === 'draft' || normalized === 'draft_saved' || normalized === 'draft_confirmed') {
     return 'draft_saved';
+  }
+
+  if (normalized === 'submitted_confirmed') {
+    return 'submitted';
   }
 
   if (normalized !== 'pending') {
@@ -114,9 +160,14 @@ export function normalizeSubmissionStatus(
     return 'draft_saved';
   }
 
-  return inferSubmissionCompletionKind(options?.submitResult) === 'draft'
-    ? 'draft_saved'
-    : normalized;
+  const submitResult = asRecord(options?.submitResult);
+  if (submitResult?.success === true || submitResult?.success === 'true' || submitResult?.success === 1) {
+    return inferSubmissionCompletionKind(options?.submitResult) === 'draft'
+      ? 'draft_unconfirmed'
+      : 'submitted_unconfirmed';
+  }
+
+  return normalized;
 }
 
 export function isUnsupportedStatusQueryResult(
@@ -151,6 +202,120 @@ export function isUnsupportedStatusQueryResult(
 
   return errorMessages.some((message) =>
     UNSUPPORTED_STATUS_QUERY_ERROR_PATTERNS.some((pattern) => message.includes(pattern)),
+  );
+}
+
+export function hasExplicitBusinessRecordSignalInStatusResult(
+  result:
+    | {
+        status?: string | null;
+        exists?: boolean | null;
+        found?: boolean | null;
+        recordExists?: boolean | null;
+        businessRecordExists?: boolean | null;
+        businessRecordId?: string | null;
+        submissionId?: string | null;
+        statusDetail?: Record<string, any> | null;
+      }
+    | null
+    | undefined,
+) {
+  if (!result || typeof result !== 'object') {
+    return false;
+  }
+
+  const statusDetail = asRecord(result.statusDetail) || {};
+  const packetOutput = asRecord((statusDetail as Record<string, any>).packetOutput) || {};
+  const explicitFlags = [
+    result.exists,
+    result.found,
+    result.recordExists,
+    result.businessRecordExists,
+    statusDetail.exists,
+    statusDetail.found,
+    statusDetail.recordExists,
+    statusDetail.businessRecordExists,
+    packetOutput.exists,
+    packetOutput.found,
+    packetOutput.recordExists,
+    packetOutput.businessRecordExists,
+  ];
+  if (explicitFlags.some((value) => value === true)) {
+    return true;
+  }
+
+  if (
+    asStringArray((result as Record<string, any>).businessRecordIds).length > 0
+    || asStringArray(statusDetail.businessRecordIds).length > 0
+    || asStringArray(packetOutput.businessRecordIds).length > 0
+  ) {
+    return true;
+  }
+
+  const explicitValues = [
+    result.businessRecordId,
+    result.submissionId,
+    statusDetail.businessRecordId,
+    statusDetail.submissionId,
+    statusDetail.applicationId,
+    statusDetail.businessId,
+    statusDetail.workId,
+    statusDetail.instanceId,
+    statusDetail.processInstanceId,
+    packetOutput.businessRecordId,
+    packetOutput.submissionId,
+    packetOutput.applicationId,
+    packetOutput.businessId,
+    packetOutput.workId,
+    packetOutput.instanceId,
+    packetOutput.processInstanceId,
+  ]
+    .map((value) => (value === null || value === undefined ? '' : String(value).trim()))
+    .filter(Boolean);
+  if (explicitValues.length > 0) {
+    return true;
+  }
+
+  const rawResponse = statusDetail.rawResponse;
+  if (rawResponse !== null && rawResponse !== undefined) {
+    const serialized = stringifySafely(rawResponse).trim();
+    if (serialized.length > 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function hasConfirmedStatusQueryBusinessTruth(
+  execution:
+    | {
+        packet?: { success?: boolean | null; output?: Record<string, any> | null } | null;
+        statusResult?: {
+          status?: string | null;
+          exists?: boolean | null;
+          found?: boolean | null;
+          recordExists?: boolean | null;
+          businessRecordExists?: boolean | null;
+          businessRecordId?: string | null;
+          submissionId?: string | null;
+          statusDetail?: Record<string, any> | null;
+        } | null;
+      }
+    | null
+    | undefined,
+) {
+  return Boolean(
+    execution?.packet?.success
+    && execution.statusResult
+    && execution.statusResult.status !== 'error'
+    && hasExplicitBusinessRecordSignalInStatusResult({
+      ...execution.statusResult,
+      statusDetail: {
+        ...((execution.statusResult.statusDetail || {}) as Record<string, any>),
+        packetOutput: execution.packet?.output || null,
+      },
+    }),
   );
 }
 
@@ -191,8 +356,14 @@ export function getSubmissionStatusText(status: string) {
   const map: Record<string, string> = {
     draft: '已保存待发',
     draft_saved: '已保存待发',
-    pending: '待处理',
+    draft_confirmed: '已保存待发',
+    draft_unconfirmed: '已受理，待业务确认',
+    pending: '提交排队中',
+    accepted: '已受理，待业务确认',
+    confirming: '业务确认中',
     submitted: '审批中',
+    submitted_confirmed: '审批中',
+    submitted_unconfirmed: '已受理，待业务确认',
     approved: '已通过',
     rejected: '已驳回',
     failed: '失败',

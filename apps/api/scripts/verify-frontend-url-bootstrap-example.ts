@@ -594,7 +594,7 @@ async function main() {
         apiBaseUrl,
         sessionToken,
         jobId: String(createData.id),
-        statuses: ['PUBLISHED', 'PARTIALLY_PUBLISHED'],
+        statuses: ['PUBLISHED'],
       });
       effectiveJob = resumedJob || effectiveJob;
       report.steps.authRecovery = {
@@ -664,7 +664,7 @@ async function main() {
     report.assertions = {
       modalLoadedExampleFile: expectedProcessNames.every((name) => textareaValue.includes(name)),
       createRequestSucceeded: createResponse.status() >= 200 && createResponse.status() < 300,
-      bootstrapPublished: ['PUBLISHED', 'PARTIALLY_PUBLISHED'].includes(String(effectiveJob?.status || '')),
+      bootstrapPublished: String(effectiveJob?.status || '') === 'PUBLISHED',
       authRecoveryTriggered: Boolean(authBindingId),
       connectorPublished: Boolean(connectorId),
       expectedProcessesPublished: expectedProcessNames.every((name) => publishedProcessNames.includes(name)),

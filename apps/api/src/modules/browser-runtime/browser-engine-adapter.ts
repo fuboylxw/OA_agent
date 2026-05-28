@@ -1,7 +1,9 @@
 import type { BrowserSnapshotElement, PageTargetDefinition } from '@uniflow/shared-types';
 import type {
+  BrowserElementReadbackCapture,
   BrowserPageCapture,
   BrowserFieldOutcome,
+  BrowserObservedFieldState,
   BrowserSessionRecord,
   BrowserTabRecord,
   BrowserTaskWarning,
@@ -14,7 +16,7 @@ export interface BrowserEngineAdapter {
   dispose(session: BrowserSessionRecord): Promise<void>;
   capturePage(session: BrowserSessionRecord, tab: BrowserTabRecord): Promise<BrowserPageCapture | undefined>;
   stabilize(session: BrowserSessionRecord, tab: BrowserTabRecord, timeoutMs?: number): Promise<void>;
-  navigate(session: BrowserSessionRecord, tab: BrowserTabRecord, url: string): Promise<void>;
+  navigate(session: BrowserSessionRecord, tab: BrowserTabRecord, url: string, timeoutMs?: number): Promise<void>;
   input(
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
@@ -44,6 +46,16 @@ export interface BrowserEngineAdapter {
     tab: BrowserTabRecord,
     element: BrowserSnapshotElement | undefined,
   ): Promise<any>;
+  observeFieldState(
+    session: BrowserSessionRecord,
+    tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+  ): Promise<BrowserObservedFieldState | undefined>;
+  captureElementScreenshot?(
+    session: BrowserSessionRecord,
+    tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+  ): Promise<BrowserElementReadbackCapture | undefined>;
   evaluate(
     session: BrowserSessionRecord,
     tab: BrowserTabRecord,
@@ -122,7 +134,7 @@ class StubBrowserEngineAdapter implements BrowserEngineAdapter {
     return;
   }
 
-  async navigate(_session: BrowserSessionRecord, tab: BrowserTabRecord, url: string) {
+  async navigate(_session: BrowserSessionRecord, tab: BrowserTabRecord, url: string, _timeoutMs?: number) {
     tab.url = url;
     tab.title = `${tab.flow.processName} - ${tab.action === 'submit' ? 'Submit' : 'Status'}`;
     tab.history.push(url);
@@ -195,6 +207,40 @@ class StubBrowserEngineAdapter implements BrowserEngineAdapter {
     }
 
     return element?.text || element?.label || '';
+  }
+
+  async observeFieldState(
+    _session: BrowserSessionRecord,
+    tab: BrowserTabRecord,
+    element: BrowserSnapshotElement | undefined,
+  ) {
+    const currentValue = await this.extract(_session, tab, element);
+    const values = Array.isArray(currentValue)
+      ? currentValue.map((item) => String(item || '').trim()).filter(Boolean)
+      : [String(currentValue || '').trim()].filter(Boolean);
+    const normalizedRole = String(element?.role || '').trim().toLowerCase();
+    const kind = ['select', 'checkbox', 'radio'].includes(normalizedRole)
+      ? (normalizedRole === 'select' ? 'choice' : 'toggle')
+      : 'value';
+    return {
+      kind,
+      value: values[0] || '',
+      values,
+      checked: normalizedRole === 'checkbox' || normalizedRole === 'radio'
+        ? values.length > 0
+        : undefined,
+      selectedTexts: kind === 'choice' ? values : undefined,
+      selectedValues: kind === 'choice' ? values : undefined,
+      hiddenValues: [],
+    } satisfies BrowserObservedFieldState;
+  }
+
+  async captureElementScreenshot(
+    _session: BrowserSessionRecord,
+    _tab: BrowserTabRecord,
+    _element: BrowserSnapshotElement | undefined,
+  ) {
+    return undefined;
   }
 
   async evaluate(

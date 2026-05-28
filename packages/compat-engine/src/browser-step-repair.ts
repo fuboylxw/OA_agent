@@ -333,12 +333,14 @@ function collectRepairCandidates(input: BrowserStepRepairInput, limit = 12): Rep
         type: element.role,
         processCode: input.processCode,
       });
+      const targetHintAliases = collectElementSemanticAliases(element);
       const normalizedLabel = normalizeText(element.label);
       const normalizedText = normalizeText(element.text);
       const aliasPool = new Set<string>([
         normalizedLabel,
         normalizedText,
         ...candidateField.aliases,
+        ...targetHintAliases,
       ].filter(Boolean));
 
       let score = 0.16;
@@ -366,6 +368,17 @@ function collectRepairCandidates(input: BrowserStepRepairInput, limit = 12): Rep
       ) {
         score += 0.14;
         reasons.push('元素文本与步骤描述存在弱匹配');
+      }
+
+      if (
+        requestedField
+        && targetHintAliases.some((alias) =>
+          requestedField.aliases.some((requestedAlias) =>
+            alias === requestedAlias || alias.includes(requestedAlias) || requestedAlias.includes(alias),
+          ))
+      ) {
+        score += 0.18;
+        reasons.push('元素目标提示与请求字段语义存在弱匹配');
       }
 
       if (
@@ -445,11 +458,13 @@ function scoreExactRepairCandidate(
   }
 
   const targetText = step.target?.kind === 'text' ? normalizeText(step.target.value) : '';
+  const elementSemanticAliases = collectElementSemanticAliases(element);
   if (
     targetText
     && (
       (element.text && normalizeText(element.text) === targetText)
       || (element.label && normalizeText(element.label) === targetText)
+      || elementSemanticAliases.some((alias) => alias === targetText)
     )
   ) {
     score += 0.76;
@@ -501,6 +516,18 @@ function scoreExactRepairCandidate(
     score: Math.max(0, score),
     reasons: dedupeStrings(reasons),
   };
+}
+
+function collectElementSemanticAliases(element: BrowserSnapshotElement) {
+  return dedupeStrings([
+    normalizeText(element.label),
+    normalizeText(element.text),
+    ...(Array.isArray(element.targetHints) ? element.targetHints : []).flatMap((hint) => [
+      normalizeText(hint?.label),
+      normalizeText(hint?.value),
+      normalizeText(hint?.description),
+    ]),
+  ].filter(Boolean));
 }
 
 function buildRequestedFieldDescriptor(input: BrowserStepRepairInput): FieldDescriptor | null {
@@ -746,7 +773,7 @@ function getCompatibleRoles(type: PageStepDefinition['type']) {
     case 'input':
       return new Set<BrowserSnapshotElementRole>(['input', 'textarea']);
     case 'select':
-      return new Set<BrowserSnapshotElementRole>(['select', 'radio', 'checkbox']);
+      return new Set<BrowserSnapshotElementRole>(['select', 'radio', 'checkbox', 'button', 'link', 'input', 'unknown']);
     case 'click':
       return new Set<BrowserSnapshotElementRole>(['button', 'link', 'checkbox', 'radio', 'upload', 'unknown']);
     case 'upload':

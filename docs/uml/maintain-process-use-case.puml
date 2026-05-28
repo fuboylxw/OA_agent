@@ -1,0 +1,58 @@
+@startuml
+title 维护系统流程用例图
+
+left to right direction
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 80
+skinparam nodesep 50
+skinparam packageStyle rectangle
+skinparam ArrowFontSize 11
+skinparam usecaseFontSize 12
+skinparam usecase {
+  BackgroundColor #F8FAFC
+  BorderColor #334155
+  ArrowColor #334155
+}
+skinparam actor {
+  BorderColor #334155
+  FontColor #0F172A
+}
+
+actor "流程管理员" as FlowManager
+actor "系统管理员" as Admin
+actor "外部系统" as ExternalSystem
+
+Admin --|> FlowManager
+
+rectangle "UniFlow 智能流程办理系统" {
+  usecase "维护系统流程" as UC_MaintainProcess
+  usecase "查看流程\n信息" as UC_ViewProcess
+  usecase "修改流程\n配置" as UC_UpdateProcess
+  usecase "预览流程\n模板" as UC_PreviewTemplate
+  usecase "校验流程\n配置" as UC_ValidateProcess
+  usecase "发布流程\n版本" as UC_PublishProcess
+  usecase "删除流程" as UC_DeleteProcess
+
+  UC_MaintainProcess -[hidden]-> UC_ViewProcess
+  UC_ViewProcess -[hidden]-> UC_UpdateProcess
+  UC_UpdateProcess -[hidden]-> UC_PreviewTemplate
+  UC_ValidateProcess -[hidden]-> UC_PublishProcess
+  UC_PublishProcess -[hidden]-> UC_DeleteProcess
+  UC_UpdateProcess -[hidden]down-> UC_ValidateProcess
+  UC_PreviewTemplate -[hidden]down-> UC_PublishProcess
+}
+
+FlowManager --> UC_MaintainProcess
+
+UC_MaintainProcess ..> UC_ViewProcess : <<include>>
+UC_MaintainProcess ..> UC_UpdateProcess : <<include>>
+UC_MaintainProcess ..> UC_PreviewTemplate : <<include>>
+UC_MaintainProcess ..> UC_ValidateProcess : <<include>>
+UC_MaintainProcess ..> UC_PublishProcess : <<include>>
+UC_MaintainProcess ..> UC_DeleteProcess : <<extend>>
+
+UC_PublishProcess --> ExternalSystem
+UC_UpdateProcess --> ExternalSystem
+
+@enduml

@@ -1,0 +1,46 @@
+@startuml
+title 对话办理功能状态图
+
+left to right direction
+hide empty description
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 75
+skinparam nodesep 45
+skinparam ArrowFontSize 11
+skinparam stateFontSize 12
+
+state "已初始化" as Initialized
+state "等待授权" as AuthRequired
+state "参数收集\n中" as Collecting
+state "待确认" as Confirming
+state "执行中" as Executing
+state "已保存\n待发" as DraftSaved
+state "已提交" as Submitted
+state "待返工" as ReworkRequired
+state "已完成" as Completed
+state "失败" as Failed
+state "已取消" as Cancelled
+
+[*] --> Initialized
+Initialized --> AuthRequired : [流程需要\n委托授权]
+Initialized --> Collecting : 命中办理意图
+AuthRequired --> Collecting : 授权完成
+Collecting --> Collecting : 补充字段
+Collecting --> Confirming : 字段齐全 /\n生成草稿
+Confirming --> Collecting : 修改内容
+Confirming --> Executing : 确认提交
+Confirming --> Cancelled : 取消办理
+Executing --> DraftSaved : 写入待发箱
+Executing --> Submitted : 已送审
+Executing --> Failed : 提交失败
+Submitted --> ReworkRequired : 驳回 /\n待补件
+Submitted --> Completed : 审批完成
+Submitted --> Cancelled : 撤回成功
+ReworkRequired --> Collecting : 重新补充
+DraftSaved --> [*]
+Completed --> [*]
+Failed --> [*]
+Cancelled --> [*]
+
+@enduml

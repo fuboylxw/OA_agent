@@ -20,18 +20,31 @@ export class CriticAgent {
       .filter((report) => !report.publishable)
       .map((report) => report.processCode);
 
-    if (publishableFlowCodes.length > 0) {
+    if (publishableFlowCodes.length > 0 && blockedFlowCodes.length === 0) {
       return {
         decision: 'pass',
         publishable: true,
-        reason: blockedFlowCodes.length > 0
-          ? '仅允许发布同时通过运行验证与 completeness gate 的流程，仍有高风险缺口的流程保持阻断。'
-          : '所有候选流程均已通过运行验证与 completeness gate。',
+        reason: '所有候选流程均已通过运行验证与 completeness gate。',
         missingEvidence: criticReports
           .filter((report) => !report.publishable)
           .flatMap((report) => report.missingEvidence.map((issueId) => `flow:${report.processCode}:${issueId}`)),
-        nextAction: blockedFlowCodes.length > 0 ? 'publish_validated_flows_only' : 'publish_all_validated_flows',
+        nextAction: 'publish_all_validated_flows',
         publishableFlowCodes,
+        blockedFlowCodes,
+        criticReports,
+      };
+    }
+
+    if (publishableFlowCodes.length > 0 && blockedFlowCodes.length > 0) {
+      return {
+        decision: 'retry',
+        publishable: false,
+        reason: '当前批次仅部分流程通过真实运行验证。为避免部分发布造成伪可用，全部流程保持阻断并继续补齐验证。',
+        missingEvidence: criticReports
+          .filter((report) => !report.publishable)
+          .flatMap((report) => report.missingEvidence.map((issueId) => `flow:${report.processCode}:${issueId}`)),
+        nextAction: 'continue_runtime_validation',
+        publishableFlowCodes: [],
         blockedFlowCodes,
         criticReports,
       };
@@ -70,16 +83,6 @@ export class CriticAgent {
         reason: input.reason,
         missingEvidence: [],
         nextAction: 'publish_runtime_contract',
-      };
-    }
-
-    if (input.finalStatus === 'PARTIALLY_PUBLISHED') {
-      return {
-        decision: 'retry',
-        publishable: false,
-        reason: input.reason,
-        missingEvidence: (input.failedProcessCodes || []).map((code) => `flow:${code}`),
-        nextAction: 'continue_runtime_validation',
       };
     }
 

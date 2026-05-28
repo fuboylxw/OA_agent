@@ -133,6 +133,49 @@ describe('ModelingAgent', () => {
     }
   });
 
+  it('keeps semantic-audit field key corrections when merging LLM output with deterministic output', () => {
+    const agent = createAgent();
+    const merged = (agent as any).mergeSemanticAudit(
+      {
+        processCode: 'generic_apply',
+        processName: 'Generic Apply',
+        confirmedFieldKeys: ['actual_field', 'guidance_field'],
+        suspectedFieldKeys: ['candidate_field'],
+        suspectedTableIds: [],
+        suspectedBranchIds: [],
+        noiseFieldKeys: [],
+        unresolvedItems: [],
+        notes: [],
+      },
+      {
+        processCode: 'generic_apply',
+        processName: 'Generic Apply',
+        confirmedFieldKeys: [],
+        suspectedFieldKeys: ['guidance_field'],
+        suspectedTableIds: [],
+        suspectedBranchIds: [],
+        noiseFieldKeys: ['guidance_field'],
+        unresolvedItems: [
+          {
+            issueId: 'field:noisy:guidance_field',
+            category: 'field',
+            severity: 'medium',
+            fieldKey: 'guidance_field',
+            message: 'This field is explanatory guidance, not applicant input.',
+          },
+        ],
+        notes: ['LLM marked guidance_field as non-executable guidance.'],
+      },
+    );
+
+    expect(merged.noiseFieldKeys).toEqual(['guidance_field']);
+    expect(merged.confirmedFieldKeys).toEqual(['actual_field']);
+    expect(merged.suspectedFieldKeys).toEqual(['candidate_field']);
+    expect(merged.unresolvedItems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ issueId: 'field:noisy:guidance_field' }),
+    ]));
+  });
+
   it('splits large multi-flow modeling into scoped LLM batches', async () => {
     const previousThreshold = process.env.BOOTSTRAP_MODELING_FLOW_SCOPE_THRESHOLD;
     const previousBatchSize = process.env.BOOTSTRAP_MODELING_FLOW_BATCH_SIZE;

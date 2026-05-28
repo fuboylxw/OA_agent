@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Query, Req, Res } from '@nestjs/common';
+import { BadRequestException, Controller, Get, Post, Put, Delete, Body, Param, Query, Req, Res } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import type { Request } from 'express';
 import type { Response } from 'express';
@@ -23,14 +23,15 @@ export class ConnectorController {
   ) {}
 
   @Post()
-  @ApiOperation({ summary: 'Create a new connector' })
+  @ApiOperation({ summary: 'Direct connector creation is disabled; use initialization center' })
   async create(
     @Req() req: Request,
     @Body() dto: CreateConnectorDto,
   ) {
     const auth = this.requestAuth.resolveTenant(req);
-    requireRoles(auth.roles, ADMIN_ONLY_ROLES, '只有超级管理员可以创建连接器');
-    return this.connectorService.create(dto, auth.tenantId);
+    requireRoles(auth.roles, ADMIN_ONLY_ROLES, '只有超级管理员可以初始化连接器');
+    void dto;
+    throw new BadRequestException('请在初始化中心创建连接器');
   }
 
   @Get()

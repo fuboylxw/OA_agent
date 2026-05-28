@@ -1696,6 +1696,16 @@ describe('BootstrapService', () => {
           { label: '书记签名章', value: '书记签名章' },
         ],
       }));
+      expect(captureStep).toEqual(expect.objectContaining({
+        timeoutMs: 45000,
+        options: expect.objectContaining({
+          capture: expect.objectContaining({
+            timeoutMs: 12000,
+            settleDelayMs: 1200,
+            nonTerminalGraceMs: 3000,
+          }),
+        }),
+      }));
     });
   });
 
@@ -2113,6 +2123,29 @@ describe('BootstrapService', () => {
       ] as any);
 
       const result = await service.listJobs('default-tenant');
+      expect(prisma.bootstrapJob.findMany).toHaveBeenCalledWith({
+        where: { tenantId: 'default-tenant' },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          tenantId: true,
+          connectorId: true,
+          name: true,
+          identityScope: true,
+          status: true,
+          currentStage: true,
+          stageStartedAt: true,
+          lastHeartbeatAt: true,
+          stalledReason: true,
+          lastError: true,
+          oaUrl: true,
+          openApiUrl: true,
+          queueJobId: true,
+          createdAt: true,
+          updatedAt: true,
+          authConfig: true,
+        },
+      });
       expect(result).toEqual([
         expect.objectContaining({
           id: 'job-1',

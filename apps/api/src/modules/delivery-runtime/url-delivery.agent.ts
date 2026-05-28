@@ -79,6 +79,7 @@ export class UrlDeliveryAgent implements DeliveryAgent {
       processName: input.processName || input.processCode,
       taskId: input.taskId,
       traceId: input.traceId,
+      runtimeObserver: input.runtimeObserver,
       context: prepared,
       formData: input.formData,
       attachments: input.attachments,
@@ -138,6 +139,7 @@ export class UrlDeliveryAgent implements DeliveryAgent {
       processName: input.processName || input.processCode,
       taskId: input.taskId,
       traceId: input.traceId,
+      runtimeObserver: input.runtimeObserver,
       context: prepared,
       submissionId: input.submissionId,
     });

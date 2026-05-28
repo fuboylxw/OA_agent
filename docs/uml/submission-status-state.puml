@@ -1,0 +1,39 @@
+@startuml
+title 提交执行与状态追踪功能状态图
+
+left to right direction
+hide empty description
+skinparam shadowing false
+skinparam linetype ortho
+skinparam ranksep 75
+skinparam nodesep 45
+skinparam ArrowFontSize 11
+skinparam stateFontSize 12
+
+state "待处理" as Pending
+state "已保存\n待发" as DraftSaved
+state "审批中" as Submitted
+state "已通过" as Approved
+state "已完成" as Completed
+state "已驳回" as Rejected
+state "失败" as Failed
+state "已撤回" as Cancelled
+
+[*] --> Pending
+Pending --> DraftSaved : [completionKind=draft]
+Pending --> Submitted : 提交成功
+Pending --> Failed : 提交失败
+DraftSaved --> Cancelled : 撤回
+Submitted --> Submitted : 状态轮询 /\n审批中
+Submitted --> Approved : 审批通过
+Submitted --> Completed : 办理完成
+Submitted --> Rejected : 审批驳回
+Submitted --> Cancelled : 撤回成功
+Rejected --> Submitted : 补件后\n再次送审
+Rejected --> Cancelled : 放弃处理
+Failed --> Pending : 重试提交
+Approved --> [*]
+Completed --> [*]
+Cancelled --> [*]
+
+@enduml

@@ -128,7 +128,7 @@ export class FormAgent {
   ): Promise<FormExtractionResult> {
     const formData = { ...(currentFormData || {}) };
     const normalizedFields = this.normalizeFields(processSchema.fields || [], processCode);
-    const pendingFields = normalizedFields.filter((field) => formData[field.key] === undefined);
+    const pendingFields = normalizedFields.filter((field) => !this.hasMeaningfulValue(formData[field.key]));
 
     if (pendingFields.length === 0) {
       return {
@@ -181,7 +181,7 @@ export class FormAgent {
       options?: Array<{ label: string; value: string }>;
     }> = [];
     for (const field of normalizedFields) {
-      if (!field.required || formData[field.key] !== undefined) {
+      if (!field.required || this.hasMeaningfulValue(formData[field.key])) {
         continue;
       }
 
@@ -285,6 +285,22 @@ export class FormAgent {
         key: field.key,
         label: field.rawLabel || field.label,
       }));
+  }
+
+  private hasMeaningfulValue(value: any) {
+    if (value === null || value === undefined) {
+      return false;
+    }
+    if (typeof value === 'string') {
+      return value.trim().length > 0;
+    }
+    if (Array.isArray(value)) {
+      return value.some((item) => this.hasMeaningfulValue(item));
+    }
+    if (typeof value === 'object') {
+      return Object.keys(value).length > 0;
+    }
+    return true;
   }
 
   private normalizeOptions(

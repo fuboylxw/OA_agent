@@ -2,6 +2,8 @@ import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bull';
 import { BootstrapController } from './bootstrap.controller';
 import { BootstrapRecoveryModule } from './bootstrap-recovery.module';
+import { BootstrapRuntimeFieldProbeExecutorService } from './bootstrap-runtime-field-probe-executor.service';
+import { BootstrapRuntimeProberService } from './bootstrap-runtime-prober.service';
 import { BootstrapRuntimeProbeValidationService } from './bootstrap-runtime-probe-validation.service';
 import { BootstrapService } from './bootstrap.service';
 import { BootstrapRuntimeLearningService } from './bootstrap-runtime-learning.service';
@@ -23,6 +25,8 @@ import { DeliveryRuntimeModule } from '../delivery-runtime/delivery-runtime.modu
   controllers: [BootstrapController],
   providers: [
     BootstrapService,
+    BootstrapRuntimeFieldProbeExecutorService,
+    BootstrapRuntimeProberService,
     BootstrapRuntimeProbeValidationService,
     BootstrapRuntimeLearningService,
     PrismaService,
@@ -31,6 +35,8 @@ import { DeliveryRuntimeModule } from '../delivery-runtime/delivery-runtime.modu
   ],
   exports: [
     BootstrapService,
+    BootstrapRuntimeFieldProbeExecutorService,
+    BootstrapRuntimeProberService,
     BootstrapRuntimeProbeValidationService,
     BootstrapRuntimeLearningService,
     WorkerAvailabilityService,

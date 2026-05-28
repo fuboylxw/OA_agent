@@ -100,6 +100,7 @@ export class ModelingAgent {
       llmSupplement?.semanticAudits || [],
       draftFlowModels,
     );
+    const auditedDraftFlowModels = this.applySemanticAuditsToFlowModels(draftFlowModels, semanticAudits);
     const mergedMaterialMap = this.mergeMaterialMap(
       materialMap,
       llmSupplement?.materialMap || null,
@@ -116,7 +117,7 @@ export class ModelingAgent {
       materialMap: mergedMaterialMap,
       flowArtifacts,
       flowDefinitionArtifacts: deterministicFlowDefinitionArtifacts,
-      draftFlowModels,
+      draftFlowModels: auditedDraftFlowModels,
       semanticAudits,
       runtimeHypothesis,
     };
@@ -587,8 +588,25 @@ export class ModelingAgent {
     base: BootstrapSemanticAuditArtifact,
     patch: BootstrapSemanticAuditArtifact,
   ): BootstrapSemanticAuditArtifact {
+    const noiseFieldKeys = this.uniqueStrings([
+      ...(base.noiseFieldKeys || []),
+      ...(patch.noiseFieldKeys || []),
+    ]);
+    const noiseFieldKeySet = new Set(noiseFieldKeys);
+    const confirmedFieldKeys = this.uniqueStrings([
+      ...(base.confirmedFieldKeys || []),
+      ...(patch.confirmedFieldKeys || []),
+    ]).filter((fieldKey) => !noiseFieldKeySet.has(fieldKey));
+    const suspectedFieldKeys = this.uniqueStrings([
+      ...(base.suspectedFieldKeys || []),
+      ...(patch.suspectedFieldKeys || []),
+    ]).filter((fieldKey) => !noiseFieldKeySet.has(fieldKey));
+
     return {
       ...base,
+      confirmedFieldKeys,
+      suspectedFieldKeys,
+      noiseFieldKeys,
       suspectedTableIds: this.uniqueStrings([
         ...(base.suspectedTableIds || []),
         ...(patch.suspectedTableIds || []),
@@ -606,6 +624,180 @@ export class ModelingAgent {
         ...(patch.notes || []),
       ]),
     };
+  }
+
+  private applySemanticAuditsToFlowModels(
+    flowModels: BootstrapFlowModelArtifact[],
+    semanticAudits: BootstrapSemanticAuditArtifact[],
+  ) {
+    const auditByProcessCode = new Map(
+      (semanticAudits || []).map((audit) => [audit.processCode, audit] as const),
+    );
+
+    return (flowModels || []).map((flowModel) => {
+      const audit = auditByProcessCode.get(flowModel.processCode);
+      if (!audit) {
+        return flowModel;
+      }
+      return this.applySemanticAuditToFlowModel(flowModel, audit);
+    });
+  }
+
+  private applySemanticAuditToFlowModel(
+    flowModel: BootstrapFlowModelArtifact,
+    semanticAudit: BootstrapSemanticAuditArtifact,
+  ): BootstrapFlowModelArtifact {
+    const noisyFieldKeys = this.resolveSemanticAuditNoiseFieldKeys(semanticAudit);
+    if (noisyFieldKeys.size === 0) {
+      return flowModel;
+    }
+
+    const nextFieldSemantics = (flowModel.fieldSemantics || []).map((field) => {
+      const fieldKey = String(field.fieldKey || '').trim();
+      if (!fieldKey || !noisyFieldKeys.has(fieldKey)) {
+        return field;
+      }
+
+      return {
+        ...field,
+        role: 'instruction' as const,
+        required: false,
+        editable: false,
+        expectedRuntimeLearning: [],
+        sourceEvidenceRefs: this.uniqueStrings([
+          ...(field.sourceEvidenceRefs || []),
+          'semantic_audit:noise_field',
+        ]),
+      };
+    });
+
+    const nextLaunchFieldKeys = (flowModel.launchContext?.launchFieldKeys || [])
+      .filter((fieldKey) => !noisyFieldKeys.has(String(fieldKey || '').trim()));
+    const nextUnresolvedItems = (flowModel.verificationState.unresolvedItems || []).filter((issue) => {
+      const issueFieldKey = String(issue.fieldKey || '').trim();
+      if (issueFieldKey && noisyFieldKeys.has(issueFieldKey)) {
+        return false;
+      }
+      const issueId = String(issue.issueId || '').trim();
+      if (!issueId) {
+        return true;
+      }
+      return ![...noisyFieldKeys].some((fieldKey) =>
+        issueId === `field_contract:${fieldKey}:unverified`
+        || issueId === `field:noisy:${fieldKey}`
+        || issueId.includes(`:${fieldKey}:`),
+      );
+    });
+
+    return this.removeSemanticAuditNoiseFromVerificationState(
+      this.modelingTools.refreshFlowModelDerivedState({
+        ...flowModel,
+        fieldSemantics: nextFieldSemantics,
+        launchContext: {
+          ...flowModel.launchContext,
+          launchFieldKeys: nextLaunchFieldKeys,
+        },
+        verificationState: {
+          ...flowModel.verificationState,
+          unresolvedItems: nextUnresolvedItems,
+        },
+      }),
+      noisyFieldKeys,
+    );
+  }
+
+  private removeSemanticAuditNoiseFromVerificationState(
+    flowModel: BootstrapFlowModelArtifact,
+    noisyFieldKeys: Set<string>,
+  ): BootstrapFlowModelArtifact {
+    if (noisyFieldKeys.size === 0) {
+      return flowModel;
+    }
+
+    const unresolvedItems = (flowModel.verificationState.unresolvedItems || []).filter((issue) => {
+      const issueFieldKey = String(issue.fieldKey || '').trim();
+      if (issueFieldKey && noisyFieldKeys.has(issueFieldKey)) {
+        return false;
+      }
+      const issueId = String(issue.issueId || '').trim();
+      if (!issueId) {
+        return true;
+      }
+      return ![...noisyFieldKeys].some((fieldKey) =>
+        issueId === `field:noisy:${fieldKey}`
+        || issueId === `field_contract:${fieldKey}:unverified`
+        || issueId.includes(`:${fieldKey}:`),
+      );
+    });
+    const fieldSemantics = flowModel.fieldSemantics || [];
+    const contractRelevantFields = fieldSemantics.filter((field) => this.requiresRuntimeFieldContract(field.role));
+    const semanticOnlyFieldCount = contractRelevantFields.filter((field) => field.contractStatus === 'semantic_only').length;
+    const runtimeVerifiedFieldCount = contractRelevantFields.filter((field) => field.contractStatus === 'runtime_verified').length;
+    const approvalCount = unresolvedItems.filter((issue) => String(issue.issueId || '').startsWith('field:approval')).length;
+    const fieldCoverageScore = this.roundScore(this.clamp(1 - (approvalCount * 0.05), 0.42, 1));
+    const semanticOnlyPenalty = contractRelevantFields.length === 0
+      ? 0
+      : Math.min(0.45, semanticOnlyFieldCount / contractRelevantFields.length * 0.45);
+    const verificationState = flowModel.verificationState;
+    const completenessScore = this.roundScore(
+      ((fieldCoverageScore - semanticOnlyPenalty) * 0.24)
+      + (verificationState.controlCoverageScore * 0.16)
+      + (verificationState.tableCoverageScore * 0.16)
+      + (verificationState.branchCoverageScore * 0.12)
+      + (verificationState.submitReliabilityScore * 0.18)
+      + (verificationState.businessTruthScore * 0.14),
+    );
+    const publishRisk = unresolvedItems.some((issue) => issue.severity === 'high') || completenessScore < 0.6
+      ? 'high'
+      : unresolvedItems.length > 0 || completenessScore < 0.78
+        ? 'medium'
+        : 'low';
+
+    return {
+      ...flowModel,
+      verificationState: {
+        ...verificationState,
+        completenessScore,
+        fieldCoverageScore,
+        semanticOnlyFieldCount,
+        runtimeVerifiedFieldCount,
+        publishRisk,
+        unresolvedItems,
+      },
+    };
+  }
+
+  private requiresRuntimeFieldContract(role: unknown) {
+    const normalized = String(role || '').trim();
+    return normalized === 'applicant_input'
+      || normalized === 'attachment'
+      || normalized === 'picker'
+      || normalized === 'subtable_input';
+  }
+
+  private roundScore(value: number) {
+    return Math.round(this.clamp(value, 0, 1) * 100) / 100;
+  }
+
+  private resolveSemanticAuditNoiseFieldKeys(semanticAudit: BootstrapSemanticAuditArtifact) {
+    const noiseFieldKeys = new Set<string>();
+    for (const fieldKey of semanticAudit.noiseFieldKeys || []) {
+      const normalized = String(fieldKey || '').trim();
+      if (normalized) {
+        noiseFieldKeys.add(normalized);
+      }
+    }
+    for (const issue of semanticAudit.unresolvedItems || []) {
+      const issueId = String(issue?.issueId || '').trim();
+      const issueFieldKey = String(issue?.fieldKey || '').trim();
+      if (issueId.startsWith('field:noisy:')) {
+        const resolved = issueFieldKey || issueId.slice('field:noisy:'.length).trim();
+        if (resolved) {
+          noiseFieldKeys.add(resolved);
+        }
+      }
+    }
+    return noiseFieldKeys;
   }
 
   private mergeMaterialMap(

@@ -1,0 +1,55 @@
+@startuml
+title 提交执行与状态追踪功能时序图
+
+actor 普通用户 as User
+participant "AssistantService" as AssistantService
+participant "SubmissionController" as Controller
+participant "SubmissionService" as SubmissionService
+database "Prisma(Draft/Submission)" as Prisma
+queue "Submit Queue" as SubmitQueue
+participant "SubmitProcessor" as SubmitProcessor
+participant "DeliveryOrchestratorService" as DeliveryOrchestrator
+participant "StatusService" as StatusService
+participant "ChatSessionProcessService" as ChatSync
+participant "SSE订阅端" as SSE
+
+User -> AssistantService : 确认提交
+AssistantService -> SubmissionService : submit(draftId, idempotencyKey, selectedPath)
+SubmissionService -> Prisma : 校验 draft/rule/permission
+Prisma --> SubmissionService : draft + template
+SubmissionService -> Prisma : create submission(status=pending)
+SubmissionService -> Prisma : update draft(status=submitted)
+SubmissionService -> SubmitQueue : add('execute', jobData)
+SubmitQueue --> SubmissionService : queued
+SubmissionService --> AssistantService : submissionId/status=pending
+
+SubmitQueue -> SubmitProcessor : handleSubmit(job)
+SubmitProcessor -> SubmissionService : executeSubmission(jobData)
+SubmissionService -> DeliveryOrchestrator : submit(request)
+DeliveryOrchestrator --> SubmissionService : submitResult + packet
+SubmissionService -> Prisma : update submission(status=draft_saved/submitted/failed)
+SubmissionService -> Prisma : create submissionEvent
+SubmissionService -> SSE : push statusUpdates$
+SubmissionService -> ChatSync : syncSubmissionStatusToSession()
+ChatSync --> SubmissionService : synced
+
+User -> Controller : GET /submissions/{id}
+Controller -> SubmissionService : getSubmission(id)
+SubmissionService --> Controller : submission detail
+Controller --> User : 当前状态
+
+User -> Controller : 查询状态 / SSE订阅
+Controller -> StatusService : queryStatus(submissionId, tenantId, traceId)
+StatusService -> Prisma : load submission + events + statusRecords
+Prisma --> StatusService : submission
+alt 存在 oaSubmissionId
+  StatusService -> DeliveryOrchestrator : queryStatus(request)
+  DeliveryOrchestrator --> StatusService : statusResult
+  StatusService -> Prisma : create submissionStatus / submissionEvent
+  StatusService -> Prisma : update submission.status
+  StatusService -> ChatSync : syncSubmissionStatusToSession()
+end
+StatusService --> Controller : timeline + statusRecords
+Controller --> User : 最新进度
+
+@enduml

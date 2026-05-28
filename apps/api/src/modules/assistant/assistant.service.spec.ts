@@ -129,6 +129,44 @@ describe('AssistantService', () => {
     );
   });
 
+  it('shows optional fields and optional upload fields on the process card without making them missing', () => {
+    const card = (service as any).buildProcessCard({
+      processInstanceId: 'process-generic-1',
+      processCode: 'generic_flow',
+      processName: '通用流程',
+      processStatus: ChatProcessStatus.PARAMETER_COLLECTION,
+      template: {
+        processCode: 'generic_flow',
+        processName: '通用流程',
+        schema: {
+          fields: [
+            { key: 'title', label: '标题', type: 'text', required: true },
+            { key: 'optional_note', label: '补充说明', type: 'text', required: false },
+            { key: 'optional_file', label: '补充附件', type: 'file', required: false, multiple: true },
+          ],
+        },
+      },
+      formData: {},
+      missingFields: [
+        { key: 'title', label: '标题', question: '请告诉我标题。', type: 'text' },
+      ],
+    });
+
+    expect(card.missingFields.map((field: any) => field.key)).toEqual(['title']);
+    expect(card.fields.map((field: any) => field.key)).toEqual([
+      'title',
+      'optional_note',
+      'optional_file',
+    ]);
+    expect(card.fields.find((field: any) => field.key === 'optional_file')).toEqual(expect.objectContaining({
+      type: 'file',
+      required: false,
+      filled: false,
+      multiple: true,
+    }));
+    expect(card.optionalFieldCount).toBe(2);
+  });
+
   it('resolves the matched flow before asking for connector selection when only one connector publishes that flow', async () => {
     processLibraryService.list.mockResolvedValue([
       {
@@ -1317,7 +1355,7 @@ describe('AssistantService', () => {
 
     expect(decorated).toEqual([
       expect.objectContaining({
-        content: '科员请假申请已保存到 OA 待发箱，尚未正式送审。\n申请编号：oa-1',
+        content: '科员请假申请已保存到 OA 待发箱，并已在业务系统确认可见。\n申请编号：oa-1',
         processStatus: ChatProcessStatus.DRAFT_SAVED,
         processCard: expect.objectContaining({
           processStatus: ChatProcessStatus.DRAFT_SAVED,

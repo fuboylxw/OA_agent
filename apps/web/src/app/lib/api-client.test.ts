@@ -111,4 +111,26 @@ describe('api client auth redirects', () => {
 
     expect(window.location.href).toBe('/login?returnTo=%2Fchat%3FsessionId%3Dabc');
   });
+
+  it('extracts readable validation messages from structured API errors', async () => {
+    const { extractApiErrorMessage } = await import('./api-client');
+
+    const message = extractApiErrorMessage({
+      response: {
+        data: {
+          code: 'USER_INPUT_INVALID',
+          userMessage: '用户传入的信息有问题，请按提示修改后重试',
+          message: ['流程定义内容无法解析，请检查 JSON 格式'],
+          issues: [
+            { message: '流程定义内容无法解析，请检查 JSON 格式' },
+            { message: 'API 流程至少需要提供一个提交接口' },
+          ],
+        },
+      },
+    }, '创建流程失败');
+
+    expect(message).toBe(
+      '用户传入的信息有问题，请按提示修改后重试：流程定义内容无法解析，请检查 JSON 格式；API 流程至少需要提供一个提交接口',
+    );
+  });
 });

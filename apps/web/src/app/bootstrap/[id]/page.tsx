@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import AuthGuard from '../../components/AuthGuard';
-import { apiClient } from '../../lib/api-client';
+import { apiClient, extractApiErrorMessage } from '../../lib/api-client';
 import { IDENTITY_SCOPE_META, normalizeIdentityScope } from '../../lib/identity-scope';
 
 function formatDate(value?: string | null) {
@@ -37,7 +37,7 @@ function BootstrapJobDetail() {
       setJob(jobRes.data);
       setReport(reportRes.data);
     }).catch((err) => {
-      setError(err.response?.status === 404 ? '任务不存在' : '加载失败');
+      setError(err.response?.status === 404 ? '任务不存在' : extractApiErrorMessage(err, '加载失败'));
     }).finally(() => setLoading(false));
   }, [params.id]);
 
@@ -129,6 +129,13 @@ function BootstrapJobDetail() {
           <div className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
             <div className="font-medium">卡顿说明</div>
             <div className="mt-2 whitespace-pre-wrap break-words">{job.stalledReason}</div>
+          </div>
+        )}
+
+        {job.lastError && job.lastError !== job.stalledReason && (
+          <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900">
+            <div className="font-medium">失败原因</div>
+            <div className="mt-2 whitespace-pre-wrap break-words">{job.lastError}</div>
           </div>
         )}
 

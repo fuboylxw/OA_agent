@@ -20,11 +20,25 @@ export class CapabilityRoutedAdapter implements OAAdapter {
     private readonly apiAdapter: OAAdapter | null,
     private readonly pageFlowAdapter: OAAdapter | null,
     private readonly pageFlows: LoadedPageFlow[],
+    private readonly options?: {
+      preferPageFlowDiscovery?: boolean;
+    },
   ) {}
 
   async discover(): Promise<DiscoverResult> {
+    if (this.pageFlowAdapter && this.options?.preferPageFlowDiscovery) {
+      return this.pageFlowAdapter.discover();
+    }
+
     if (this.apiAdapter) {
-      return this.apiAdapter.discover();
+      try {
+        return await this.apiAdapter.discover();
+      } catch (error) {
+        if (this.pageFlowAdapter) {
+          return this.pageFlowAdapter.discover();
+        }
+        throw error;
+      }
     }
     if (this.pageFlowAdapter) {
       return this.pageFlowAdapter.discover();

@@ -1,7 +1,8 @@
 import { Module } from '@nestjs/common';
 import { BullModule } from '@nestjs/bull';
-import { AuditModule } from '../audit/audit.module';
 import { AdapterRuntimeModule } from '../adapter-runtime/adapter-runtime.module';
+import { AuditModule } from '../audit/audit.module';
+import { DeliveryRuntimeModule } from '../delivery-runtime/delivery-runtime.module';
 import { SyncController } from './sync.controller';
 import { SyncService } from './sync.service';
 import { SyncSchedulerService } from './sync-scheduler.service';
@@ -14,8 +15,9 @@ import { SyncProcessor } from '../../processors/sync.processor';
 @Module({
   imports: [
     BullModule.registerQueue({ name: 'sync' }),
-    AuditModule,
     AdapterRuntimeModule,
+    AuditModule,
+    DeliveryRuntimeModule,
   ],
   controllers: [SyncController],
   providers: [
