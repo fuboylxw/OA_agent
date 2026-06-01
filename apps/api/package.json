@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "corepack pnpm exec nest start --watch",
     "build": "corepack pnpm exec nest build",
-    "start": "node dist/main",
+    "start": "node ../../scripts/assert-dist-fresh.js . && node dist/main",
     "test": "corepack pnpm exec jest",
     "test:integration": "corepack pnpm exec jest --config jest.integration.config.js",
     "test:e2e": "corepack pnpm exec jest --config jest.e2e.config.js",

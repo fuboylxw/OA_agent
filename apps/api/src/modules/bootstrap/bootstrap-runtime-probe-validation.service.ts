@@ -2,10 +2,12 @@ import { Injectable } from '@nestjs/common';
 import { LLMClientFactory, sanitizeStructuredData, type BaseLLMClient, type LLMMessage } from '@uniflow/agent-kernel';
 import { randomUUID } from 'crypto';
 import {
+  buildCanonicalRuntimeFieldContractIdentityIndex,
   buildRuntimeFieldContractsFromPreflight,
   collectExecutablePageFieldKeys,
   expandRuntimeFieldIdentityAliases,
   extractPreflightValuesFromExecutionPayload,
+  getRuntimeFieldContractSemanticIdentities,
   hasPageFlowNetworkRequest,
   isHardRuntimePageField,
   isRuntimeCandidateOnlyPageField,
@@ -19,6 +21,7 @@ import {
   type PageNetworkRequestDefinition,
   type PageStepDefinition,
   type RuntimeFieldContract,
+  type RuntimeFieldOptionBinding,
 } from '@uniflow/shared-types';
 import type {
   DeliveryStatusExecutionResult,
@@ -29,18 +32,23 @@ import type { PageFlowFieldProbeAttempt } from '../adapter-runtime/page-flow-exe
 import { AdapterRuntimeService } from '../adapter-runtime/adapter-runtime.service';
 import { PrismaService } from '../common/prisma.service';
 import {
+  hasConfirmedSubmitNetworkBusinessTruth,
   hasConfirmedStatusQueryBusinessTruth,
   inferSubmissionCompletionKind,
 } from '../common/submission-status.util';
+import { normalizeExternalSubmissionId } from '../delivery-runtime/page-flow-submit-confirmation.util';
 import { DeliveryOrchestratorService } from '../delivery-runtime/delivery-orchestrator.service';
 import { isStubExecutionMetadata } from '../delivery-runtime/delivery-mode.util';
 import { BootstrapRuntimeFieldProbeExecutorService } from './bootstrap-runtime-field-probe-executor.service';
 import { BootstrapRuntimeProberService } from './bootstrap-runtime-prober.service';
 import type {
+  BootstrapRuntimeFieldContractArtifact,
+  BootstrapRuntimeFlowBlueprintArtifact,
   BootstrapRuntimeDynamicStatusDiscoveryInput,
   BootstrapRuntimeFieldProbeResult,
   BootstrapRuntimeFieldProbeSummary,
   BootstrapRuntimeProbeAttempt,
+  BootstrapRuntimeProbeExecutionResult,
   BootstrapRuntimeStatusDiscoveryOutcome,
 } from './bootstrap-runtime-prober.types';
 import { BootstrapRuntimeProbeExecutionError } from './bootstrap-runtime-prober.types';
@@ -48,6 +56,21 @@ import { BootstrapRuntimeProbeExecutionError } from './bootstrap-runtime-prober.
 export type BootstrapRuntimeProbeStatus = 'passed' | 'blocked' | 'failed';
 export type BootstrapRuntimeProbeOverall = 'passed' | 'partial' | 'failed';
 export type BootstrapRuntimeProbeAccessMode = 'api' | 'url' | 'rpa' | 'page_flow';
+export type BootstrapRuntimeProbeFailureType =
+  | 'auth_failed'
+  | 'network_unreachable'
+  | 'endpoint_not_found'
+  | 'param_error'
+  | 'mapping_error'
+  | 'purpose_mismatch'
+  | 'server_error'
+  | 'missing_submit'
+  | 'no_base_url'
+  | 'truth_missing'
+  | 'field_verification_incomplete'
+  | 'probe_timeout'
+  | 'locator_missing'
+  | 'unknown';
 
 export type BootstrapRuntimeProbeEndpointCheck = {
   endpointName: string;
@@ -58,8 +81,13 @@ export type BootstrapRuntimeProbeEndpointCheck = {
   checkedWith: 'system_submit_probe' | 'system_preflight';
   reachable: boolean;
   usable: boolean;
-  failureType?: string;
+  failureType?: BootstrapRuntimeProbeFailureType;
   reason?: string | null;
+};
+
+type SubmitRequestEvidenceTarget = {
+  scope: string;
+  value: unknown;
 };
 
 export type BootstrapRuntimeProbeResult = {
@@ -68,7 +96,7 @@ export type BootstrapRuntimeProbeResult = {
   reason: string;
   checkedMode: 'system_preflight' | 'system_submit_probe';
   checkedAt: string;
-  failureType?: string;
+  failureType?: BootstrapRuntimeProbeFailureType;
   repairable?: boolean;
   execution?: DeliverySubmitExecutionResult;
   queryResult?: DeliveryStatusExecutionResult | null;
@@ -86,6 +114,8 @@ export type BootstrapRuntimeProbeResult = {
   }>;
   fieldProbeResults?: BootstrapRuntimeFieldProbeResult[];
   fieldProbeSummary?: BootstrapRuntimeFieldProbeSummary;
+  fieldContracts?: BootstrapRuntimeFieldContractArtifact[];
+  flowBlueprint?: BootstrapRuntimeFlowBlueprintArtifact | null;
   businessRecordEvidence?: {
     hasBusinessRecord: boolean;
     recordIds: string[];
@@ -136,7 +166,7 @@ type BootstrapResolvedValidationAuth =
       result: BootstrapRuntimeProbeResult;
     };
 
-const DEFAULT_RUNTIME_PROBE_TIMEOUT_MS = 120_000;
+const DEFAULT_RUNTIME_PROBE_TIMEOUT_MS = 240_000;
 const MAX_RUNTIME_PROBE_TIMEOUT_MS = 270_000;
 const MIN_RUNTIME_PROBE_TIMEOUT_MS = 10;
 
@@ -459,8 +489,12 @@ export class BootstrapRuntimeProbeValidationService {
     const timeoutMs = this.resolveRuntimeProbeTimeoutMs();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const abortController = new AbortController();
+    const startedAtMs = Date.now();
+    const deadlineAtMs = startedAtMs + timeoutMs;
     const observer: RuntimeExecutionObserver = {
       signal: abortController.signal,
+      startedAtMs,
+      deadlineAtMs,
       stage: (stage, details) => {
         this.appendProbeDiagnosticTrace(input.trace, stage, details);
       },
@@ -771,19 +805,209 @@ export class BootstrapRuntimeProbeValidationService {
       return initialResult;
     }
 
+    const mergedExecution = this.mergeFieldProbeRefinedExecution({
+      initialExecution: probeExecution,
+      refinedExecution,
+    });
+
     return this.buildExecutionResult({
       checkedAt: input.checkedAt,
       endpointChecks: input.endpointChecks,
-      execution: refinedExecution.execution,
-      queryResult: refinedExecution.queryResult,
-      statusAvailable: refinedExecution.statusAvailable,
+      execution: mergedExecution.execution,
+      queryResult: mergedExecution.queryResult,
+      statusAvailable: mergedExecution.statusAvailable,
       safeCompletionKind: input.safeCompletionKind,
       declaredFieldCoverage: input.declaredFieldCoverage,
-      probeAttempts: refinedExecution.probeAttempts,
-      llmAssistUsed: refinedExecution.llmAssistUsed,
+      probeAttempts: mergedExecution.probeAttempts,
+      llmAssistUsed: mergedExecution.llmAssistUsed,
       trace: input.trace,
       formData: input.formData,
     });
+  }
+
+  private mergeFieldProbeRefinedExecution(input: {
+    initialExecution: BootstrapRuntimeProbeExecutionResult;
+    refinedExecution: {
+      execution: DeliverySubmitExecutionResult;
+      queryResult: DeliveryStatusExecutionResult | null;
+      statusAvailable: boolean;
+      probeAttempts: BootstrapRuntimeProbeAttempt[];
+      llmAssistUsed: boolean;
+    };
+  }): {
+    execution: DeliverySubmitExecutionResult;
+    queryResult: DeliveryStatusExecutionResult | null;
+    statusAvailable: boolean;
+    probeAttempts: BootstrapRuntimeProbeAttempt[];
+    llmAssistUsed: boolean;
+  } {
+    const initialSubmitSucceeded = input.initialExecution.execution.submitResult?.success === true;
+    const refinedSubmitSucceeded = input.refinedExecution.execution.submitResult?.success === true;
+    const initialQueryConfirmed = hasConfirmedStatusQueryBusinessTruth(input.initialExecution.queryResult as any);
+    const refinedQueryConfirmed = hasConfirmedStatusQueryBusinessTruth(input.refinedExecution.queryResult as any);
+    const hasConfirmedFieldProbe = (Array.isArray(input.refinedExecution.probeAttempts)
+      ? input.refinedExecution.probeAttempts
+      : []
+    ).some((attempt) =>
+      attempt.phase === 'field_probe'
+      && attempt.confirmed === true,
+    );
+
+    const preferInitialSubmit =
+      initialSubmitSucceeded
+      && hasConfirmedFieldProbe
+      && !refinedSubmitSucceeded;
+
+    const mergedExecution = this.mergeExecutionEvidenceFromFieldProbe({
+      baseExecution: input.initialExecution.execution,
+      fieldProbeExecution: input.refinedExecution.execution,
+    });
+
+    if (!refinedSubmitSucceeded) {
+      return {
+        execution: mergedExecution,
+        queryResult: initialQueryConfirmed
+          ? input.initialExecution.queryResult
+          : (input.refinedExecution.queryResult || input.initialExecution.queryResult),
+        statusAvailable: input.initialExecution.statusAvailable || input.refinedExecution.statusAvailable,
+        probeAttempts: input.refinedExecution.probeAttempts,
+        llmAssistUsed: input.initialExecution.llmAssistUsed || input.refinedExecution.llmAssistUsed,
+      };
+    }
+
+    if (!preferInitialSubmit) {
+      return {
+        execution: mergedExecution,
+        queryResult: initialQueryConfirmed && !refinedQueryConfirmed
+          ? input.initialExecution.queryResult
+          : (input.refinedExecution.queryResult || input.initialExecution.queryResult),
+        statusAvailable: input.initialExecution.statusAvailable || input.refinedExecution.statusAvailable,
+        probeAttempts: input.refinedExecution.probeAttempts,
+        llmAssistUsed: input.initialExecution.llmAssistUsed || input.refinedExecution.llmAssistUsed,
+      };
+    }
+
+    return {
+      execution: mergedExecution,
+      queryResult: input.initialExecution.queryResult || input.refinedExecution.queryResult,
+      statusAvailable: input.initialExecution.statusAvailable || input.refinedExecution.statusAvailable,
+      probeAttempts: input.refinedExecution.probeAttempts,
+      llmAssistUsed: input.initialExecution.llmAssistUsed || input.refinedExecution.llmAssistUsed,
+    };
+  }
+
+  private mergeExecutionEvidenceFromFieldProbe(input: {
+    baseExecution: DeliverySubmitExecutionResult;
+    fieldProbeExecution: DeliverySubmitExecutionResult;
+  }): DeliverySubmitExecutionResult {
+    const next = JSON.parse(JSON.stringify(input.baseExecution || {})) as DeliverySubmitExecutionResult;
+    const baseSubmitMetadata = this.asRecord(next.submitResult?.metadata);
+    const refinedSubmitMetadata = this.asRecord(input.fieldProbeExecution.submitResult?.metadata);
+    const basePreflight = this.asRecord(baseSubmitMetadata.preflight);
+    const refinedPreflight = this.asRecord(refinedSubmitMetadata.preflight);
+    const baseExtractedValues = this.asRecord(basePreflight.extractedValues);
+    const refinedExtractedValues = this.asRecord(refinedPreflight.extractedValues);
+
+    const mergedExtractedValues = this.mergeProbeExtractedValues(
+      baseExtractedValues,
+      refinedExtractedValues,
+    );
+
+    if (mergedExtractedValues) {
+      next.submitResult = {
+        ...(next.submitResult || {}),
+        metadata: {
+          ...(baseSubmitMetadata || {}),
+          preflight: {
+            ...(basePreflight || {}),
+            extractedValues: mergedExtractedValues,
+          },
+          pageFlowDefinition: refinedSubmitMetadata.pageFlowDefinition || baseSubmitMetadata.pageFlowDefinition,
+          definition: refinedSubmitMetadata.definition || baseSubmitMetadata.definition,
+          runtimeManifest: refinedSubmitMetadata.runtimeManifest || baseSubmitMetadata.runtimeManifest,
+        },
+      } as any;
+    }
+
+    return next;
+  }
+
+  private mergeProbeExtractedValues(
+    baseExtractedValues: Record<string, any> | null,
+    refinedExtractedValues: Record<string, any> | null,
+  ): Record<string, any> | null {
+    if (!baseExtractedValues && !refinedExtractedValues) {
+      return null;
+    }
+    if (!baseExtractedValues) {
+      return JSON.parse(JSON.stringify(refinedExtractedValues || {}));
+    }
+    if (!refinedExtractedValues) {
+      return JSON.parse(JSON.stringify(baseExtractedValues || {}));
+    }
+
+    const merged = JSON.parse(JSON.stringify(baseExtractedValues)) as Record<string, any>;
+    const nextFieldOutcomes = this.asRecord(merged.fieldOutcomes);
+    const refinedFieldOutcomes = this.asRecord(refinedExtractedValues.fieldOutcomes);
+    if (refinedFieldOutcomes && Object.keys(refinedFieldOutcomes).length > 0) {
+      merged.fieldOutcomes = {
+        ...(nextFieldOutcomes || {}),
+        ...refinedFieldOutcomes,
+      };
+    }
+
+    const nextFilledFields = this.asRecord(merged.filledFields);
+    const refinedFilledFields = this.asRecord(refinedExtractedValues.filledFields);
+    if (refinedFilledFields && Object.keys(refinedFilledFields).length > 0) {
+      merged.filledFields = {
+        ...(nextFilledFields || {}),
+        ...refinedFilledFields,
+      };
+    }
+
+    const nextArtifacts = this.asRecord(merged.artifacts);
+    const refinedArtifacts = this.asRecord(refinedExtractedValues.artifacts);
+    if (refinedArtifacts && Object.keys(refinedArtifacts).length > 0) {
+      merged.artifacts = {
+        ...(nextArtifacts || {}),
+        ...refinedArtifacts,
+      };
+    }
+
+    const nextAttempts = Array.isArray(merged.fieldProbeAttempts) ? merged.fieldProbeAttempts : [];
+    const refinedAttempts = Array.isArray(refinedExtractedValues.fieldProbeAttempts)
+      ? refinedExtractedValues.fieldProbeAttempts
+      : [];
+    if (refinedAttempts.length > 0) {
+      merged.fieldProbeAttempts = [
+        ...nextAttempts,
+        ...refinedAttempts,
+      ];
+    }
+
+    const nextCaptureEvents = Array.isArray(merged.submitCaptureEvents) ? merged.submitCaptureEvents : [];
+    const refinedCaptureEvents = Array.isArray(refinedExtractedValues.submitCaptureEvents)
+      ? refinedExtractedValues.submitCaptureEvents
+      : [];
+    if (refinedCaptureEvents.length > 0) {
+      merged.submitCaptureEvents = [
+        ...nextCaptureEvents,
+        ...refinedCaptureEvents,
+      ];
+    }
+
+    const nextCaptureCandidates = Array.isArray(merged.submitCaptureCandidates) ? merged.submitCaptureCandidates : [];
+    const refinedCaptureCandidates = Array.isArray(refinedExtractedValues.submitCaptureCandidates)
+      ? refinedExtractedValues.submitCaptureCandidates
+      : [];
+    if (refinedCaptureCandidates.length > 0) {
+      merged.submitCaptureCandidates = [
+        ...nextCaptureCandidates,
+        ...refinedCaptureCandidates,
+      ];
+    }
+
+    return merged;
   }
 
   private async retryFieldProbeQueueIfNeeded(input: {
@@ -813,10 +1037,11 @@ export class BootstrapRuntimeProbeValidationService {
       llmAssistUsed: boolean;
     };
   }) {
-    const unresolvedFieldProbeResults = (Array.isArray(input.initialResult.fieldProbeResults)
-      ? input.initialResult.fieldProbeResults
-      : [])
-      .filter((item) => item.probeStatus === 'needs_probe' || item.probeStatus === 'blocked');
+    const unresolvedFieldProbeResults = this.collectQueueEligibleFieldProbeResults(
+      Array.isArray(input.initialResult.fieldProbeResults)
+        ? input.initialResult.fieldProbeResults
+        : [],
+    );
     if (unresolvedFieldProbeResults.length === 0) {
       return null;
     }
@@ -850,22 +1075,96 @@ export class BootstrapRuntimeProbeValidationService {
       baselineExtractedValues: this.resolveExecutionBaselineExtractedValues(input.initialExecution.execution),
       runtimeObserver: input.runtimeObserver,
     });
-    if (!queueResult.finalProbeExecution) {
+    const finalVerificationNeeded = false;
+    const hasContractDiscoveryOutput = finalVerificationNeeded
+      || queueResult.attempts.length > 0
+      || Boolean(queueResult.latestProbeExecution);
+    if (!hasContractDiscoveryOutput) {
       return null;
     }
 
+    const combinedAttemptsPrefix = [
+      ...input.initialExecution.probeAttempts,
+      ...queueResult.runs.flatMap((run) => run.probeExecution.probeAttempts),
+      ...queueResult.attempts,
+    ];
+    const effectiveProbeExecution = queueResult.finalProbeExecution || queueResult.latestProbeExecution;
+    if (!effectiveProbeExecution) {
+      if (queueResult.attempts.length === 0) {
+        return null;
+      }
+      return {
+        execution: input.initialExecution.execution,
+        queryResult: input.initialExecution.queryResult,
+        statusAvailable: input.initialExecution.statusAvailable,
+        probeAttempts: [
+          ...input.initialExecution.probeAttempts,
+          ...queueResult.attempts,
+        ],
+        llmAssistUsed: input.initialExecution.llmAssistUsed,
+      };
+    }
+
     return {
-      execution: queueResult.finalProbeExecution.execution,
-      queryResult: queueResult.finalProbeExecution.queryResult,
-      statusAvailable: queueResult.finalProbeExecution.statusAvailable,
+      execution: effectiveProbeExecution.execution,
+      queryResult: effectiveProbeExecution.queryResult,
+      statusAvailable: effectiveProbeExecution.statusAvailable,
       probeAttempts: [
-        ...input.initialExecution.probeAttempts,
-        ...queueResult.runs.flatMap((run) => run.probeExecution.probeAttempts),
-        ...queueResult.attempts,
-        ...queueResult.finalProbeExecution.probeAttempts,
+        ...combinedAttemptsPrefix,
+        ...effectiveProbeExecution.probeAttempts,
       ],
-      llmAssistUsed: input.initialExecution.llmAssistUsed || queueResult.finalProbeExecution.llmAssistUsed,
+      llmAssistUsed: input.initialExecution.llmAssistUsed || effectiveProbeExecution.llmAssistUsed,
     };
+  }
+
+  private definitionsStructurallyEqual(left: Record<string, any>, right: Record<string, any>) {
+    try {
+      return JSON.stringify(left ?? {}) === JSON.stringify(right ?? {});
+    } catch {
+      return false;
+    }
+  }
+
+  private collectQueueEligibleFieldProbeResults(
+    results: BootstrapRuntimeFieldProbeResult[],
+  ) {
+    return (Array.isArray(results) ? results : [])
+      .filter((item) => {
+        if (item.probeStatus === 'needs_probe' || item.probeStatus === 'blocked') {
+          return true;
+        }
+        const selector = String(
+          item.writeContract?.target?.selector
+          || item.readbackContract?.target?.selector
+          || '',
+        ).trim();
+        const hasGenericSelector = selector.includes('nth-of-type');
+        return Boolean(
+          hasGenericSelector
+          && item.uiReadbackVerified === true
+          && item.readbackVerified !== true
+          && item.requestVerified !== true
+          && item.businessVerified !== true,
+        );
+      })
+      .sort((left, right) => {
+        const leftRank = this.rankQueueEligibleFieldProbeResult(left);
+        const rightRank = this.rankQueueEligibleFieldProbeResult(right);
+        if (leftRank !== rightRank) {
+          return leftRank - rightRank;
+        }
+        return String(left.fieldKey || '').localeCompare(String(right.fieldKey || ''));
+      });
+  }
+
+  private rankQueueEligibleFieldProbeResult(item: BootstrapRuntimeFieldProbeResult) {
+    if (item.probeStatus === 'blocked') {
+      return 0;
+    }
+    if (item.probeStatus === 'needs_probe') {
+      return 1;
+    }
+    return 2;
   }
 
   private async attemptDynamicPageFlowStatusDiscovery(input: BootstrapRuntimeDynamicStatusDiscoveryInput & {
@@ -1412,30 +1711,70 @@ export class BootstrapRuntimeProbeValidationService {
           fieldKey: String(item.fieldKey || item.key || '').trim(),
           label: String(item.label || '').trim(),
           value: item.value,
+          controlType: String(item.controlType || item.type || '').trim(),
+          multiple: item.multiple === true,
+          selector: String(item.selector || '').trim(),
+          id: String(item.id || '').trim(),
+          name: String(item.name || '').trim(),
+          readbackPath: String(item.readbackPath || '').trim(),
+          interactionProtocol: String(item.interactionProtocol || '').trim(),
+          readbackProtocol: String(item.readbackProtocol || '').trim(),
         }))
       : [];
     const fromFormData = Object.entries(context.formData || {})
       .map(([fieldKey, fieldValue]) => {
         const field = fieldByKey.get(String(fieldKey || '').trim());
+        const verification = this.asRecord(field?.verification);
+        const runtimeContract = this.asRecord(verification.runtimeContract || field?.runtimeContract);
+        const writeContract = this.asRecord(runtimeContract.writeContract);
+        const writeTarget = this.asRecord(writeContract.target);
+        const readbackContract = this.asRecord(runtimeContract.readbackContract);
+        const readbackTarget = this.asRecord(readbackContract.target);
         return {
           fieldKey: String(fieldKey || '').trim(),
           label: String(field?.label || fieldKey || '').trim(),
           value: fieldValue,
+          controlType: String(field?.controlType || field?.type || runtimeContract.controlFamily || '').trim(),
+          multiple: field?.multiple === true,
+          selector: String(runtimeContract.selector || writeTarget.selector || readbackTarget.selector || '').trim(),
+          id: String(runtimeContract.id || writeTarget.id || readbackTarget.id || '').trim(),
+          name: String(runtimeContract.name || writeTarget.name || readbackTarget.name || runtimeContract.requestFieldName || writeTarget.requestFieldName || '').trim(),
+          readbackPath: String(runtimeContract.readbackPath || readbackTarget.readbackPath || '').trim(),
+          interactionProtocol: String(runtimeContract.interactionProtocol || writeContract.interactionProtocol || '').trim(),
+          readbackProtocol: String(runtimeContract.readbackProtocol || readbackContract.readbackProtocol || '').trim(),
         };
       });
     const seen = new Set<string>();
     return [...fromOptions, ...fromFormData]
-      .flatMap((item) => {
-        const values = Array.isArray(item.value) ? item.value : [item.value];
-        return values.map((fieldValue) => ({
-          fieldKey: String(item.fieldKey || '').trim(),
-          label: String(item.label || item.fieldKey || '').trim(),
-          value: String(fieldValue ?? '').trim(),
-        }));
+      .map((item) => {
+        const fieldKey = String(item.fieldKey || '').trim();
+        const declaredField = fieldByKey.get(fieldKey);
+        const declaredLabel = String(declaredField?.label || '').trim();
+        const values = Array.isArray(item.value)
+          ? item.value.map((fieldValue) => String(fieldValue ?? '').trim()).filter(Boolean)
+          : [String(item.value ?? '').trim()].filter(Boolean);
+        return {
+          fieldKey,
+          label: declaredLabel || String(item.label || fieldKey || '').trim(),
+          value: values.length > 1 ? values : values[0],
+          controlType: String(
+            declaredField?.controlType
+            || declaredField?.type
+            || item.controlType
+            || ''
+          ).trim(),
+          multiple: declaredField?.multiple === true || item.multiple === true,
+          selector: String(item.selector || '').trim(),
+          id: String(item.id || '').trim(),
+          name: String(item.name || '').trim(),
+          readbackPath: String(item.readbackPath || '').trim(),
+          interactionProtocol: String(item.interactionProtocol || '').trim(),
+          readbackProtocol: String(item.readbackProtocol || '').trim(),
+        };
       })
       .filter((item) => item.fieldKey && item.value)
       .filter((item) => {
-        const key = `${item.fieldKey}|${item.value}`;
+        const key = `${item.fieldKey}|${Array.isArray(item.value) ? item.value.join('、') : item.value}`;
         if (seen.has(key)) {
           return false;
         }
@@ -1780,27 +2119,55 @@ export class BootstrapRuntimeProbeValidationService {
     const runtimeFieldContracts = extractedValues
       ? buildRuntimeFieldContractsFromPreflight(extractedValues)
       : [];
-    const declaredFieldCoverage = this.mergeDeclaredFieldCoverageWithRuntimeEvidence(
+    const initialDeclaredFieldCoverage = this.mergeDeclaredFieldCoverageWithRuntimeEvidence(
       input.declaredFieldCoverage,
       extractedValues,
       runtimeFieldContracts,
     );
-    const fieldProbeResults = this.buildFieldProbeResults(
+    const initialFieldProbeResults = this.buildFieldProbeResults(
       input.declaredFieldCoverage,
-      declaredFieldCoverage,
+      initialDeclaredFieldCoverage,
       extractedValues,
       runtimeFieldContracts,
       input.formData || {},
       input.execution.submitResult,
       input.queryResult,
       this.resolveRuntimeFieldProbeAttempts(input.execution),
+      input.probeAttempts,
     );
-    const augmentedRuntimeFieldContracts = this.mergeNetworkVerifiedFieldContracts(
+    const augmentedRuntimeFieldContracts = this.mergeProbeVerifiedFieldContracts(
       runtimeFieldContracts,
-      fieldProbeResults,
+      initialFieldProbeResults,
       input.declaredFieldCoverage,
     );
+    const declaredFieldCoverage = this.mergeDeclaredFieldCoverageWithRuntimeEvidence(
+      input.declaredFieldCoverage,
+      extractedValues,
+      augmentedRuntimeFieldContracts,
+    );
+    const fieldProbeResults = this.buildFieldProbeResults(
+      input.declaredFieldCoverage,
+      declaredFieldCoverage,
+      extractedValues,
+      augmentedRuntimeFieldContracts,
+      input.formData || {},
+      input.execution.submitResult,
+      input.queryResult,
+      this.resolveRuntimeFieldProbeAttempts(input.execution),
+      input.probeAttempts,
+    );
     const fieldProbeSummary = this.summarizeFieldProbeResults(fieldProbeResults);
+    const fieldContracts = this.buildFieldContractArtifacts(
+      fieldProbeResults,
+      augmentedRuntimeFieldContracts,
+    );
+    const flowBlueprint = this.buildFlowBlueprintArtifact({
+      execution: input.execution,
+      processCode: this.resolveExecutionProcessCode(input.execution),
+      processName: this.resolveExecutionProcessName(input.execution),
+      runtimeFieldContracts: augmentedRuntimeFieldContracts,
+      fieldProbeResults,
+    });
     const businessRecordEvidence = this.collectBusinessRecordEvidence(
       input.execution.submitResult,
       input.queryResult,
@@ -1814,6 +2181,15 @@ export class BootstrapRuntimeProbeValidationService {
     );
     const probePassed = input.execution.submitResult.success && hasBusinessRecord && !hasFieldCoverageGap;
     const missingBusinessTruth = input.execution.submitResult.success && !hasBusinessRecord;
+    const runtimeFailureType = (
+      input.execution.submitResult.success
+        ? (probePassed
+            ? undefined
+            : missingBusinessTruth
+              ? 'truth_missing'
+              : 'field_verification_incomplete')
+        : (this.resolveExecutionFailureType(input.execution) || 'unknown')
+    ) as BootstrapRuntimeProbeFailureType | undefined;
     const successReason = completionKind === 'draft'
       ? '系统已自动实测通过，并成功到达保存待发/草稿态。'
       : '系统已自动实测通过，并成功完成提交流程。';
@@ -1830,9 +2206,7 @@ export class BootstrapRuntimeProbeValidationService {
         : `系统自动试跑失败：${input.execution.submitResult.errorMessage || '提交未成功'}`,
       checkedMode: 'system_submit_probe',
       checkedAt: input.checkedAt,
-      failureType: input.execution.submitResult.success
-        ? (probePassed ? undefined : missingBusinessTruth ? 'truth_missing' : 'param_error')
-        : (this.resolveExecutionFailureType(input.execution) || 'unknown'),
+      failureType: runtimeFailureType,
       repairable: input.execution.submitResult.success
         ? false
         : this.resolveExecutionRepairable(input.execution),
@@ -1842,15 +2216,15 @@ export class BootstrapRuntimeProbeValidationService {
       declaredFieldCoverage,
       fieldProbeResults,
       fieldProbeSummary,
+      fieldContracts,
+      flowBlueprint,
       businessRecordEvidence,
       probeAttempts: input.probeAttempts,
       probeSummary,
       diagnostics: input.trace
         ? this.finalizeProbeDiagnosticTrace(input.trace, {
             reason: probePassed ? 'runtime_passed' : input.execution.submitResult.success ? 'runtime_partial' : 'runtime_failed',
-            failureType: input.execution.submitResult.success
-              ? (probePassed ? undefined : missingBusinessTruth ? 'truth_missing' : 'param_error')
-              : (this.resolveExecutionFailureType(input.execution) || 'unknown'),
+            failureType: runtimeFailureType,
             submitMetadata: input.execution.submitResult.metadata,
             fallbackHint: input.execution.packet?.fallbackHint,
             probeSummary,
@@ -1860,9 +2234,7 @@ export class BootstrapRuntimeProbeValidationService {
         : undefined,
       endpointChecks: input.endpointChecks.map((item) => {
         if (item.category === 'submit') {
-          const submitFailureType = input.execution.submitResult.success
-            ? (probePassed ? undefined : missingBusinessTruth ? 'truth_missing' : 'param_error')
-            : (this.resolveExecutionFailureType(input.execution) || 'unknown');
+          const submitFailureType = runtimeFailureType;
           return {
             ...item,
             status: probePassed ? 'passed' : 'failed',
@@ -1952,10 +2324,12 @@ export class BootstrapRuntimeProbeValidationService {
     submitResult: DeliverySubmitExecutionResult['submitResult'],
     queryResult: DeliveryStatusExecutionResult | null,
     runtimeFieldProbeAttempts: PageFlowFieldProbeAttempt[],
+    probeAttempts?: BootstrapRuntimeProbeAttempt[],
   ): BootstrapRuntimeFieldProbeResult[] {
     const mergedByFieldKey = new Map(
       mergedDeclaredFieldCoverage.map((item) => [item.fieldKey, item]),
     );
+    const submitBusinessConfirmed = hasConfirmedSubmitNetworkBusinessTruth(submitResult);
     const fieldOutcomes = extractedValues && typeof extractedValues.fieldOutcomes === 'object' && !Array.isArray(extractedValues.fieldOutcomes)
       ? extractedValues.fieldOutcomes as Record<string, any>
       : {};
@@ -1964,6 +2338,7 @@ export class BootstrapRuntimeProbeValidationService {
     return declaredFieldCoverage.map((declared) => {
       const merged = mergedByFieldKey.get(declared.fieldKey) || declared;
       const attemptSummary = this.summarizeRuntimeFieldProbeAttempts(runtimeFieldProbeAttempts, declared);
+      const queueProbeEvidence = this.summarizeQueueFieldProbeEvidence(probeAttempts, declared);
       if (declared.runtimeCandidateOnly === true) {
         const interactionProtocol = this.resolveRuntimeFieldInteractionProtocol(null, null, declared.controlType, null);
         const readbackProtocol = this.resolveRuntimeFieldReadbackProtocol(null, null, declared.controlType, null);
@@ -2033,26 +2408,63 @@ export class BootstrapRuntimeProbeValidationService {
       });
       const businessEvidence = this.findFieldValueEvidenceInStatusReadback({
         declared,
+        contract: contractAligned ? contract : null,
+        outcome: alignedOutcome,
         requestedValue,
         queryResult,
       });
-      const requestVerified = requestEvidence.verified;
-      const businessVerified = businessEvidence.verified;
+      const optionBindings = this.mergeRuntimeFieldOptionBindings(
+        contractAligned ? contract?.options : undefined,
+        queueProbeEvidence.optionBindings,
+      );
+      const optionRequestVerified = this.areRuntimeOptionBindingsRequestVerified(optionBindings, requestedValue);
+      const requestVerified = requestEvidence.verified || optionRequestVerified;
+      const businessVerified = businessEvidence.verified
+        || queueProbeEvidence.businessVerified
+        || (requestVerified && submitBusinessConfirmed);
+      const weakOutcomeReadback = this.isWeakLabelEchoReadbackOutcome(alignedOutcome, declared);
+      const weakContractReadback = this.isWeakLabelEchoReadbackContract(contractAligned ? contract : null, declared, requestedValue);
+      const sharedSelectorConflict = this.hasSharedRuntimeSelectorConflict(
+        this.resolveRuntimeFieldConflictIdentity(contractAligned ? contract : null, alignedOutcome, attemptSummary),
+        declared.fieldKey,
+        declaredFieldCoverage,
+        fieldOutcomes,
+        contractByIdentity,
+      );
+      const weakUiReadbackSelector = this.isWeakRuntimeUiReadbackSelector(
+        this.resolveRuntimeSelectorForConflict(contractAligned ? contract : null, alignedOutcome),
+      );
+      const stableRuntimeActualIdentity = this.hasStableRuntimeActualIdentity(
+        contractAligned ? contract : null,
+        alignedOutcome,
+        declared,
+      );
+      const outcomeReadbackVerified = alignedOutcome?.readbackVerified === true && !weakOutcomeReadback;
+      const contractReadbackVerified = contractAligned && !weakContractReadback && (
+        contract?.readbackVerified === true
+        || contract?.verificationStatus === 'readback_verified'
+        || contract?.verificationStatus === 'business_verified'
+        || contract?.truthLevel === 'readback_verified'
+        || contract?.truthLevel === 'business_verified'
+        || contractEvidence.includes('readback_verified')
+      );
+      const uiReadbackVerified = Boolean(
+        queueProbeEvidence.readbackVerified
+        || outcomeReadbackVerified
+        || contractReadbackVerified
+      );
       const readbackVerified = Boolean(
-        alignedOutcome?.readbackVerified === true
-        || businessVerified
-        || (contractAligned && (
-          contract?.readbackVerified === true
-          || contract?.verificationStatus === 'readback_verified'
-          || contract?.verificationStatus === 'business_verified'
-          || contract?.truthLevel === 'readback_verified'
-          || contract?.truthLevel === 'business_verified'
-          || contractEvidence.includes('readback_verified')
+        businessVerified
+        || queueProbeEvidence.readbackVerified
+        || (uiReadbackVerified && (
+          stableRuntimeActualIdentity
+          || (!sharedSelectorConflict && !weakUiReadbackSelector)
         )),
       );
       const requestBound = Boolean(
         contractEvidence.includes('request_binding')
         || requestVerified
+        || queueProbeEvidence.requestVerified
         || String(alignedOutcome?.requestFieldName || alignedOutcome?.actualFieldName || alignedOutcome?.fieldName || '').trim(),
       );
       const systemResolved = Boolean(
@@ -2067,14 +2479,9 @@ export class BootstrapRuntimeProbeValidationService {
         || contract?.controlFamily === 'readonly'
       );
       const verified = Boolean(
-        (
-          merged.filled === true
-          && (
-            readbackVerified
-            || systemResolved
-            || readonlyResolved
-          )
-        )
+        readbackVerified
+        || systemResolved
+        || readonlyResolved
         || (
           requestVerified
           && businessVerified
@@ -2088,6 +2495,16 @@ export class BootstrapRuntimeProbeValidationService {
           ? 'blocked'
           : 'needs_probe';
       const controlFamily = this.inferRuntimeControlFamily(contractAligned ? contract : null, alignedOutcome, declared.controlType);
+      const writeContract = this.resolveRuntimeFieldWriteContract(
+        contractAligned ? contract : null,
+        alignedOutcome,
+        requestEvidence.path || null,
+      );
+      const readbackContract = this.resolveRuntimeFieldReadbackContract(
+        contractAligned ? contract : null,
+        alignedOutcome,
+        businessEvidence.path || null,
+      );
       const interactionProtocol = this.resolveRuntimeFieldInteractionProtocol(contractAligned ? contract : null, alignedOutcome, declared.controlType, controlFamily);
       const readbackProtocol = this.resolveRuntimeFieldReadbackProtocol(contractAligned ? contract : null, alignedOutcome, declared.controlType, controlFamily);
       const evidence = Array.from(new Set([
@@ -2099,6 +2516,10 @@ export class BootstrapRuntimeProbeValidationService {
         ...(requestVerified ? ['field_probe_request_verified'] : []),
         ...(businessVerified ? ['field_probe_business_verified'] : []),
         ...(readbackVerified ? ['field_probe_readback_verified'] : []),
+        ...(queueProbeEvidence.requestVerified ? ['field_probe_queue_request_verified'] : []),
+        ...(queueProbeEvidence.businessVerified ? ['field_probe_queue_business_verified'] : []),
+        ...(queueProbeEvidence.readbackVerified ? ['field_probe_queue_readback_verified'] : []),
+        ...(optionRequestVerified ? ['field_probe_option_bindings_verified'] : []),
         ...(requestBound ? ['field_probe_request_bound'] : []),
         ...(systemResolved ? ['field_probe_system_resolved'] : []),
         ...(readonlyResolved ? ['field_probe_readonly_resolved'] : []),
@@ -2149,6 +2570,8 @@ export class BootstrapRuntimeProbeValidationService {
         declaredControlType: declared.controlType || null,
         probeStatus: status,
         controlFamily,
+        writeContract,
+        readbackContract,
         interactionProtocol,
         readbackProtocol,
         strategyTried: this.inferRuntimeProbeStrategy(contractAligned ? contract : null, alignedOutcome, controlFamily),
@@ -2162,11 +2585,13 @@ export class BootstrapRuntimeProbeValidationService {
         }),
         matchedRuntimeFieldKey,
         outcomeState,
+        uiReadbackVerified,
         readbackVerified,
-        requestVerified,
-        businessVerified,
-        requestPath: requestEvidence.path || null,
-        readbackPath: businessEvidence.path || null,
+        requestVerified: requestVerified || queueProbeEvidence.requestVerified,
+        businessVerified: businessVerified || queueProbeEvidence.businessVerified,
+        requestPath: requestEvidence.path || queueProbeEvidence.requestPath || null,
+        readbackPath: businessEvidence.path || queueProbeEvidence.readbackPath || null,
+        optionBindings: optionBindings.length > 0 ? optionBindings : undefined,
         requestBound,
         systemResolved,
         readonlyResolved,
@@ -2220,6 +2645,87 @@ export class BootstrapRuntimeProbeValidationService {
       unverifiedHardFieldKeys: hardResults
         .filter((item) => item.probeStatus !== 'verified')
         .map((item) => item.fieldKey),
+    };
+  }
+
+  private buildFieldContractArtifacts(
+    fieldProbeResults: BootstrapRuntimeFieldProbeResult[],
+    runtimeFieldContracts: RuntimeFieldContract[],
+  ): BootstrapRuntimeFieldContractArtifact[] {
+    const contractByIdentity = this.buildRuntimeFieldContractIdentityIndex(runtimeFieldContracts);
+    return (Array.isArray(fieldProbeResults) ? fieldProbeResults : []).map((probe) => {
+      const contract = this.findRuntimeFieldContractByDeclaredField(contractByIdentity, {
+        fieldKey: probe.fieldKey,
+        label: probe.label || null,
+      }, null);
+      return {
+        fieldKey: probe.fieldKey,
+        label: probe.label || null,
+        required: probe.required === true,
+        role: probe.role || null,
+        declaredControlType: probe.declaredControlType || null,
+        controlFamily: probe.controlFamily || contract?.controlFamily || null,
+        interactionProtocol: probe.interactionProtocol || contract?.interactionProtocol || null,
+        readbackProtocol: probe.readbackProtocol || contract?.readbackProtocol || null,
+        verificationStatus: probe.probeStatus,
+        truthLevel: contract?.truthLevel || null,
+        requestPath: probe.requestPath || null,
+        readbackPath: probe.readbackPath || null,
+        writeContract: probe.writeContract || contract?.writeContract || null,
+        readbackContract: probe.readbackContract || contract?.readbackContract || null,
+        optionBindings: Array.isArray(probe.optionBindings) && probe.optionBindings.length > 0
+          ? probe.optionBindings
+          : Array.isArray(contract?.options) && contract.options.length > 0
+            ? contract.options
+            : undefined,
+        requestBound: probe.requestBound === true,
+        readbackVerified: probe.readbackVerified === true,
+        requestVerified: probe.requestVerified === true,
+        businessVerified: probe.businessVerified === true,
+        systemResolved: probe.systemResolved === true,
+        readonlyResolved: probe.readonlyResolved === true,
+        matchedRuntimeFieldKey: probe.matchedRuntimeFieldKey || contract?.fieldKey || null,
+        outcomeState: probe.outcomeState || null,
+        evidence: [...probe.evidence],
+        blockingReason: probe.blockingReason || null,
+        dependencies: [],
+      };
+    });
+  }
+
+  private buildFlowBlueprintArtifact(input: {
+    execution: DeliverySubmitExecutionResult;
+    processCode: string;
+    processName: string;
+    runtimeFieldContracts: RuntimeFieldContract[];
+    fieldProbeResults: BootstrapRuntimeFieldProbeResult[];
+  }): BootstrapRuntimeFlowBlueprintArtifact | null {
+    const definition = this.resolveDefinitionFromExecution(input.execution);
+    if (!definition) {
+      return null;
+    }
+    const orderedFieldKeys = Array.isArray(definition.fields)
+      ? definition.fields
+          .map((field: any) => String(field?.key || '').trim())
+          .filter(Boolean)
+      : [];
+    const verifiedFieldKeys = (Array.isArray(input.fieldProbeResults) ? input.fieldProbeResults : [])
+      .filter((item) => item.probeStatus === 'verified')
+      .map((item) => item.fieldKey);
+    const unresolvedFieldKeys = (Array.isArray(input.fieldProbeResults) ? input.fieldProbeResults : [])
+      .filter((item) => item.probeStatus !== 'verified')
+      .map((item) => item.fieldKey);
+    return {
+      processCode: input.processCode || String(definition.processCode || '').trim(),
+      processName: input.processName || String(definition.processName || '').trim(),
+      accessMode: 'page_flow',
+      orderedFieldKeys,
+      verifiedFieldKeys,
+      unresolvedFieldKeys,
+      definition,
+      uiHints: {
+        pageFlowDefinition: definition,
+      },
     };
   }
 
@@ -2305,6 +2811,208 @@ export class BootstrapRuntimeProbeValidationService {
     };
   }
 
+  private summarizeQueueFieldProbeEvidence(
+    probeAttempts: BootstrapRuntimeProbeAttempt[] | undefined,
+    declared: {
+      fieldKey: string;
+      label?: string | null;
+    },
+  ) {
+    const matchingAttempts = (Array.isArray(probeAttempts) ? probeAttempts : [])
+      .filter((attempt) => attempt.phase === 'field_probe')
+      .filter((attempt) => this.queueFieldProbeAttemptMatchesDeclared(attempt, declared));
+    const lastConfirmed = [...matchingAttempts]
+      .reverse()
+      .find((attempt) => attempt.confirmed === true);
+    const lastDetails = lastConfirmed
+      ? this.asRecord(lastConfirmed.details)
+      : {};
+    const optionBindings = Array.isArray(lastDetails.optionBindings)
+      ? lastDetails.optionBindings
+      : [];
+    const optionRequestVerified = optionBindings.length > 0
+      && optionBindings.every((binding: any) => String(binding?.requestPath || '').trim());
+    return {
+      confirmed: Boolean(lastConfirmed),
+      requestVerified: lastDetails.requestVerified === true || optionRequestVerified,
+      readbackVerified: lastDetails.readbackVerified === true,
+      businessVerified: lastDetails.businessVerified === true
+        || (lastDetails.queryPacketSuccess === true && lastDetails.readbackVerified === true)
+        || (optionRequestVerified && lastDetails.submitSuccess === true),
+      requestPath: String(lastDetails.requestPath || '').trim() || null,
+      readbackPath: String(lastDetails.readbackPath || '').trim() || null,
+      optionBindings,
+    };
+  }
+
+  private queueFieldProbeAttemptMatchesDeclared(
+    attempt: BootstrapRuntimeProbeAttempt,
+    declared: {
+      fieldKey: string;
+      label?: string | null;
+    },
+  ) {
+    const details = this.asRecord(attempt.details);
+    const declaredIdentities = this.dedupeStrings([
+      declared.fieldKey,
+      declared.label,
+    ]);
+    const attemptIdentities = this.dedupeStrings([
+      String(details.fieldKey || '').trim(),
+      String(details.label || '').trim(),
+    ]);
+    return attemptIdentities.some((left) =>
+      declaredIdentities.some((right) => runtimeFieldIdentitiesMatch(left, right)));
+  }
+
+  private mergeRuntimeFieldOptionBindings(
+    ...groups: Array<RuntimeFieldOptionBinding[] | undefined | null>
+  ): RuntimeFieldOptionBinding[] {
+    const result: RuntimeFieldOptionBinding[] = [];
+    const seen = new Set<string>();
+    for (const group of groups) {
+      if (!Array.isArray(group)) {
+        continue;
+      }
+      for (const value of group) {
+        const binding = this.normalizeRuntimeFieldOptionBinding(value);
+        if (!binding) {
+          continue;
+        }
+        const key = [
+          binding.requestScope || 'body',
+          binding.requestPath || '',
+          binding.label || '',
+          binding.value || '',
+        ].join('|');
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        result.push(binding);
+      }
+    }
+    return result;
+  }
+
+  private normalizeRuntimeFieldOptionBinding(value: unknown): RuntimeFieldOptionBinding | null {
+    const record = this.asRecord(value);
+    const label = String(record.label || '').trim();
+    const optionValue = String(record.value || '').trim();
+    const requestPath = String(record.requestPath || '').trim();
+    const explicitRequestScope = ['body', 'query', 'headers'].includes(String(record.requestScope || '').trim())
+      ? String(record.requestScope).trim() as 'body' | 'query' | 'headers'
+      : null;
+    const evidence = Array.isArray(record.evidence)
+      ? record.evidence
+          .map((item) => String(item || '').trim())
+          .filter((item): item is RuntimeFieldOptionBinding['evidence'][number] =>
+            item === 'dom_binding'
+            || item === 'request_binding'
+            || item === 'readback_verified'
+            || item === 'format_verified'
+            || item === 'option_binding'
+            || item === 'upload_binding'
+            || item === 'system_derived'
+            || item === 'readonly')
+      : [];
+    if (!label && !optionValue && !requestPath) {
+      return null;
+    }
+    return {
+      label: label || null,
+      value: optionValue || null,
+      requestScope: explicitRequestScope || (requestPath ? 'body' : null),
+      requestPath: requestPath || null,
+      requestValue: String(record.requestValue || record.selectedValue || '').trim() || null,
+      selectedValue: String(record.selectedValue || record.requestValue || '').trim() || null,
+      unselectedValue: record.unselectedValue === undefined || record.unselectedValue === null
+        ? null
+        : String(record.unselectedValue).trim(),
+      verified: typeof record.verified === 'boolean' ? record.verified : undefined,
+      evidence: Array.from(new Set(evidence)),
+    };
+  }
+
+  private areRuntimeOptionBindingsRequestVerified(
+    optionBindings: RuntimeFieldOptionBinding[],
+    requestedValue: unknown,
+  ) {
+    const requestedValues = this.normalizeRuntimeRequestedOptionValues(requestedValue);
+    if (requestedValues.length === 0 || optionBindings.length === 0) {
+      return false;
+    }
+    return requestedValues.every((requested) =>
+      optionBindings.some((binding) =>
+        String(binding.requestPath || '').trim()
+        && this.runtimeOptionBindingMatchesRequestedValue(binding, requested)));
+  }
+
+  private normalizeRuntimeRequestedOptionValues(value: unknown): string[] {
+    const values: string[] = [];
+    const push = (entry: unknown) => {
+      if (entry === undefined || entry === null) {
+        return;
+      }
+      if (Array.isArray(entry)) {
+        entry.forEach(push);
+        return;
+      }
+      if (entry && typeof entry === 'object') {
+        const record = entry as Record<string, unknown>;
+        push(record.value ?? record.label ?? record.name ?? record.text);
+        return;
+      }
+      String(entry)
+        .split(/[,\n，、;；|]/g)
+        .map((item) => item.replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .forEach((item) => values.push(item));
+    };
+    push(value);
+    return this.dedupeStrings(values);
+  }
+
+  private runtimeOptionBindingMatchesRequestedValue(
+    binding: RuntimeFieldOptionBinding,
+    requestedValue: string,
+  ) {
+    const requested = this.normalizeRuntimeOptionComparable(requestedValue);
+    if (!requested) {
+      return false;
+    }
+    return [
+      binding.label,
+      binding.value,
+    ]
+      .map((value) => this.normalizeRuntimeOptionComparable(value))
+      .filter(Boolean)
+      .some((alias) =>
+        alias === requested
+        || alias.includes(requested)
+        || requested.includes(alias));
+  }
+
+  private normalizeRuntimeOptionComparable(value: unknown) {
+    return String(value ?? '')
+      .replace(/\s+/g, '')
+      .trim()
+      .toLowerCase();
+  }
+
+  private resolveRuntimeFieldConflictIdentity(
+    contract: RuntimeFieldContract | null,
+    outcome: Record<string, any> | null,
+    attemptSummary?: ReturnType<BootstrapRuntimeProbeValidationService['summarizeRuntimeFieldProbeAttempts']>,
+  ) {
+    return {
+      selector: this.resolveRuntimeSelectorForConflict(contract, outcome),
+      elementRef: String((outcome as any)?.actualElementRef || (outcome as any)?.elementRef || (contract as any)?.elementRef || attemptSummary?.lastAttempt?.elementRef || '').trim() || null,
+      fieldId: String(contract?.id || outcome?.actualFieldId || outcome?.fieldId || '').trim() || null,
+      fieldName: String(contract?.name || outcome?.actualFieldName || outcome?.fieldName || '').trim() || null,
+    };
+  }
+
   private runtimeFieldProbeAttemptMatchesDeclared(
     attempt: PageFlowFieldProbeAttempt,
     declared: {
@@ -2324,7 +3032,7 @@ export class BootstrapRuntimeProbeValidationService {
       declaredIdentities.some((right) => runtimeFieldIdentitiesMatch(left, right)));
   }
 
-  private mergeNetworkVerifiedFieldContracts(
+  private mergeProbeVerifiedFieldContracts(
     runtimeFieldContracts: RuntimeFieldContract[],
     fieldProbeResults: BootstrapRuntimeFieldProbeResult[],
     declaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>,
@@ -2341,7 +3049,7 @@ export class BootstrapRuntimeProbeValidationService {
     );
 
     for (const probe of fieldProbeResults) {
-      if (probe.probeStatus !== 'verified' || probe.requestVerified !== true || !probe.requestPath) {
+      if (probe.probeStatus !== 'verified') {
         continue;
       }
       const fieldKey = String(probe.fieldKey || '').trim();
@@ -2350,35 +3058,111 @@ export class BootstrapRuntimeProbeValidationService {
       }
       const declared = declaredByFieldKey.get(fieldKey);
       const existing = contractByFieldKey.get(fieldKey);
-      const requestPatch = this.toNetworkVerifiedRequestPatch(probe.requestPath, fieldKey);
-      if (!requestPatch) {
-        continue;
-      }
+      const optionBindings = this.mergeRuntimeFieldOptionBindings(
+        existing?.options,
+        probe.optionBindings,
+      );
+      const hasOptionBindings = optionBindings.length > 0;
+      const requestPatch = probe.requestVerified === true && probe.requestPath
+        ? this.toNetworkVerifiedRequestPatch(probe.requestPath, fieldKey)
+        : null;
       const evidence = Array.from(new Set([
         ...(existing?.evidence || []),
-        'request_binding' as const,
-        'readback_verified' as const,
+        ...(probe.requestVerified === true ? ['request_binding' as const] : []),
+        ...(hasOptionBindings ? ['option_binding' as const, 'request_binding' as const] : []),
+        ...((probe.readbackVerified === true || probe.businessVerified === true) ? ['readback_verified' as const] : []),
+        ...(probe.systemResolved === true ? ['system_derived' as const] : []),
+        ...(probe.readonlyResolved === true ? ['readonly' as const] : []),
       ]));
+      const requestPatches = requestPatch
+        ? this.mergeRuntimeRequestPatches(existing?.requestPatches, [requestPatch])
+        : this.mergeRuntimeRequestPatches(existing?.requestPatches, []);
       const merged: RuntimeFieldContract = {
         ...(existing || {
           fieldKey,
-          source: 'request_capture' as const,
+          source: 'field_outcomes' as const,
           evidence: [],
         }),
         fieldKey,
         label: existing?.label || probe.label || declared?.label || undefined,
         controlFamily: existing?.controlFamily || probe.controlFamily || undefined,
         probeStrategy: existing?.probeStrategy || this.normalizeProbeStrategyForContract(probe.strategyTried),
-        verifyStrategy: existing?.verifyStrategy || this.normalizeVerifyStrategyForContract(probe.verifyStrategy) || 'business_query',
-        requestPatches: this.mergeRuntimeRequestPatches(existing?.requestPatches, [requestPatch]),
+        verifyStrategy: existing?.verifyStrategy
+          || this.normalizeVerifyStrategyForContract(probe.verifyStrategy)
+          || (probe.businessVerified === true ? 'business_query' : undefined)
+          || (probe.readonlyResolved === true ? 'system_state' : undefined)
+          || (probe.systemResolved === true ? 'system_state' : undefined)
+          || 'dom_readback',
+        requestPatches,
+        writeContract: existing?.writeContract || {
+          mode: requestPatch ? 'request_patch' : (probe.writeContract?.mode || 'dom'),
+          target: {
+            selector: existing?.selector || null,
+            id: existing?.id || null,
+            name: existing?.name || null,
+            requestFieldName: requestPatch
+              ? requestPatch.path.split('.').pop() || null
+              : probe.writeContract?.target?.requestFieldName || null,
+          },
+          interactionProtocol: existing?.interactionProtocol || probe.interactionProtocol || 'direct_input',
+          requestPatches,
+          valueSource: 'declared_input',
+          verified: true,
+          verifiedBy: requestPatch ? 'request_binding' : 'runtime_outcome',
+        },
+        readbackContract: existing?.readbackContract || {
+          mode: probe.readbackContract?.mode
+            || (probe.businessVerified === true ? 'business_query' : 'structured_value'),
+          target: {
+            selector: existing?.selector || null,
+            id: existing?.id || null,
+            name: existing?.name || null,
+            readbackPath: probe.readbackPath || null,
+          },
+          readbackProtocol: existing?.readbackProtocol || probe.readbackProtocol || 'structured_value',
+          verifyStrategy: existing?.verifyStrategy
+            || this.normalizeVerifyStrategyForContract(probe.verifyStrategy)
+            || (probe.businessVerified === true ? 'business_query' : 'dom_readback'),
+          verified: probe.readbackVerified === true || probe.businessVerified === true || probe.systemResolved === true || probe.readonlyResolved === true,
+          verifiedBy: probe.businessVerified === true
+            ? 'business_query'
+            : probe.readbackVerified === true
+              ? 'dom_readback'
+              : probe.systemResolved === true || probe.readonlyResolved === true
+                ? 'runtime_outcome'
+                : 'unknown',
+        },
         requestedValue: existing?.requestedValue || undefined,
+        readbackValue: existing?.readbackValue || this.normalizeProbeComparableValue(probe.runtimeLastAttempt?.readbackValue) || undefined,
         readbackPath: existing?.readbackPath || probe.readbackPath || undefined,
-        readbackVerified: true,
-        truthLevel: probe.businessVerified === true ? 'business_verified' : 'readback_verified',
-        verificationStatus: probe.businessVerified === true ? 'business_verified' : 'readback_verified',
+        readbackVerified: probe.readbackVerified === true || probe.businessVerified === true,
+        options: hasOptionBindings ? optionBindings : existing?.options,
+        truthLevel: probe.businessVerified === true
+          ? 'business_verified'
+          : probe.readbackVerified === true
+            ? 'readback_verified'
+            : probe.requestVerified === true
+              ? 'request_verified'
+              : probe.systemResolved === true || probe.readonlyResolved === true
+                ? 'readback_verified'
+                : existing?.truthLevel,
+        verificationStatus: probe.businessVerified === true
+          ? 'business_verified'
+          : probe.readbackVerified === true
+            ? 'readback_verified'
+            : probe.requestVerified === true
+              ? 'request_verified'
+              : probe.systemResolved === true || probe.readonlyResolved === true
+                ? 'system_resolved'
+                : existing?.verificationStatus,
         evidence,
         filled: true,
+        interactionProtocol: existing?.interactionProtocol || probe.interactionProtocol || undefined,
+        readbackProtocol: existing?.readbackProtocol || probe.readbackProtocol || undefined,
       };
+      if (!merged.requestedValue) {
+        merged.requestedValue = this.resolveProbeRequestedValueFromProbe(probe);
+      }
       if (existing) {
         Object.assign(existing, merged);
       } else {
@@ -2390,6 +3174,16 @@ export class BootstrapRuntimeProbeValidationService {
     return next;
   }
 
+  private resolveProbeRequestedValueFromProbe(
+    probe: BootstrapRuntimeFieldProbeResult,
+  ) {
+    const fromWriteContract = this.asRecord(probe.writeContract).requestedValue;
+    const fromLastAttempt = this.asRecord(probe.runtimeLastAttempt).requestedValue;
+    const value = fromWriteContract ?? fromLastAttempt;
+    const normalized = this.normalizeProbeComparableValue(value);
+    return normalized || undefined;
+  }
+
   private toNetworkVerifiedRequestPatch(path: string, fieldKey: string) {
     const normalized = String(path || '').trim();
     if (!normalized) {
@@ -2397,10 +3191,11 @@ export class BootstrapRuntimeProbeValidationService {
     }
     const parts = normalized.split('.');
     const scopeCandidate = parts[0];
+    if (scopeCandidate !== 'body' && scopeCandidate !== 'query' && scopeCandidate !== 'headers') {
+      return null;
+    }
     const scope = scopeCandidate === 'query' || scopeCandidate === 'headers' ? scopeCandidate : 'body';
-    const requestPath = scopeCandidate === 'body' || scopeCandidate === 'query' || scopeCandidate === 'headers'
-      ? parts.slice(1).join('.')
-      : normalized;
+    const requestPath = parts.slice(1).join('.');
     if (!requestPath || requestPath === '$') {
       return null;
     }
@@ -2446,9 +3241,6 @@ export class BootstrapRuntimeProbeValidationService {
     controlFamily: RuntimeFieldContract['controlFamily'] | null | undefined,
   ): RuntimeFieldContract['interactionProtocol'] | null {
     const explicit = String(contract?.interactionProtocol || outcome?.interactionProtocol || '').trim();
-    if (explicit) {
-      return explicit as RuntimeFieldContract['interactionProtocol'];
-    }
     const probeStrategy = String(contract?.probeStrategy || outcome?.strategyTried || '').trim();
     const verifyStrategy = String(contract?.verifyStrategy || outcome?.verifyStrategy || '').trim();
     const actualControlType = String(
@@ -2482,6 +3274,9 @@ export class BootstrapRuntimeProbeValidationService {
     if (lowerControlFamily === 'table_cell' || probeStrategy === 'subtable_row' || actualControlType.includes('table') || actualRole.includes('subtable')) {
       return 'table_cell';
     }
+    if (explicit) {
+      return explicit as RuntimeFieldContract['interactionProtocol'];
+    }
     return 'direct_input';
   }
 
@@ -2492,9 +3287,6 @@ export class BootstrapRuntimeProbeValidationService {
     controlFamily: RuntimeFieldContract['controlFamily'] | null | undefined,
   ): RuntimeFieldContract['readbackProtocol'] | null {
     const explicit = String(contract?.readbackProtocol || outcome?.readbackProtocol || '').trim();
-    if (explicit) {
-      return explicit as RuntimeFieldContract['readbackProtocol'];
-    }
     const verifyStrategy = String(contract?.verifyStrategy || outcome?.verifyStrategy || '').trim();
     const lowerControlFamily = String(controlFamily || '').trim().toLowerCase();
     const actualControlType = String(
@@ -2524,6 +3316,9 @@ export class BootstrapRuntimeProbeValidationService {
     }
     if (verifyStrategy === 'business_query') {
       return 'business_query';
+    }
+    if (explicit) {
+      return explicit as RuntimeFieldContract['readbackProtocol'];
     }
     return 'structured_value';
   }
@@ -2610,6 +3405,8 @@ export class BootstrapRuntimeProbeValidationService {
       : input.systemResolved || input.readonlyResolved
         ? 'verify_system_resolved_field'
         : 'locate_and_write_field';
+    const preferredSelector = this.resolveNextProbeSelector(input.contract, input.outcome, input.declared);
+    const preferredElementRef = this.resolveNextProbeElementRef(input.contract, input.outcome, input.attemptSummary);
     return {
       objective,
       needsLlm: objective === 'verify_written_value'
@@ -2620,7 +3417,8 @@ export class BootstrapRuntimeProbeValidationService {
         fieldKey: input.declared.fieldKey,
         label: input.declared.label || null,
         declaredControlType: input.declared.controlType || null,
-        selector: input.contract?.selector || input.outcome?.actualFieldSelector || input.outcome?.selector || null,
+        selector: preferredSelector,
+        elementRef: preferredElementRef,
         requestFieldName: input.contract?.requestFieldName || input.outcome?.requestFieldName || input.outcome?.actualFieldName || null,
         controlFamily: input.controlFamily || null,
         interactionProtocol: input.interactionProtocol || null,
@@ -2632,6 +3430,77 @@ export class BootstrapRuntimeProbeValidationService {
       interactionProtocol: input.interactionProtocol || this.resolveRuntimeFieldInteractionProtocol(input.contract, input.outcome, input.declared.controlType, input.controlFamily),
       readbackProtocol: input.readbackProtocol || this.resolveRuntimeFieldReadbackProtocol(input.contract, input.outcome, input.declared.controlType, input.controlFamily),
     };
+  }
+
+  private resolveNextProbeSelector(
+    contract: RuntimeFieldContract | null,
+    outcome: Record<string, any> | null,
+    declared: {
+      label?: string | null;
+      controlType?: string | null;
+    },
+  ) {
+    const candidates = [
+      String(contract?.selector || '').trim(),
+      String(outcome?.actualFieldSelector || '').trim(),
+      String(outcome?.selector || '').trim(),
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      if (!this.isWeakReadbackSelectorCandidate(candidate, outcome, declared)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  private resolveNextProbeElementRef(
+    contract: RuntimeFieldContract | null,
+    outcome: Record<string, any> | null,
+    attemptSummary?: ReturnType<BootstrapRuntimeProbeValidationService['summarizeRuntimeFieldProbeAttempts']>,
+  ) {
+    const candidates = [
+      String((outcome as any)?.elementRef || '').trim(),
+      String((outcome as any)?.actualElementRef || '').trim(),
+      String((contract as any)?.elementRef || '').trim(),
+      String(attemptSummary?.lastAttempt?.elementRef || '').trim(),
+    ].filter(Boolean);
+    return candidates[0] || null;
+  }
+
+  private isWeakReadbackSelectorCandidate(
+    selector: string,
+    outcome: Record<string, any> | null,
+    declared: {
+      label?: string | null;
+      controlType?: string | null;
+    },
+  ) {
+    if (!selector) {
+      return false;
+    }
+    if (outcome?.readbackVerified === true) {
+      return false;
+    }
+    const readbackValue = String(outcome?.readbackValue || '').trim();
+    const requestedValue = String(outcome?.requestedValue || '').trim();
+    const declaredLabel = String(declared.label || '').trim();
+    const controlType = String(declared.controlType || '').trim().toLowerCase();
+    const normalizedReadback = readbackValue.replace(/\s+/g, '');
+    const normalizedLabel = declaredLabel.replace(/\s+/g, '');
+    const normalizedRequested = requestedValue.replace(/\s+/g, '');
+    if (!normalizedReadback || !normalizedLabel) {
+      return false;
+    }
+    const isLabelEcho = normalizedReadback === normalizedLabel;
+    const mismatchedRequested = !normalizedRequested || normalizedReadback !== normalizedRequested;
+    const formatLikeSelector = /_format$/i.test(selector) || selector.toLowerCase().includes('_format');
+    if (isLabelEcho && mismatchedRequested) {
+      return true;
+    }
+    if (formatLikeSelector && controlType !== 'date' && controlType !== 'datetime' && controlType !== 'time') {
+      return true;
+    }
+    return false;
   }
 
   private resolveRequiredFieldProbeEvidence(
@@ -2664,8 +3533,6 @@ export class BootstrapRuntimeProbeValidationService {
         return ['dom_binding', 'readback_verified'];
       case 'hidden_value':
         return ['hidden_value', 'readback_verified'];
-      case 'ocr_visual':
-        return ['readback_verified'];
       case 'business_query':
         return ['business_verified'];
       case 'system_state':
@@ -2783,7 +3650,7 @@ export class BootstrapRuntimeProbeValidationService {
 
   private resolveExecutionFailureType(
     execution: DeliverySubmitExecutionResult,
-  ): string | undefined {
+  ): BootstrapRuntimeProbeFailureType | undefined {
     const fallbackErrorType = String(execution.packet?.fallbackHint?.errorType || '').trim();
     const classifiedRuntimeError = this.classifyRuntimeProbeFailureMessage([
       execution.submitResult.errorMessage,
@@ -2814,6 +3681,7 @@ export class BootstrapRuntimeProbeValidationService {
     const failureType = this.resolveExecutionFailureType(execution);
     return failureType === 'missing_submit'
       || failureType === 'param_error'
+      || failureType === 'field_verification_incomplete'
       || failureType === 'locator_missing'
       || failureType === 'probe_timeout';
   }
@@ -3544,7 +4412,9 @@ export class BootstrapRuntimeProbeValidationService {
       const outcomeAligned = this.isRuntimeFieldOutcomeAlignedWithDeclaredField(outcome, item);
       const outcomeState = String(outcome?.state || '').trim();
       const outcomeHasReadbackDecision = typeof outcome?.readbackVerified === 'boolean';
-      const outcomeReadbackAccepted = outcomeHasReadbackDecision && outcome?.readbackVerified === true;
+      const outcomeReadbackAccepted = outcomeHasReadbackDecision
+        && outcome?.readbackVerified === true
+        && !this.isWeakLabelEchoReadbackOutcome(outcome, item);
       const outcomeFilled = outcomeAligned && outcomeReadbackAccepted && (
         outcomeState === 'filled'
         || outcomeState === 'choice_selected'
@@ -3556,11 +4426,23 @@ export class BootstrapRuntimeProbeValidationService {
         || outcomeState === 'readonly'
       );
       const contract = this.findRuntimeFieldContractByDeclaredField(contractByIdentity, item, outcome);
+      const requestedValue = this.resolveDeclaredFieldProbeValue(item, {}, outcome, contract);
+      const weakContractReadback = this.isWeakLabelEchoReadbackContract(contract, item, requestedValue);
       const contractResolved = Boolean(
         contract
         && this.isRuntimeFieldContractAlignedWithDeclaredField(contract, item, outcome)
         && contract.filled !== false
+        && !weakContractReadback
         && this.isRuntimeFieldContractPublishable(contract),
+      );
+      const contractBusinessVerified = Boolean(
+        contract
+        && this.isRuntimeFieldContractAlignedWithDeclaredField(contract, item, outcome)
+        && !weakContractReadback
+        && (
+          contract.verificationStatus === 'business_verified'
+          || contract.truthLevel === 'business_verified'
+        ),
       );
       const fieldKeyFilled = this.isFilledByIdentity(filledFields, item.fieldKey);
       const labelFilled = this.isFilledByIdentity(filledFields, item.label);
@@ -3568,11 +4450,13 @@ export class BootstrapRuntimeProbeValidationService {
         && (contractResolved || outcomeRuntimeResolved);
       const filled = contractResolved
         || outcomeRuntimeResolved
+        || contractBusinessVerified
         || bookkeepingResolved;
       const evidence = [
         ...(Array.isArray(item.evidence) ? item.evidence : []),
         ...(fieldKeyFilled && (contractResolved || outcomeRuntimeResolved) ? ['runtime_filled_field'] : []),
         ...(labelFilled && (contractResolved || outcomeRuntimeResolved) ? ['runtime_filled_label'] : []),
+        ...(contractBusinessVerified ? ['runtime_business_verified'] : []),
         ...(outcomeAligned && outcomeState && !outcomeFilled ? [`runtime_observed_${outcomeState}`] : []),
         ...(outcomeFilled ? [`runtime_${outcomeState}`] : []),
         ...(outcomeAligned && outcomeState === 'system_derived' ? ['runtime_system_derived'] : []),
@@ -3616,6 +4500,7 @@ export class BootstrapRuntimeProbeValidationService {
       return [];
     }
     return [
+      outcome.actualFieldKey,
       outcome.actualFieldLabel,
       outcome.fieldLabel,
       outcome.label,
@@ -3653,13 +4538,19 @@ export class BootstrapRuntimeProbeValidationService {
       return false;
     }
     const declaredIdentities = this.getDeclaredFieldIdentities(item);
+    const requestedIdentities = this.getRuntimeOutcomeRequestedIdentities(outcome);
     const actualIdentities = this.getRuntimeOutcomeActualIdentities(outcome);
+    const hasStrongActualIdentity = actualIdentities.length > 0;
+    const hasStrongReadbackEvidence = outcome.readbackVerified === true;
+    if (
+      requestedIdentities.length > 0
+      && this.identitiesIntersect(requestedIdentities, declaredIdentities)
+      && (hasStrongActualIdentity || hasStrongReadbackEvidence)
+    ) {
+      return true;
+    }
     if (actualIdentities.length > 0) {
       return this.identitiesIntersect(actualIdentities, declaredIdentities);
-    }
-    const requestedIdentities = this.getRuntimeOutcomeRequestedIdentities(outcome);
-    if (requestedIdentities.length > 0) {
-      return this.identitiesIntersect(requestedIdentities, declaredIdentities);
     }
     return true;
   }
@@ -3750,27 +4641,200 @@ export class BootstrapRuntimeProbeValidationService {
       || null;
   }
 
-  private buildRuntimeFieldContractIdentityIndex(runtimeFieldContracts: RuntimeFieldContract[]) {
-    const byIdentity = new Map<string, RuntimeFieldContract[]>();
-    for (const contract of runtimeFieldContracts) {
-      for (const identity of this.getRuntimeFieldContractIdentities(contract)) {
-        const existing = byIdentity.get(identity) || [];
-        existing.push(contract);
-        byIdentity.set(identity, existing);
+  private isWeakLabelEchoReadbackOutcome(
+    outcome: Record<string, any> | null,
+    declared: {
+      label?: string | null;
+    },
+  ) {
+    if (!outcome) {
+      return false;
+    }
+    return this.isWeakLabelEchoReadback({
+      readbackValue: outcome.readbackValue,
+      requestedValue: outcome.requestedValue,
+      label: declared.label,
+    });
+  }
+
+  private isWeakLabelEchoReadbackContract(
+    contract: RuntimeFieldContract | null,
+    declared: {
+      label?: string | null;
+    },
+    requestedValue: unknown,
+  ) {
+    if (!contract) {
+      return false;
+    }
+    return this.isWeakLabelEchoReadback({
+      readbackValue: contract.readbackValue,
+      requestedValue,
+      label: declared.label || contract.label,
+    });
+  }
+
+  private isWeakLabelEchoReadback(input: {
+    readbackValue: unknown;
+    requestedValue: unknown;
+    label?: string | null;
+  }) {
+    const readback = this.compactProbeComparableValue(input.readbackValue);
+    const label = this.compactProbeComparableValue(input.label);
+    if (!readback || !label || readback !== label) {
+      return false;
+    }
+    const requested = this.compactProbeComparableValue(input.requestedValue);
+    return !requested || requested !== readback;
+  }
+
+  private resolveRuntimeSelectorForConflict(
+    contract: RuntimeFieldContract | null,
+    outcome: Record<string, any> | null,
+  ) {
+    return String(
+      contract?.selector
+      || contract?.writeContract?.target?.selector
+      || contract?.readbackContract?.target?.selector
+      || outcome?.actualFieldSelector
+      || outcome?.selector
+      || '',
+    ).trim() || null;
+  }
+
+  private isWeakRuntimeUiReadbackSelector(selector: string | null) {
+    const normalized = this.normalizeRuntimeSelectorForConflict(selector);
+    if (!normalized) {
+      return false;
+    }
+    return normalized.includes('nth-of-type')
+      || normalized.includes('>input')
+      || normalized.includes('>textarea');
+  }
+
+  private hasStableRuntimeActualIdentity(
+    contract: RuntimeFieldContract | null,
+    outcome: Record<string, any> | null,
+    declared: {
+      fieldKey: string;
+      label?: string | null;
+    },
+  ) {
+    const declaredIdentities = this.getDeclaredFieldIdentities(declared);
+    const candidateIdentities = this.dedupeStrings([
+      String(outcome?.actualFieldKey || '').trim(),
+      String(outcome?.actualFieldId || '').trim(),
+      String(outcome?.actualFieldName || '').trim(),
+      String(contract?.id || '').trim(),
+      String(contract?.name || '').trim(),
+      String(contract?.requestFieldName || '').trim(),
+      String(contract?.writeContract?.target?.id || '').trim(),
+      String(contract?.writeContract?.target?.name || '').trim(),
+      String(contract?.readbackContract?.target?.id || '').trim(),
+      String(contract?.readbackContract?.target?.name || '').trim(),
+      ...(Array.isArray(contract?.aliases) ? contract.aliases : []),
+    ]);
+    return candidateIdentities.some((candidate) =>
+      this.expandFieldIdentities(candidate).some((identity) =>
+        this.isConcreteRuntimeActualIdentity(identity, declaredIdentities)));
+  }
+
+  private isConcreteRuntimeActualIdentity(
+    identity: string,
+    declaredIdentities: string[],
+  ) {
+    const normalized = String(identity || '').trim();
+    if (!normalized) {
+      return false;
+    }
+    if (
+      normalized.startsWith('#')
+      || normalized.includes('>')
+      || normalized.includes('nth-of-type')
+      || normalized.includes('[')
+      || normalized.includes(']')
+    ) {
+      return false;
+    }
+    if (/^field[_-]?\d+$/i.test(normalized)) {
+      return false;
+    }
+    if (normalized.length <= 1) {
+      return false;
+    }
+    return !declaredIdentities.some((declaredIdentity) =>
+      runtimeFieldIdentitiesMatch(normalized, declaredIdentity));
+  }
+
+  private hasSharedRuntimeSelectorConflict(
+    identity: {
+      selector: string | null;
+      elementRef: string | null;
+      fieldId: string | null;
+      fieldName: string | null;
+    },
+    currentFieldKey: string,
+    declaredFieldCoverage: NonNullable<BootstrapRuntimeProbeResult['declaredFieldCoverage']>,
+    fieldOutcomes: Record<string, any>,
+    contractByIdentity: Map<string, RuntimeFieldContract[]>,
+  ) {
+    const normalizedSelector = this.normalizeRuntimeSelectorForConflict(identity.selector);
+    if (!normalizedSelector) {
+      return false;
+    }
+    const owners = new Set<string>();
+    const exactOwners = new Set<string>();
+    const normalizedElementRef = String(identity.elementRef || '').trim();
+    const normalizedFieldId = String(identity.fieldId || '').trim().toLowerCase();
+    const normalizedFieldName = String(identity.fieldName || '').trim().toLowerCase();
+    for (const declared of declaredFieldCoverage) {
+      const fieldKey = String(declared.fieldKey || '').trim();
+      if (!fieldKey) {
+        continue;
+      }
+      const outcome = this.resolveFieldOutcome(fieldOutcomes, declared);
+      const alignedOutcome = this.isRuntimeFieldOutcomeAlignedWithDeclaredField(outcome, declared)
+        ? outcome
+        : null;
+      const contract = this.findRuntimeFieldContractByDeclaredField(contractByIdentity, declared, alignedOutcome);
+      const candidateIdentity = this.resolveRuntimeFieldConflictIdentity(contract, alignedOutcome);
+      const candidateSelector = this.normalizeRuntimeSelectorForConflict(candidateIdentity.selector);
+      if (candidateSelector && candidateSelector === normalizedSelector) {
+        owners.add(fieldKey);
+        const sameElementRef = normalizedElementRef
+          && String(candidateIdentity.elementRef || '').trim() === normalizedElementRef;
+        const sameFieldId = normalizedFieldId
+          && String(candidateIdentity.fieldId || '').trim().toLowerCase() === normalizedFieldId;
+        const sameFieldName = normalizedFieldName
+          && String(candidateIdentity.fieldName || '').trim().toLowerCase() === normalizedFieldName;
+        if (sameElementRef || sameFieldId || sameFieldName) {
+          exactOwners.add(fieldKey);
+        }
+      }
+      if (
+        owners.size > 1
+        && owners.has(currentFieldKey)
+        && exactOwners.size === 0
+      ) {
+        return true;
       }
     }
-    return byIdentity;
+    if (exactOwners.size > 0) {
+      return exactOwners.size > 1;
+    }
+    return owners.size > 1;
+  }
+
+  private normalizeRuntimeSelectorForConflict(selector: unknown) {
+    return String(selector || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  private buildRuntimeFieldContractIdentityIndex(runtimeFieldContracts: RuntimeFieldContract[]) {
+    return buildCanonicalRuntimeFieldContractIdentityIndex(runtimeFieldContracts);
   }
 
   private getRuntimeFieldContractIdentities(contract: RuntimeFieldContract) {
-    return [
-      contract.fieldKey,
-      contract.canonicalFieldKey,
-      ...(Array.isArray(contract.aliases) ? contract.aliases : []),
-      contract.label,
-    ]
-      .flatMap((value) => this.expandFieldIdentities(value))
-      .filter(Boolean);
+    return getRuntimeFieldContractSemanticIdentities(contract);
   }
 
   private isFilledByIdentity(filledFields: Record<string, any>, identity: unknown) {
@@ -3814,18 +4878,15 @@ export class BootstrapRuntimeProbeValidationService {
     submitResult: DeliverySubmitExecutionResult['submitResult'];
   }) {
     const metadata = this.asRecord(input.submitResult?.metadata);
-    const request = this.asRecord(metadata.request);
-    const requestBody = this.restoreMaskedBodyShape(request.body);
-    const requestTargets = [
-      { scope: 'body', value: requestBody },
-      { scope: 'query', value: request.query },
-      { scope: 'headers', value: request.headers },
-    ];
+    const requestTargets = this.buildSubmitRequestEvidenceTargets(metadata);
     const expectedPaths = this.collectFieldRequestEvidencePaths(input.declared, input.contract, input.outcome);
     for (const target of requestTargets) {
       for (const path of expectedPaths) {
         const actual = this.readProbePath(target.value, path);
-        if (this.probeValuesMatch(actual, input.requestedValue)) {
+        if (this.probeValuesMatch(actual, input.requestedValue, {
+          contract: input.contract,
+          outcome: input.outcome,
+        })) {
           return {
             verified: true,
             path: path ? `${target.scope}.${path}` : target.scope,
@@ -3835,7 +4896,10 @@ export class BootstrapRuntimeProbeValidationService {
       }
     }
     for (const target of requestTargets) {
-      const found = this.findProbeValuePath(target.value, input.requestedValue);
+      const found = this.findProbeValuePath(target.value, input.requestedValue, {
+        contract: input.contract,
+        outcome: input.outcome,
+      });
       if (found) {
         return {
           verified: true,
@@ -3851,8 +4915,148 @@ export class BootstrapRuntimeProbeValidationService {
     };
   }
 
+  private buildSubmitRequestEvidenceTargets(metadata: Record<string, any>): SubmitRequestEvidenceTarget[] {
+    const targets: SubmitRequestEvidenceTarget[] = [];
+    const pushTarget = (scope: string, value: unknown) => {
+      const normalizedScope = String(scope || '').trim();
+      if (!normalizedScope || this.isEmptyRequestEvidenceValue(value)) {
+        return;
+      }
+      targets.push({
+        scope: normalizedScope,
+        value,
+      });
+    };
+
+    const request = this.asRecord(metadata.request);
+    pushTarget('body', this.restoreMaskedBodyShape(request.body));
+    pushTarget('query', request.query);
+    pushTarget('headers', request.headers);
+
+    const preflight = this.asRecord(metadata.preflight);
+    const extractedValues = this.asRecord(preflight.extractedValues);
+    this.appendCapturedSubmitRequestTargets(targets, extractedValues.submitCaptureEvents, 'captureEvents');
+    this.appendCapturedSubmitRequestTargets(targets, extractedValues.submitCaptureCandidates, 'captureCandidates');
+    this.appendCapturedSubmitRequestTargets(targets, this.asRecord(metadata.extractedValues).submitCaptureEvents, 'metadataCaptureEvents');
+    this.appendCapturedSubmitRequestTargets(targets, this.asRecord(metadata.extractedValues).submitCaptureCandidates, 'metadataCaptureCandidates');
+    return targets;
+  }
+
+  private appendCapturedSubmitRequestTargets(
+    targets: SubmitRequestEvidenceTarget[],
+    value: unknown,
+    prefix: string,
+  ) {
+    if (!Array.isArray(value)) {
+      return;
+    }
+    value.forEach((item, index) => {
+      const event = this.asRecord(item);
+      if (Object.keys(event).length === 0) {
+        return;
+      }
+      const baseScope = `${prefix}.${index}`;
+      const fields = this.restoreMaskedBodyShape(event.fields);
+      if (!this.isEmptyRequestEvidenceValue(fields)) {
+        targets.push({ scope: `${baseScope}.fields`, value: fields });
+      }
+      const parsedRawBody = this.parseSubmitRequestRawBody(event.rawBody, event.bodyMode);
+      if (!this.isEmptyRequestEvidenceValue(parsedRawBody)) {
+        targets.push({ scope: `${baseScope}.rawBody`, value: parsedRawBody });
+      }
+      const query = this.extractSubmitRequestQuery(event);
+      if (!this.isEmptyRequestEvidenceValue(query)) {
+        targets.push({ scope: `${baseScope}.query`, value: query });
+      }
+      if (!this.isEmptyRequestEvidenceValue(event.headers)) {
+        targets.push({ scope: `${baseScope}.headers`, value: event.headers });
+      }
+    });
+  }
+
+  private parseSubmitRequestRawBody(rawBody: unknown, bodyMode: unknown) {
+    if (rawBody === undefined || rawBody === null) {
+      return null;
+    }
+    if (rawBody && typeof rawBody === 'object') {
+      return rawBody;
+    }
+    const text = String(rawBody || '').trim();
+    if (!text) {
+      return null;
+    }
+    const parsedJson = this.tryParseProbeJson(text);
+    if (parsedJson) {
+      return parsedJson;
+    }
+    const mode = String(bodyMode || '').trim().toLowerCase();
+    if (mode === 'form' || text.includes('=')) {
+      const params = new URLSearchParams(text);
+      const result: Record<string, any> = {};
+      for (const [key, value] of params.entries()) {
+        const parsedValue = this.tryParseProbeJson(value) ?? value;
+        if (result[key] === undefined) {
+          result[key] = parsedValue;
+        } else if (Array.isArray(result[key])) {
+          result[key].push(parsedValue);
+        } else {
+          result[key] = [result[key], parsedValue];
+        }
+      }
+      if (Object.keys(result).length > 0) {
+        return result;
+      }
+    }
+    return text;
+  }
+
+  private extractSubmitRequestQuery(event: Record<string, any>) {
+    const explicit = event.query;
+    if (!this.isEmptyRequestEvidenceValue(explicit)) {
+      return explicit;
+    }
+    const url = String(event.action || event.url || '').trim();
+    if (!url) {
+      return null;
+    }
+    try {
+      const parsed = new URL(url);
+      const result: Record<string, any> = {};
+      parsed.searchParams.forEach((value, key) => {
+        if (result[key] === undefined) {
+          result[key] = value;
+        } else if (Array.isArray(result[key])) {
+          result[key].push(value);
+        } else {
+          result[key] = [result[key], value];
+        }
+      });
+      return Object.keys(result).length > 0 ? result : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isEmptyRequestEvidenceValue(value: unknown) {
+    if (value === undefined || value === null) {
+      return true;
+    }
+    if (typeof value === 'string') {
+      return value.trim() === '';
+    }
+    if (Array.isArray(value)) {
+      return value.length === 0;
+    }
+    if (typeof value === 'object') {
+      return Object.keys(value as Record<string, any>).length === 0;
+    }
+    return false;
+  }
+
   private findFieldValueEvidenceInStatusReadback(input: {
     declared: { fieldKey: string; label?: string | null };
+    contract: RuntimeFieldContract | null;
+    outcome: Record<string, any> | null;
     requestedValue: any;
     queryResult: DeliveryStatusExecutionResult | null;
   }) {
@@ -3868,13 +5072,33 @@ export class BootstrapRuntimeProbeValidationService {
     const packet = this.asRecord(input.queryResult.packet);
     const packetOutput = this.asRecord(packet.output);
     const statusDetail = this.asRecord(statusResult.statusDetail);
-    const candidates = [
-      { scope: 'statusResult', value: statusResult },
-      { scope: 'statusDetail', value: statusDetail },
-      { scope: 'packet.output', value: packetOutput },
-    ];
+    const readbackContract = this.resolveRuntimeFieldReadbackContract(input.contract, input.outcome);
+    const candidates = this.buildStatusReadbackCandidates(statusResult, statusDetail, packetOutput);
+    const explicitReadbackPath = String(
+      readbackContract?.target?.readbackPath
+      || input.contract?.readbackPath
+      || '',
+    ).trim();
+    if (explicitReadbackPath) {
+      for (const candidate of candidates) {
+        const actual = this.readProbePath(candidate.value, explicitReadbackPath);
+        if (this.probeValuesMatch(actual, input.requestedValue, {
+          contract: input.contract,
+          outcome: input.outcome,
+        })) {
+          return {
+            verified: true,
+            path: `${candidate.scope}.${explicitReadbackPath}`,
+            value: actual,
+          };
+        }
+      }
+    }
     for (const candidate of candidates) {
-      const found = this.findProbeValuePath(candidate.value, input.requestedValue);
+      const found = this.findProbeValuePath(candidate.value, input.requestedValue, {
+        contract: input.contract,
+        outcome: input.outcome,
+      });
       if (found) {
         return {
           verified: true,
@@ -3890,19 +5114,83 @@ export class BootstrapRuntimeProbeValidationService {
     };
   }
 
+  private buildStatusReadbackCandidates(
+    statusResult: Record<string, any>,
+    statusDetail: Record<string, any>,
+    packetOutput: Record<string, any>,
+  ) {
+    const sanitizedStatusResult = this.stripSyntheticStatusReadbackData(statusResult);
+    const sanitizedStatusDetail = this.stripSyntheticStatusReadbackData(statusDetail);
+    const sanitizedPacketOutput = this.stripSyntheticStatusReadbackData(packetOutput);
+    return [
+      { scope: 'statusResult', value: sanitizedStatusResult },
+      { scope: 'statusDetail', value: sanitizedStatusDetail },
+      { scope: 'packet.output', value: sanitizedPacketOutput },
+    ];
+  }
+
+  private stripSyntheticStatusReadbackData(value: unknown): Record<string, any> {
+    const record = this.asRecord(value);
+    if (!record || Object.keys(record).length === 0) {
+      return {};
+    }
+    return this.deepStripSyntheticStatusReadbackData(JSON.parse(JSON.stringify(record)));
+  }
+
+  private deepStripSyntheticStatusReadbackData(value: unknown): any {
+    if (Array.isArray(value)) {
+      return value
+        .map((item) => this.deepStripSyntheticStatusReadbackData(item))
+        .filter((item) => item !== undefined);
+    }
+    if (!value || typeof value !== 'object') {
+      return value;
+    }
+    const record = value as Record<string, any>;
+    const next: Record<string, any> = {};
+    for (const [key, child] of Object.entries(record)) {
+      if (['learnedQueryRuntime', 'executedSteps', 'stepResults', 'expectedFields'].includes(key)) {
+        continue;
+      }
+      if (key === 'fieldReadbackEvidence' && Array.isArray(child)) {
+        next[key] = child
+          .map((item) => this.deepStripSyntheticStatusReadbackData(item))
+          .filter((item) => {
+            const candidate = this.asRecord(item);
+            return Object.keys(candidate).length > 0 && !this.isSyntheticFieldReadbackEvidence(candidate);
+          });
+        continue;
+      }
+      next[key] = this.deepStripSyntheticStatusReadbackData(child);
+    }
+    return next;
+  }
+
+  private isSyntheticFieldReadbackEvidence(value: Record<string, any>) {
+    const source = String(value.source || '').trim().toLowerCase();
+    const path = String(value.path || '').trim().toLowerCase();
+    return source.includes('expectedfield')
+      || source.includes('learnedqueryruntime')
+      || path.includes('learnedqueryruntime')
+      || path.includes('expectedfields')
+      || path.includes('executedsteps');
+  }
+
   private collectFieldRequestEvidencePaths(
     declared: { fieldKey: string; label?: string | null },
     contract: RuntimeFieldContract | null,
     outcome: Record<string, any> | null,
   ) {
     const paths = new Set<string>();
-    for (const patch of Array.isArray(contract?.requestPatches) ? contract.requestPatches : []) {
+    const writeContract = this.resolveRuntimeFieldWriteContract(contract, outcome);
+    for (const patch of Array.isArray(writeContract?.requestPatches) ? writeContract.requestPatches : []) {
       const path = String(this.asRecord(patch).path || '').trim();
       if (path) {
         paths.add(path);
       }
     }
     for (const candidate of [
+      writeContract?.target?.requestFieldName,
       contract?.requestFieldName,
       outcome?.requestFieldName,
       outcome?.actualFieldName,
@@ -3951,7 +5239,16 @@ export class BootstrapRuntimeProbeValidationService {
     return current;
   }
 
-  private findProbeValuePath(value: unknown, expected: unknown, prefix = '', depth = 0): { path: string; value: any } | null {
+  private findProbeValuePath(
+    value: unknown,
+    expected: unknown,
+    context?: {
+      contract?: RuntimeFieldContract | null;
+      outcome?: Record<string, any> | null;
+    },
+    prefix = '',
+    depth = 0,
+  ): { path: string; value: any } | null {
     if (this.isEmptyProbeComparableValue(expected) || depth > 12) {
       return null;
     }
@@ -3959,7 +5256,7 @@ export class BootstrapRuntimeProbeValidationService {
       ? this.tryParseProbeJson(value) ?? value
       : value;
     if (!current || typeof current !== 'object') {
-      if (this.probeValuesMatch(current, expected)) {
+      if (this.probeValuesMatch(current, expected, context)) {
         return {
           path: prefix || '$',
           value: current,
@@ -3969,12 +5266,18 @@ export class BootstrapRuntimeProbeValidationService {
     }
     if (Array.isArray(current)) {
       for (let index = 0; index < current.length; index += 1) {
-        const result = this.findProbeValuePath(current[index], expected, prefix ? `${prefix}.${index}` : String(index), depth + 1);
+        const result = this.findProbeValuePath(
+          current[index],
+          expected,
+          context,
+          prefix ? `${prefix}.${index}` : String(index),
+          depth + 1,
+        );
         if (result) {
           return result;
         }
       }
-      if (this.probeValuesMatch(current, expected)) {
+      if (this.probeValuesMatch(current, expected, context)) {
         return {
           path: prefix || '$',
           value: current,
@@ -3983,12 +5286,18 @@ export class BootstrapRuntimeProbeValidationService {
       return null;
     }
     for (const [key, child] of Object.entries(current)) {
-      const result = this.findProbeValuePath(child, expected, prefix ? `${prefix}.${key}` : key, depth + 1);
+      const result = this.findProbeValuePath(
+        child,
+        expected,
+        context,
+        prefix ? `${prefix}.${key}` : key,
+        depth + 1,
+      );
       if (result) {
         return result;
       }
     }
-    if (typeof value === 'string' && this.probeValuesMatch(value, expected)) {
+    if (typeof value === 'string' && this.probeValuesMatch(value, expected, context)) {
       return {
         path: prefix || '$',
         value,
@@ -4010,9 +5319,19 @@ export class BootstrapRuntimeProbeValidationService {
     }
   }
 
-  private probeValuesMatch(actual: unknown, expected: unknown) {
+  private probeValuesMatch(
+    actual: unknown,
+    expected: unknown,
+    context?: {
+      contract?: RuntimeFieldContract | null;
+      outcome?: Record<string, any> | null;
+    },
+  ) {
     if (this.isEmptyProbeComparableValue(actual) || this.isEmptyProbeComparableValue(expected)) {
       return false;
+    }
+    if (this.shouldUseStrictMultiValueMatch(actual, expected, context)) {
+      return this.matchStrictMultiValue(actual, expected);
     }
     const expectedValues = Array.isArray(expected) ? expected : [expected];
     const actualText = this.normalizeProbeComparableValue(actual);
@@ -4024,14 +5343,76 @@ export class BootstrapRuntimeProbeValidationService {
       }
       const expectedCompact = this.compactProbeComparableValue(expectedText);
       return actualText === expectedText
-        || actualText.includes(expectedText)
-        || expectedText.includes(actualText)
+        || (
+          expectedCompact.length >= 4
+          && actualCompact.length >= Math.max(expectedCompact.length, 4)
+          && actualCompact.includes(expectedCompact)
+        )
         || (actualCompact && expectedCompact && (
           actualCompact === expectedCompact
-          || actualCompact.includes(expectedCompact)
-          || expectedCompact.includes(actualCompact)
+          || (
+            expectedCompact.length >= 4
+            && actualCompact.length >= Math.max(expectedCompact.length, 4)
+            && actualCompact.includes(expectedCompact)
+          )
         ));
     });
+  }
+
+  private shouldUseStrictMultiValueMatch(
+    actual: unknown,
+    expected: unknown,
+    context?: {
+      contract?: RuntimeFieldContract | null;
+      outcome?: Record<string, any> | null;
+    },
+  ) {
+    const controlFamily = String(
+      context?.contract?.controlFamily
+      || context?.outcome?.actualControlType
+      || context?.outcome?.actualComponentType
+      || context?.outcome?.actualControlRole
+      || '',
+    ).trim().toLowerCase();
+    const interactionProtocol = String(
+      context?.contract?.interactionProtocol
+      || context?.outcome?.interactionProtocol
+      || '',
+    ).trim().toLowerCase();
+    if (
+      ['select', 'radio', 'checkbox', 'file'].includes(controlFamily)
+      || interactionProtocol === 'choice_group'
+      || interactionProtocol === 'file_attachment'
+    ) {
+      return true;
+    }
+    return this.extractComparableMultiValueTokens(actual).length > 1
+      || this.extractComparableMultiValueTokens(expected).length > 1;
+  }
+
+  private matchStrictMultiValue(actual: unknown, expected: unknown) {
+    const actualTokens = this.extractComparableMultiValueTokens(actual);
+    const expectedTokens = this.extractComparableMultiValueTokens(expected);
+    if (expectedTokens.length === 0 || actualTokens.length === 0) {
+      return false;
+    }
+    if (expectedTokens.length === 1 && actualTokens.length === 1) {
+      return actualTokens[0] === expectedTokens[0];
+    }
+    const actualSet = new Set(actualTokens);
+    return expectedTokens.every((token) => actualSet.has(token));
+  }
+
+  private extractComparableMultiValueTokens(value: unknown) {
+    const values = Array.isArray(value)
+      ? value
+      : this.normalizeProbeComparableValue(value)
+        .split(/[、,，;；|\n]+/g)
+        .map((item) => item.trim())
+        .filter(Boolean);
+    return [...new Set(values
+      .map((item) => this.compactProbeComparableValue(this.normalizeProbeComparableValue(item)))
+      .filter(Boolean))];
   }
 
   private normalizeProbeComparableValue(value: unknown) {
@@ -4053,6 +5434,75 @@ export class BootstrapRuntimeProbeValidationService {
       return value.length === 0 || value.every((item) => this.isEmptyProbeComparableValue(item));
     }
     return value === undefined || value === null || String(value).trim() === '';
+  }
+
+  private resolveRuntimeFieldWriteContract(
+    contract: RuntimeFieldContract | null | undefined,
+    outcome: Record<string, any> | null | undefined,
+    requestPath?: string | null,
+  ) {
+    if (contract?.writeContract) {
+      return contract.writeContract;
+    }
+    if (!contract && !outcome) {
+      return null;
+    }
+    return {
+      mode: 'unknown',
+      target: {
+        selector: String(contract?.selector || outcome?.actualFieldSelector || outcome?.selector || '').trim() || null,
+        id: String(contract?.id || outcome?.actualFieldId || outcome?.fieldId || '').trim() || null,
+        name: String(contract?.name || outcome?.actualFieldName || outcome?.fieldName || '').trim() || null,
+        requestFieldName: String(contract?.requestFieldName || outcome?.requestFieldName || '').trim()
+          || this.inferRequestFieldNameFromEvidencePath(requestPath)
+          || null,
+      },
+      interactionProtocol: contract?.interactionProtocol || outcome?.interactionProtocol || null,
+      requestPatches: Array.isArray(contract?.requestPatches) ? contract.requestPatches : undefined,
+      valueSource: 'declared_input',
+      verified: requestPath ? true : undefined,
+      verifiedBy: requestPath ? 'request_binding' : 'unknown',
+    } as RuntimeFieldContract['writeContract'];
+  }
+
+  private resolveRuntimeFieldReadbackContract(
+    contract: RuntimeFieldContract | null | undefined,
+    outcome: Record<string, any> | null | undefined,
+    readbackPath?: string | null,
+  ) {
+    if (contract?.readbackContract) {
+      return contract.readbackContract;
+    }
+    if (!contract && !outcome) {
+      return null;
+    }
+    return {
+      mode: 'unknown',
+      target: {
+        selector: String(contract?.selector || outcome?.actualFieldSelector || outcome?.selector || '').trim() || null,
+        id: String(contract?.id || outcome?.actualFieldId || outcome?.fieldId || '').trim() || null,
+        name: String(contract?.name || outcome?.actualFieldName || outcome?.fieldName || '').trim() || null,
+        readbackPath: String(contract?.readbackPath || outcome?.readbackPath || '').trim() || readbackPath || null,
+      },
+      readbackProtocol: contract?.readbackProtocol || outcome?.readbackProtocol || null,
+      verifyStrategy: contract?.verifyStrategy || outcome?.verifyStrategy || undefined,
+      verified: typeof contract?.readbackVerified === 'boolean'
+        ? contract.readbackVerified
+        : typeof outcome?.readbackVerified === 'boolean'
+          ? outcome.readbackVerified
+          : readbackPath ? true : undefined,
+      verifiedBy: readbackPath ? 'business_query' : 'unknown',
+    } as RuntimeFieldContract['readbackContract'];
+  }
+
+  private inferRequestFieldNameFromEvidencePath(path: string | null | undefined) {
+    const normalized = String(path || '').trim();
+    if (!normalized) {
+      return null;
+    }
+    const bodyPath = normalized.replace(/^(body|query|headers)\./, '');
+    const parts = bodyPath.split('.').filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : null;
   }
 
   private collectBusinessRecordEvidence(
@@ -4090,21 +5540,23 @@ export class BootstrapRuntimeProbeValidationService {
         completionKind: completionKind || 'unknown',
       };
     }
-    const queryRecordIds = this.dedupeStrings([
-      String(queryRecord.submissionId || '').trim(),
-      String(queryRecord.businessRecordId || '').trim(),
-      String(queryRecord.recordId || '').trim(),
-      String(queryStatusDetail.submissionId || '').trim(),
-      String(queryStatusDetail.businessRecordId || '').trim(),
-      String(queryPacketOutput.submissionId || '').trim(),
-      String(queryPacketOutput.businessRecordId || '').trim(),
+    const queryRecordIds = this.collectExternalRecordIds([
+      queryRecord.submissionId,
+      queryRecord.businessRecordId,
+      queryRecord.recordId,
+      ...this.asStringArray(queryRecord.businessRecordIds),
+      queryStatusDetail.submissionId,
+      queryStatusDetail.businessRecordId,
+      ...this.asStringArray(queryStatusDetail.businessRecordIds),
+      queryPacketOutput.submissionId,
+      queryPacketOutput.businessRecordId,
+      ...this.asStringArray(queryPacketOutput.businessRecordIds),
     ]);
-    const submitRecordIds = this.dedupeStrings([
-      String(submitRecord.submissionId || '').trim(),
-      String(submitRecord.businessRecordId || '').trim(),
-      String(submitRecord.recordId || '').trim(),
+    const submitRecordIds = this.collectExternalRecordIds([
+      submitRecord.submissionId,
+      submitRecord.businessRecordId,
+      submitRecord.recordId,
       ...this.asStringArray(submitMetadata.businessRecordIds),
-      ...this.asStringArray(submitMetadata.candidateCorrelationRecordIds),
       String(submitResponseData.submissionId || '').trim(),
       String(submitResponseData.businessRecordId || '').trim(),
       String(submitResponseData.recordId || '').trim(),
@@ -4121,9 +5573,10 @@ export class BootstrapRuntimeProbeValidationService {
     const queryConfirmed = Boolean(
       queryResult?.packet?.success === true
       && String(queryRecord.status || '').trim().toLowerCase() !== 'error'
+      && queryRecordIds.length > 0
       && this.hasExplicitBusinessRecordSignal(queryRecord, queryStatusDetail, queryPacketOutput)
     );
-    const hasBusinessRecord = queryConfirmed;
+    const hasBusinessRecord = queryConfirmed || submitHasBusinessTruth;
     return {
       hasBusinessRecord,
       recordIds: hasBusinessRecord ? this.dedupeStrings([...queryRecordIds, ...submitRecordIds]) : [],
@@ -4131,6 +5584,14 @@ export class BootstrapRuntimeProbeValidationService {
       submitConfirmed: submitHasBusinessTruth,
       completionKind: completionKind || 'unknown',
     };
+  }
+
+  private collectExternalRecordIds(values: unknown[]) {
+    return this.dedupeStrings(
+      values
+        .map((value) => normalizeExternalSubmissionId(value))
+        .filter(Boolean),
+    );
   }
 
   private hasExplicitBusinessRecordSignal(
@@ -4233,6 +5694,38 @@ export class BootstrapRuntimeProbeValidationService {
     return extractedValues && typeof extractedValues === 'object' && !Array.isArray(extractedValues)
       ? extractedValues as Record<string, any>
       : null;
+  }
+
+  private resolveDefinitionFromExecution(
+    execution: DeliverySubmitExecutionResult,
+  ): Record<string, any> | null {
+    const submitMetadata = this.asRecord(execution.submitResult?.metadata);
+    const candidates = [
+      submitMetadata.pageFlowDefinition,
+      submitMetadata.definition,
+      this.asRecord(submitMetadata.runtimeManifest).definition,
+    ];
+    for (const candidate of candidates) {
+      const record = this.asRecord(candidate);
+      if (Object.keys(record).length > 0) {
+        return record;
+      }
+    }
+    return null;
+  }
+
+  private resolveExecutionProcessCode(
+    execution: DeliverySubmitExecutionResult,
+  ) {
+    const definition = this.resolveDefinitionFromExecution(execution);
+    return String(definition?.processCode || definition?.code || '').trim();
+  }
+
+  private resolveExecutionProcessName(
+    execution: DeliverySubmitExecutionResult,
+  ) {
+    const definition = this.resolveDefinitionFromExecution(execution);
+    return String(definition?.processName || definition?.name || '').trim();
   }
 
   private resolveFieldOutcome(fieldOutcomes: Record<string, any>, item: {
@@ -4448,7 +5941,7 @@ export class BootstrapRuntimeProbeValidationService {
       }>;
   }
 
-  private mapUnexpectedProbeFailureType(error: unknown): string {
+  private mapUnexpectedProbeFailureType(error: unknown): BootstrapRuntimeProbeFailureType {
     const message = String((error as any)?.message || '').trim();
     const classifiedRuntimeError = this.classifyRuntimeProbeFailureMessage(message);
     if (classifiedRuntimeError) {
@@ -4475,7 +5968,9 @@ export class BootstrapRuntimeProbeValidationService {
     return 'unknown';
   }
 
-  private classifyRuntimeProbeFailureMessage(message: string): string | null {
+  private classifyRuntimeProbeFailureMessage(
+    message: string,
+  ): Extract<BootstrapRuntimeProbeFailureType, 'locator_missing' | 'probe_timeout'> | null {
     const normalized = String(message || '').trim();
     if (!normalized) {
       return null;
@@ -4496,7 +5991,7 @@ export class BootstrapRuntimeProbeValidationService {
     accessMode: 'api' | 'page_flow';
     definition?: Record<string, any>;
     reason: string;
-    failureType: string;
+    failureType: BootstrapRuntimeProbeFailureType;
     diagnostics?: Record<string, any>;
     probeAttempts?: BootstrapRuntimeProbeAttempt[];
   }): BootstrapRuntimeProbeResult {
@@ -4564,6 +6059,7 @@ export class BootstrapRuntimeProbeValidationService {
       failureType: input.failureType,
       repairable: input.failureType === 'missing_submit'
         || input.failureType === 'param_error'
+        || input.failureType === 'field_verification_incomplete'
         || input.failureType === 'locator_missing'
         || input.failureType === 'probe_timeout',
       probeAttempts: input.probeAttempts,

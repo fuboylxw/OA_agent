@@ -248,18 +248,19 @@ export class UrlNetworkSubmitService {
       && (execution.businessRecordSignals.length > 0 || execution.businessRecordIds.length > 0);
     const summary = this.resolveSummary(input, success, responseMetadata.message);
     const artifactRefs = this.toArtifactRefs(preflight.snapshots);
+    const completionKind = execution.responseDefinition?.completionKind || requestDef?.completionKind;
     const metadata = {
       ...sanitizeStructuredData({
       mode: 'url-network',
       action: input.action,
-      completionKind: execution.responseDefinition?.completionKind || requestDef?.completionKind || 'submitted',
+      ...(completionKind ? { completionKind } : {}),
       connectorId: input.connectorId,
       flowCode: input.processCode,
       jumpUrl: input.context.ticket.jumpUrl,
       request: {
         method: execution.request.method,
         url: execution.request.url,
-        completionKind: execution.responseDefinition?.completionKind || requestDef?.completionKind || 'submitted',
+        ...(completionKind ? { completionKind } : {}),
         query: execution.request.params,
         headers: this.maskHeaders(execution.request.headers),
         body: this.maskBody(execution.request.data),
@@ -769,7 +770,7 @@ export class UrlNetworkSubmitService {
           requestedProvider: result.requestedProvider,
         },
         snapshots: result.snapshots,
-        finalSnapshot: this.summarizePreflightSnapshot(result.finalSnapshot),
+        finalSnapshot: this.clonePreflightSnapshot(result.finalSnapshot),
         executedSteps: this.summarizePreflightSteps(result.executedSteps),
         errorMessage: result.errorMessage || 'URL preflight failed',
       };
@@ -787,7 +788,7 @@ export class UrlNetworkSubmitService {
         requestedProvider: result.requestedProvider,
       },
       snapshots: result.snapshots,
-      finalSnapshot: this.summarizePreflightSnapshot(result.finalSnapshot),
+      finalSnapshot: this.clonePreflightSnapshot(result.finalSnapshot),
       executedSteps: this.summarizePreflightSteps(result.executedSteps),
     };
   }
@@ -2578,7 +2579,7 @@ export class UrlNetworkSubmitService {
         session: sanitizeStructuredData(preflight.session),
         snapshots: sanitizeStructuredData(preflight.snapshots),
         executedSteps: sanitizeStructuredData(preflight.executedSteps),
-        finalSnapshot: sanitizeStructuredData(preflight.finalSnapshot),
+        finalSnapshot: this.clonePreflightSnapshot(preflight.finalSnapshot),
         errorMessage: preflight.errorMessage,
       },
     };
@@ -2617,6 +2618,13 @@ export class UrlNetworkSubmitService {
       dialogCount: Array.isArray(snapshot.dialogs) ? snapshot.dialogs.length : undefined,
       interactiveElementCount: Array.isArray(snapshot.interactiveElements) ? snapshot.interactiveElements.length : undefined,
     };
+  }
+
+  private clonePreflightSnapshot(snapshot: any) {
+    if (!snapshot || typeof snapshot !== 'object') {
+      return undefined;
+    }
+    return JSON.parse(JSON.stringify(snapshot));
   }
 
   private sanitizePreflightValues(value: Record<string, any>) {

@@ -269,6 +269,11 @@ describe('BrowserTaskRuntime', () => {
     }));
   });
 
+  it('does not treat upload as a generic scope-sensitive step', () => {
+    const runtime = new BrowserTaskRuntime();
+    expect((runtime as any).isScopeSensitiveStep({ type: 'upload' })).toBe(false);
+  });
+
   it('fails a browser step on its own deadline instead of waiting for the whole probe', async () => {
     jest.useFakeTimers();
     const runtime = new BrowserTaskRuntime();
@@ -1628,6 +1633,99 @@ describe('BrowserTaskRuntime', () => {
         status: 'failed',
       }),
     ]));
+  });
+
+  it('aborts browser initialization when the outer runtime deadline is already nearly exhausted', async () => {
+    const runtime = new BrowserTaskRuntime();
+    const session = {
+      sessionId: 'session-init-budget',
+      provider: 'stub',
+      requestedProvider: 'stub',
+      warnings: [],
+      headless: true,
+    } as any;
+    const tab = {
+      tabId: 'tab-init-budget',
+      action: 'submit',
+      url: 'about:blank',
+      title: 'start',
+      history: [],
+      pageVersion: 0,
+      payload: {
+        formData: {},
+      },
+      extractedValues: {},
+      artifacts: {},
+      uploads: [],
+    } as any;
+    const adapter = {
+      provider: 'stub',
+      initialize: jest.fn().mockResolvedValue(undefined),
+      dispose: jest.fn().mockResolvedValue(undefined),
+      navigate: jest.fn().mockResolvedValue(undefined),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+      input: jest.fn().mockResolvedValue(undefined),
+      select: jest.fn().mockResolvedValue(undefined),
+      upload: jest.fn().mockResolvedValue(undefined),
+      extract: jest.fn().mockResolvedValue(''),
+      download: jest.fn().mockResolvedValue(undefined),
+      screenshot: jest.fn().mockResolvedValue(undefined),
+      click: jest.fn().mockResolvedValue(undefined),
+      capturePage: jest.fn().mockResolvedValue(undefined),
+    };
+    const stage = jest.fn();
+
+    (runtime as any).sessionManager.createSession = jest.fn().mockReturnValue(session);
+    (runtime as any).sessionManager.getActiveTab = jest.fn().mockReturnValue(tab);
+    (runtime as any).engineFactory.create = jest.fn().mockReturnValue({
+      adapter,
+      warnings: [],
+    });
+
+    const result = await runtime.run({
+      action: 'submit',
+      flow: buildFlow({
+        processCode: 'generic_submit',
+        processName: 'Generic Submit',
+        actions: {
+          submit: {
+            steps: [
+              {
+                type: 'goto',
+                target: { kind: 'url', value: 'http://127.0.0.1:8000/form' },
+                description: 'Open form',
+              },
+            ],
+          },
+        },
+      }),
+      runtime: {
+        executorMode: 'browser',
+        browserProvider: 'stub',
+        headless: true,
+        timeoutMs: 60000,
+      },
+      payload: {
+        formData: {},
+      },
+      ticket: {
+        jumpUrl: 'http://127.0.0.1:8000/form',
+      },
+      runtimeObserver: {
+        deadlineAtMs: Date.now() + 500,
+        stage,
+      },
+    });
+
+    expect(adapter.initialize).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.errorMessage).toContain('Browser step timed out');
+    expect(stage).toHaveBeenCalledWith(
+      'browser_task_submit_started',
+      expect.objectContaining({
+        provider: 'stub',
+      }),
+    );
   });
 
   it('reuses a successful repaired selector for later steps with the same stable field identity', async () => {

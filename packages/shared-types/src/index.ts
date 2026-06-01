@@ -1582,7 +1582,9 @@ export function normalizeDirectLinkPageFlowDefinition(input: {
     submitSteps,
     preflightSteps,
   );
-  const normalizedPreflightSteps = withDirectLinkCaptureCompletionKind(preflightSteps, completionKind);
+  const normalizedPreflightSteps = completionKind
+    ? withDirectLinkCaptureCompletionKind(preflightSteps, completionKind)
+    : preflightSteps;
   const browserProvider = normalizeBrowserProvider(runtime.browserProvider) || 'playwright';
   const snapshotMode = normalizeSnapshotMode(runtime.snapshotMode) || 'structured-text';
   const successMode = normalizeSuccessMode(existingNetworkSubmit.successMode) || 'http2xx';
@@ -1601,7 +1603,7 @@ export function normalizeDirectLinkPageFlowDefinition(input: {
       method: String(existingNetworkSubmit.method || '').trim() || '{{preflight.submitCapture.method}}',
       bodyMode: String(existingNetworkSubmit.bodyMode || '').trim() || '{{preflight.submitBodyMode}}',
       successMode,
-      completionKind,
+      ...(completionKind ? { completionKind } : {}),
       headers: {
         Origin: '{{preflight.submitOrigin}}',
         Referer: '{{jumpUrl}}',
@@ -1619,7 +1621,7 @@ export function normalizeDirectLinkPageFlowDefinition(input: {
       nextRuntime.networkStatus = {
         ...(existingNetworkStatus as Record<string, any>),
         url: existingStatusUrl,
-        completionKind,
+        ...(completionKind ? { completionKind } : {}),
       } as PageNetworkRequestDefinition;
     }
   }
@@ -2515,7 +2517,7 @@ function resolveDirectLinkCompletionKind(
   explicitValue: unknown,
   submitSteps: PageStepDefinition[],
   preflightSteps: PageStepDefinition[],
-): 'draft' | 'submitted' {
+): 'draft' | 'submitted' | undefined {
   const captureKind = inferDirectLinkCompletionKindFromCapture(preflightSteps);
   if (captureKind) {
     return captureKind;
@@ -2526,7 +2528,7 @@ function resolveDirectLinkCompletionKind(
     return explicitKind;
   }
 
-  return inferDirectLinkCompletionKind(submitSteps, preflightSteps) || 'submitted';
+  return inferDirectLinkCompletionKind(submitSteps, preflightSteps);
 }
 
 function inferDirectLinkCompletionKind(

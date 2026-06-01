@@ -1,6 +1,7 @@
 import type { BrowserSnapshotElement } from '@uniflow/shared-types';
 import { z } from 'zod';
 import type { InferenceLlmClient, InferenceTraceContext } from './system-inference';
+import { isLlmScopeCircuitOpen, recordLlmScopeFailure } from './llm-failure-circuit';
 
 const BrowserUploadLocatorSchema = z.object({
   canResolve: z.boolean(),
@@ -60,6 +61,9 @@ export class BrowserUploadLocatorInferenceEngine {
 
   async infer(input: BrowserUploadLocatorInput): Promise<BrowserUploadLocatorJudgement> {
     const heuristic = inferBrowserUploadLocatorHeuristically(input);
+    if (heuristic.canResolve && heuristic.confidence >= 0.9) {
+      return heuristic;
+    }
     const llm = await this.tryInferWithLLM(input, heuristic);
     if (!llm) {
       return heuristic;
@@ -90,7 +94,11 @@ export class BrowserUploadLocatorInferenceEngine {
     input: BrowserUploadLocatorInput,
     heuristic: BrowserUploadLocatorJudgement,
   ): Promise<(z.infer<typeof BrowserUploadLocatorSchema> & { model?: string; usage?: BrowserUploadLocatorJudgement['usage'] }) | null> {
+    const traceScope = input.trace?.scope || 'compat.browser_upload_locator';
     if (!this.llmClient) {
+      return null;
+    }
+    if (isLlmScopeCircuitOpen(traceScope)) {
       return null;
     }
 
@@ -124,7 +132,7 @@ export class BrowserUploadLocatorInferenceEngine {
         },
       ], {
         trace: {
-          scope: input.trace?.scope || 'compat.browser_upload_locator',
+          scope: traceScope,
           traceId: input.trace?.traceId,
           tenantId: input.trace?.tenantId,
           userId: input.trace?.userId,
@@ -147,7 +155,8 @@ export class BrowserUploadLocatorInferenceEngine {
         model: response.model,
         usage: response.usage,
       };
-    } catch {
+    } catch (error) {
+      recordLlmScopeFailure(traceScope, error);
       return null;
     }
   }
@@ -249,6 +258,11 @@ export class BrowserUploadLocatorInferenceEngine {
 export function inferBrowserUploadLocatorHeuristically(
   input: BrowserUploadLocatorInput,
 ): BrowserUploadLocatorJudgement {
+  const singleCandidate = tryResolveSingleUploadCandidate(input);
+  if (singleCandidate) {
+    return singleCandidate;
+  }
+
   const candidates = collectUploadCandidates(input);
   const best = candidates[0];
   if (!best || best.score < 0.9) {
@@ -269,6 +283,44 @@ export function inferBrowserUploadLocatorHeuristically(
     matchedCandidateId: best.candidate.candidateId,
     confidence: clamp(best.score, 0, 0.99),
     reasoning: dedupeStrings(best.reasons),
+    source: 'heuristic',
+    llmSucceeded: false,
+  };
+}
+
+function tryResolveSingleUploadCandidate(
+  input: BrowserUploadLocatorInput,
+): BrowserUploadLocatorJudgement | null {
+  const candidates = input.candidates || [];
+  if (candidates.length !== 1) {
+    return null;
+  }
+
+  const candidate = candidates[0];
+  const hasEvidence = Boolean(
+    candidate.requestFieldName
+    || candidate.inputName
+    || candidate.inputId
+    || candidate.directMeta
+    || candidate.nearbyText,
+  );
+  if (!hasEvidence) {
+    return null;
+  }
+
+  const reasoning = ['当前页面仅发现一个上传控件候选，直接绑定该 file input'];
+  if (candidate.fileInputCountInScope === 1) {
+    reasoning.push('候选所在作用域内也仅有一个 file input');
+  }
+  if (candidate.scopeDescription) {
+    reasoning.push(`候选作用域: ${candidate.scopeDescription}`);
+  }
+
+  return {
+    canResolve: true,
+    matchedCandidateId: candidate.candidateId,
+    confidence: candidate.fileInputCountInScope === 1 ? 0.93 : 0.86,
+    reasoning,
     source: 'heuristic',
     llmSucceeded: false,
   };

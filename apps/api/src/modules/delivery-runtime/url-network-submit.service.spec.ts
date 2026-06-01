@@ -150,7 +150,167 @@ describe('UrlNetworkSubmitService', () => {
           ]),
           finalSnapshot: expect.objectContaining({
             snapshotId: 'snapshot-timeout',
-            formCount: 1,
+            forms: expect.arrayContaining([
+              expect.objectContaining({
+                id: 'form-1',
+              }),
+            ]),
+            interactiveElements: [],
+          }),
+        }),
+      }),
+    }));
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('retains full preflight finalSnapshot structure for downstream runtime probing when browser preflight fails', async () => {
+    const request = jest.fn();
+    mockedAxios.create.mockReturnValue({
+      request,
+    } as any);
+    const runtime = {
+      run: jest.fn().mockResolvedValue({
+        success: false,
+        errorMessage: 'Locator is not a native <select> element and no matching selectable option could be resolved',
+        sessionId: 'browser-choice-1',
+        provider: 'playwright',
+        requestedProvider: 'playwright',
+        snapshots: [{
+          snapshotId: 'snapshot-choice-1',
+          title: 'Seal Form',
+          url: 'https://oa.example.com/form/seal',
+        }],
+        finalSnapshot: {
+          snapshotId: 'snapshot-choice-1',
+          title: 'Seal Form',
+          url: 'https://oa.example.com/form/seal',
+          forms: [{
+            id: 'form-main',
+            name: 'Seal Form',
+            fieldRefs: ['e74'],
+            fields: [{
+              ref: 'e74',
+              label: '用印类型',
+              fieldKey: 'field_3',
+              required: true,
+            }],
+          }],
+          regions: [{
+            id: 'main',
+            role: 'main',
+            name: '主操作区',
+            summary: '用于填写表单',
+            elementRefs: ['e74'],
+          }],
+          dialogs: [],
+          interactiveElements: [{
+            ref: 'e74',
+            role: 'checkbox',
+            label: '用印类型',
+            fieldKey: 'field_3',
+            selector: '#seal-type',
+            regionId: 'main',
+            targetHints: [{
+              kind: 'url',
+              label: 'scope:frame',
+              value: 'https://oa.example.com/form/seal-frame',
+            }],
+          }],
+        },
+        executedSteps: [{
+          index: 5,
+          type: 'select',
+          status: 'failed',
+          fieldKey: 'field_3',
+          targetKind: 'element_ref',
+          description: '勾选 用印类型',
+          errorMessage: 'Locator is not a native <select> element and no matching selectable option could be resolved',
+        }],
+        extractedValues: {
+          fieldProbeAttempts: [{
+            fieldKey: 'field_3',
+            elementRef: 'e74',
+            protocol: 'choice_click',
+            success: false,
+          }],
+        },
+        warnings: [],
+      }),
+    };
+    const service = new UrlNetworkSubmitService(runtime as any);
+
+    const error = await service.execute({
+      action: 'submit',
+      connectorId: 'connector-1',
+      processCode: GENERIC_CHOICE_PROCESS_CODE,
+      processName: GENERIC_CHOICE_PROCESS_NAME,
+      payload: {
+        formData: {
+          [GENERIC_CHOICE_FIELD_KEY]: `${GENERIC_CHOICE_OPTION_A}、${GENERIC_CHOICE_OPTION_B}`,
+        },
+      },
+      context: {
+        path: 'url',
+        action: 'submit',
+        authConfig: {},
+        ticket: {
+          jumpUrl: 'https://oa.example.com/form/seal',
+        },
+        runtime: {
+          browserProvider: 'playwright',
+          preflight: {
+            steps: [
+              { type: 'goto', value: 'https://oa.example.com/form/seal' },
+              { type: 'select', fieldKey: 'field_3', target: { kind: 'element_ref', value: 'e74' } },
+            ],
+          },
+          networkSubmit: {
+            url: '{{preflight.submitCapture.action}}',
+            method: '{{preflight.submitCapture.method}}',
+          },
+        },
+        navigation: {},
+        pageFlow: {
+          processCode: GENERIC_CHOICE_PROCESS_CODE,
+          processName: GENERIC_CHOICE_PROCESS_NAME,
+          definition: {
+            processCode: GENERIC_CHOICE_PROCESS_CODE,
+            processName: GENERIC_CHOICE_PROCESS_NAME,
+          },
+        },
+      } as any,
+    }).catch((caught) => caught);
+
+    expect(error).toEqual(expect.objectContaining({
+      diagnostics: expect.objectContaining({
+        preflight: expect.objectContaining({
+          finalSnapshot: expect.objectContaining({
+            snapshotId: 'snapshot-choice-1',
+            interactiveElements: expect.arrayContaining([
+              expect.objectContaining({
+                ref: 'e74',
+                role: 'checkbox',
+                fieldKey: 'field_3',
+                selector: '#seal-type',
+                targetHints: expect.arrayContaining([
+                  expect.objectContaining({
+                    kind: 'url',
+                    label: 'scope:frame',
+                    value: 'https://oa.example.com/form/seal-frame',
+                  }),
+                ]),
+              }),
+            ]),
+            forms: expect.arrayContaining([
+              expect.objectContaining({
+                id: 'form-main',
+              }),
+            ]),
+            regions: expect.arrayContaining([
+              expect.objectContaining({
+                id: 'main',
+              }),
+            ]),
           }),
         }),
       }),
@@ -284,6 +444,8 @@ describe('UrlNetworkSubmitService', () => {
       success: true,
       submissionId: 'REQ-1001',
     });
+    expect(result.submitResult?.metadata?.completionKind).toBeUndefined();
+    expect(result.submitResult?.metadata?.request?.completionKind).toBeUndefined();
     expect(result.summary).toBe('提交成功');
     expect(result.artifactRefs).toEqual([
       {
@@ -844,6 +1006,10 @@ describe('UrlNetworkSubmitService', () => {
       success: true,
     }));
     expect(result.submitResult?.metadata).toEqual(expect.objectContaining({
+      completionKind: 'draft',
+      request: expect.objectContaining({
+        completionKind: 'draft',
+      }),
       businessTruth: expect.objectContaining({
         status: 'positive',
         signals: expect.arrayContaining(['response.terminalBusinessRecordId']),

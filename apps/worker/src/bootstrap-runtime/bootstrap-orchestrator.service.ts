@@ -24,6 +24,8 @@ type RuntimeValidationInputResult = {
   submit?: unknown;
   query?: unknown;
   runtimeFieldContracts?: BootstrapRuntimeFieldContractArtifact[];
+  fieldContracts?: Array<Record<string, any>>;
+  flowBlueprint?: Record<string, any> | null;
   declaredFieldCoverage?: Array<Record<string, any>>;
   fieldProbeResults?: Array<Record<string, any>>;
   fieldProbeSummary?: Record<string, any>;
@@ -222,6 +224,7 @@ export class BootstrapOrchestratorService {
   }): Promise<{
     runtimeEvidence: BootstrapRuntimeEvidence;
     decision: BootstrapValidationDecision;
+    updatedFlowModels: BootstrapFlowModelArtifact[];
   }> {
     const runtimeTask = await this.taskService.createTaskRun({
       bootstrapJobId: input.bootstrapJobId,
@@ -318,6 +321,7 @@ export class BootstrapOrchestratorService {
       return {
         runtimeEvidence,
         decision,
+        updatedFlowModels,
       };
     } catch (error: any) {
       await this.taskService.failTaskRun(runtimeTask.id, error.message || 'runtime_evidence_failed').catch(() => undefined);
@@ -334,6 +338,8 @@ export class BootstrapOrchestratorService {
     decision: BootstrapValidationDecision;
     runtimeContract: BootstrapRuntimeContract;
     publishableFlowCodes: string[];
+    runtimeReachableFlowCodes: string[];
+    contractIncompleteFlowCodes: string[];
     blockedFlowCodes: string[];
   }> {
     const gate = await this.evaluateRuntimeValidationGate({
@@ -350,11 +356,14 @@ export class BootstrapOrchestratorService {
         failureType: result.failureType,
         reason: result.reason,
         runtimeFieldContracts: result.runtimeFieldContracts,
+        fieldContracts: result.fieldContracts,
+        flowBlueprint: result.flowBlueprint,
         fieldProbeSummary: result.fieldProbeSummary,
         fieldProbeResults: result.fieldProbeResults,
         businessRecordEvidence: result.businessRecordEvidence,
       })),
       flowModels: input.flowModels,
+      flowModelsOverride: gate.updatedFlowModels,
     });
 
     return {
@@ -362,6 +371,8 @@ export class BootstrapOrchestratorService {
       decision: gate.decision,
       runtimeContract,
       publishableFlowCodes: runtimeContract.publishableFlowCodes,
+      runtimeReachableFlowCodes: runtimeContract.runtimeReachableFlowCodes,
+      contractIncompleteFlowCodes: runtimeContract.contractIncompleteFlowCodes,
       blockedFlowCodes: runtimeContract.blockedFlowCodes,
     };
   }
@@ -375,11 +386,14 @@ export class BootstrapOrchestratorService {
       failureType?: string;
       reason?: string;
       runtimeFieldContracts?: Array<Record<string, any>>;
+      fieldContracts?: Array<Record<string, any>>;
+      flowBlueprint?: Record<string, any> | null;
       fieldProbeSummary?: Record<string, any>;
       fieldProbeResults?: Array<Record<string, any>>;
       businessRecordEvidence?: Record<string, any>;
     }>;
     flowModels?: BootstrapFlowModelArtifact[];
+    flowModelsOverride?: BootstrapFlowModelArtifact[];
   }): Promise<BootstrapRuntimeContract> {
     const publishTask = await this.taskService.createTaskRun({
       bootstrapJobId: input.bootstrapJobId,
@@ -393,7 +407,7 @@ export class BootstrapOrchestratorService {
       const runtimeContract = this.publisher.buildRuntimeContract({
         decision: input.decision,
         validationResults: input.validationResults,
-        flowModels: input.flowModels,
+        flowModels: input.flowModelsOverride || input.flowModels,
       });
       await this.artifactService.createArtifact({
         bootstrapJobId: input.bootstrapJobId,
@@ -417,6 +431,10 @@ export class BootstrapOrchestratorService {
     reason: string;
     failedProcessCodes?: string[];
     publishedCount?: number;
+    publishableFlowCodes?: string[];
+    runtimeReachableFlowCodes?: string[];
+    contractIncompleteFlowCodes?: string[];
+    blockedFlowCodes?: string[];
   }): Promise<BootstrapValidationDecision> {
     const decision = this.criticAgent.evaluateRuntimeOutcome(input);
     await this.artifactService.createArtifact({

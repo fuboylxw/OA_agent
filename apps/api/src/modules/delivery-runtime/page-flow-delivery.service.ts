@@ -387,7 +387,8 @@ export class PageFlowDeliveryService {
       snapshotCount: executionResult.snapshots?.length || 0,
     });
 
-    const metadata = sanitizeStructuredData({
+    const metadata = {
+      ...sanitizeStructuredData({
       ...executionResult,
       mode: executorMode,
       action,
@@ -397,7 +398,11 @@ export class PageFlowDeliveryService {
       preflight: {
         extractedValues: executionResult.extractedValues || {},
       },
-    });
+      }),
+      ...(executionResult.finalSnapshot
+        ? { finalSnapshot: this.cloneRuntimeSnapshot(executionResult.finalSnapshot) }
+        : {}),
+    };
     const artifactRefs = this.toArtifactRefs(executionResult.snapshots);
     const summary = executionResult.message
       || `${input.processName} ${action === 'submit' ? 'submitted' : 'status queried'} through ${input.path}`;
@@ -564,6 +569,13 @@ export class PageFlowDeliveryService {
     }
     const normalized = String(value).trim();
     return normalized || undefined;
+  }
+
+  private cloneRuntimeSnapshot<T>(snapshot: T): T | undefined {
+    if (!snapshot || typeof snapshot !== 'object') {
+      return undefined;
+    }
+    return JSON.parse(JSON.stringify(snapshot));
   }
 
   private toArtifactRefs(snapshots: Array<{ snapshotId: string; title?: string; url?: string }> | undefined) {

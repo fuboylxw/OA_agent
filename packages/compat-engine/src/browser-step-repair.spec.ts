@@ -1,7 +1,12 @@
 import type { BrowserPageSnapshot } from '@uniflow/shared-types';
 import { BrowserStepRepairEngine, inferBrowserStepRepairHeuristically } from './browser-step-repair';
+import { resetLlmFailureCircuitsForTest } from './llm-failure-circuit';
 
 describe('BrowserStepRepairEngine', () => {
+  afterEach(() => {
+    resetLlmFailureCircuitsForTest();
+  });
+
   it('does not semantically rebind a failed field step without llm judgement', async () => {
     const snapshot = buildSnapshot([
       {
@@ -138,6 +143,72 @@ describe('BrowserStepRepairEngine', () => {
     expect(result.repairedStep?.selector).toBe('.workflow-send');
     expect(result.repairedStep?.target?.kind).toBe('element_ref');
     expect(result.repairedStep?.target?.value).toBe('e10');
+  });
+
+  it('does not attempt generic llm repair for upload steps', async () => {
+    const fakeClient = {
+      chat: jest.fn(),
+    };
+
+    const result = await new BrowserStepRepairEngine(fakeClient as any).repair({
+      step: {
+        type: 'upload',
+        selector: '#upload',
+        fieldKey: 'field_upload',
+        description: '上传附件',
+      },
+      reason: 'upload locator unresolved',
+      snapshot: buildSnapshot([
+        {
+          ref: 'e1',
+          role: 'upload',
+          selector: '#upload',
+          fieldKey: 'field_upload',
+          label: '材料附件',
+        },
+      ]),
+    });
+
+    expect(fakeClient.chat).not.toHaveBeenCalled();
+    expect(result.canRepair).toBe(false);
+  });
+
+  it('opens a short circuit after llm quota failures', async () => {
+    const error: any = new Error('Request failed with status code 402');
+    error.response = { status: 402 };
+    const fakeClient = {
+      chat: jest.fn().mockRejectedValue(error),
+    };
+    const engine = new BrowserStepRepairEngine(fakeClient as any);
+    const input = {
+      step: {
+        type: 'click',
+        selector: '#submit',
+        description: '点击提交',
+      },
+      reason: 'selector not found',
+      snapshot: buildSnapshot([
+        {
+          ref: 'e10',
+          role: 'button',
+          selector: '.workflow-send',
+          text: '发送',
+          label: '发送',
+        },
+        {
+          ref: 'e11',
+          role: 'button',
+          selector: '.workflow-save',
+          text: '保存',
+          label: '保存',
+        },
+      ]),
+    } as const;
+
+    await engine.repair(input);
+    await engine.repair(input);
+
+    expect(fakeClient.chat).toHaveBeenCalledTimes(1);
   });
 
   it('prefers the concrete option element when the user selected a specific value', async () => {

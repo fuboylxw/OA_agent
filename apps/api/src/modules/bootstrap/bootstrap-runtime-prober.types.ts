@@ -3,7 +3,7 @@ import type {
   DeliverySubmitExecutionResult,
 } from '../delivery-runtime/delivery-agent.types';
 import type { RuntimeExecutionObserver } from '../delivery-runtime/runtime-execution-observer';
-import type { DeliveryPath, RuntimeFieldContract } from '@uniflow/shared-types';
+import type { DeliveryPath, RuntimeFieldContract, RuntimeFieldOptionBinding } from '@uniflow/shared-types';
 import type { PageFlowFieldProbeAttempt } from '../adapter-runtime/page-flow-executor';
 
 export type BootstrapRuntimeProbeAttemptPhase = 'submit' | 'status_query' | 'field_probe';
@@ -44,15 +44,19 @@ export interface BootstrapRuntimeFieldProbeResult {
   declaredControlType?: string | null;
   probeStatus: BootstrapRuntimeFieldProbeStatus;
   controlFamily?: RuntimeFieldContract['controlFamily'] | null;
+  writeContract?: RuntimeFieldContract['writeContract'] | null;
+  readbackContract?: RuntimeFieldContract['readbackContract'] | null;
   interactionProtocol?: RuntimeFieldContract['interactionProtocol'] | null;
   readbackProtocol?: RuntimeFieldContract['readbackProtocol'] | null;
   strategyTried?: RuntimeFieldContract['probeStrategy'] | 'unknown' | null;
   verifyStrategy?: RuntimeFieldContract['verifyStrategy'] | 'unknown' | null;
   matchedRuntimeFieldKey?: string | null;
   outcomeState?: string | null;
+  uiReadbackVerified?: boolean;
   readbackVerified: boolean;
   requestVerified?: boolean;
   businessVerified?: boolean;
+  optionBindings?: RuntimeFieldOptionBinding[];
   requestPath?: string | null;
   readbackPath?: string | null;
   requestBound: boolean;
@@ -92,6 +96,53 @@ export interface BootstrapRuntimeFieldProbeSummary {
   businessVerifiedFields?: number;
   requestBoundOnlyFields: number;
   unverifiedHardFieldKeys: string[];
+}
+
+export interface BootstrapRuntimeFieldDependency {
+  fieldKey: string;
+  relation: 'depends_on' | 'activates' | 'rerenders_after_write';
+  targetFieldKey: string;
+  reason?: string | null;
+}
+
+export interface BootstrapRuntimeFieldContractArtifact {
+  fieldKey: string;
+  label?: string | null;
+  required: boolean;
+  role?: string | null;
+  declaredControlType?: string | null;
+  controlFamily?: RuntimeFieldContract['controlFamily'] | null;
+  interactionProtocol?: RuntimeFieldContract['interactionProtocol'] | null;
+  readbackProtocol?: RuntimeFieldContract['readbackProtocol'] | null;
+  verificationStatus: BootstrapRuntimeFieldProbeStatus;
+  truthLevel?: RuntimeFieldContract['truthLevel'] | null;
+  requestPath?: string | null;
+  readbackPath?: string | null;
+  writeContract?: RuntimeFieldContract['writeContract'] | null;
+  readbackContract?: RuntimeFieldContract['readbackContract'] | null;
+  requestBound: boolean;
+  readbackVerified: boolean;
+  requestVerified?: boolean;
+  businessVerified?: boolean;
+  optionBindings?: RuntimeFieldOptionBinding[];
+  systemResolved: boolean;
+  readonlyResolved: boolean;
+  matchedRuntimeFieldKey?: string | null;
+  outcomeState?: string | null;
+  evidence: string[];
+  blockingReason?: string | null;
+  dependencies?: BootstrapRuntimeFieldDependency[];
+}
+
+export interface BootstrapRuntimeFlowBlueprintArtifact {
+  processCode: string;
+  processName: string;
+  accessMode: 'page_flow' | 'api';
+  orderedFieldKeys: string[];
+  verifiedFieldKeys: string[];
+  unresolvedFieldKeys: string[];
+  definition: Record<string, any>;
+  uiHints: Record<string, any>;
 }
 
 export interface BootstrapRuntimeStatusDiscoveryOutcome {

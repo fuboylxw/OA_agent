@@ -4060,6 +4060,14 @@ const expectedFields = Array.isArray(options.expectedFields)
         label: normalizeText(field?.label || ''),
         value: values.join('、'),
         values,
+        controlType: normalizeText(field?.controlType || field?.type || ''),
+        multiple: field?.multiple === true,
+        selector: normalizeText(field?.selector || ''),
+        id: normalizeText(field?.id || ''),
+        name: normalizeText(field?.name || ''),
+        readbackPath: normalizeText(field?.readbackPath || ''),
+        interactionProtocol: normalizeText(field?.interactionProtocol || ''),
+        readbackProtocol: normalizeText(field?.readbackProtocol || ''),
       };
     })
     .filter((field) =>
@@ -4067,6 +4075,137 @@ const expectedFields = Array.isArray(options.expectedFields)
       && field.values.length > 0
       && field.values.every((value) => !/^\{\{.*\}\}$/.test(value)))
   : [];
+const compactText = (value) => normalizeText(value).replace(/\s+/g, '');
+const normalizeSelector = (value) => normalizeText(value);
+const isComplexExpectedField = (field) => {
+  const marker = [
+    field.controlType,
+    field.interactionProtocol,
+    field.readbackProtocol,
+  ].join(' ').toLowerCase();
+  return field.multiple === true
+    || /(checkbox|radio|select|choice|picker|file|upload|attachment)/i.test(marker);
+};
+const safeQueryAll = (doc, selector) => {
+  const normalized = normalizeSelector(selector);
+  if (!normalized || normalized === 'document.text') return [];
+  try {
+    return Array.from(doc.querySelectorAll(normalized)).filter(Boolean);
+  } catch {
+    return [];
+  }
+};
+const readAssociatedLabels = (node) => {
+  const labels = [];
+  try {
+    if (node?.labels) {
+      labels.push(...Array.from(node.labels).map((item) => item?.innerText || item?.textContent || ''));
+    }
+    const id = normalizeText(node?.id || node?.getAttribute?.('id') || '');
+    if (id) {
+      const doc = node.ownerDocument;
+      labels.push(...Array.from(doc?.querySelectorAll?.('label[for="' + id.replace(/"/g, '\\"') + '"]') || []).map((item) => item?.innerText || item?.textContent || ''));
+    }
+  } catch {
+    // Ignore label lookup failures.
+  }
+  return labels.map(normalizeText).filter(Boolean).join(' ');
+};
+const readElementValueText = (node) => {
+  if (!node) return '';
+  const tag = normalizeText(node.tagName || '').toLowerCase();
+  const type = normalizeText(node.type || node.getAttribute?.('type') || '').toLowerCase();
+  const parts = [];
+  if (tag === 'select') {
+    parts.push(...Array.from(node.selectedOptions || []).map((option) => [option.textContent, option.value].map(normalizeText).filter(Boolean).join(' ')));
+  } else if (tag === 'input' && type === 'file') {
+    parts.push(...Array.from(node.files || []).map((file) => normalizeText(file?.name || '')));
+    parts.push(normalizeText(String(node.value || '').split(/[\\/]/g).pop() || node.value || ''));
+  } else if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+    if (node.checked) {
+      parts.push(node.value, node.getAttribute?.('value') || '', readAssociatedLabels(node));
+    }
+  } else if ('value' in node) {
+    parts.push(node.value, node.getAttribute?.('value') || '');
+  }
+  parts.push(
+    node.getAttribute?.('data-value') || '',
+    node.getAttribute?.('title') || '',
+    node.getAttribute?.('aria-label') || '',
+    node.textContent || '',
+  );
+  return parts.map(normalizeText).filter(Boolean).join(' ');
+};
+const findFieldScope = (node) => {
+  if (!node) return null;
+  try {
+    return node.closest?.('[data-field], [data-field-key], [data-name], [role="group"], tr, li, section, article, form, .form-item, .field, .row, .cell, .item, .control, .attachment, .upload') || node.parentElement || node;
+  } catch {
+    return node.parentElement || node;
+  }
+};
+const readFieldScopeText = (node) => {
+  const scope = findFieldScope(node);
+  return [
+    readAssociatedLabels(node),
+    readElementValueText(node),
+    scope?.innerText || scope?.textContent || '',
+  ].map(normalizeText).filter(Boolean).join(' ');
+};
+const cssEscape = (value) => {
+  try {
+    return window.CSS?.escape ? window.CSS.escape(value) : value.replace(/["\\]/g, '\\$&');
+  } catch {
+    return value;
+  }
+};
+const collectTargetNodes = (doc, field) => {
+  const nodes = [];
+  const add = (items) => {
+    for (const item of items || []) {
+      if (item && !nodes.includes(item)) nodes.push(item);
+    }
+  };
+  add(safeQueryAll(doc, field.readbackPath));
+  add(safeQueryAll(doc, field.selector));
+  if (field.id) add(safeQueryAll(doc, '#' + cssEscape(field.id)));
+  if (field.name) add(safeQueryAll(doc, '[name="' + cssEscape(field.name) + '"]'));
+  if (field.label) {
+    const labelNodes = Array.from(doc.querySelectorAll('label, [aria-label], [title], th, td, dt, dd, div, span, li')).slice(0, 3000);
+    for (const labelNode of labelNodes) {
+      const labelText = normalizeText(labelNode.getAttribute?.('aria-label') || labelNode.getAttribute?.('title') || labelNode.innerText || labelNode.textContent || '');
+      if (!labelText || !compactText(labelText).includes(compactText(field.label))) continue;
+      const forId = normalizeText(labelNode.getAttribute?.('for') || '');
+      if (forId) add(safeQueryAll(doc, '#' + cssEscape(forId)));
+      add(Array.from(labelNode.querySelectorAll?.('input, textarea, select, [data-value], [contenteditable="true"]') || []));
+      const scope = findFieldScope(labelNode);
+      add(Array.from(scope?.querySelectorAll?.('input, textarea, select, [data-value], [contenteditable="true"]') || []));
+      if (scope) add([scope]);
+    }
+  }
+  return nodes.slice(0, 80);
+};
+const fieldValuesMatchText = (field, text) => {
+  const normalized = normalizeText(text);
+  const compact = compactText(normalized);
+  return Boolean(normalized) && field.values.every((value) => {
+    const expected = normalizeText(value);
+    const expectedCompact = compactText(expected);
+    return normalized.includes(expected) || (compact && expectedCompact && compact.includes(expectedCompact));
+  });
+};
+const findNearLabelSnippet = (pageText, field) => {
+  const label = normalizeText(field.label || '');
+  if (!label) return null;
+  const text = normalizeText(pageText);
+  const labelIndex = compactText(text).indexOf(compactText(label));
+  if (labelIndex < 0) return null;
+  const directIndex = text.indexOf(label);
+  const start = Math.max(0, (directIndex >= 0 ? directIndex : labelIndex) - 120);
+  const end = Math.min(text.length, (directIndex >= 0 ? directIndex : labelIndex) + label.length + 520);
+  const snippet = text.slice(start, end);
+  return fieldValuesMatchText(field, snippet) ? snippet : null;
+};
 const documents = [];
 const visitWindow = (targetWindow) => {
   try {
@@ -4120,19 +4259,66 @@ if (expectedFields.length > 0) {
   for (const doc of documents) {
     const pageText = normalizeText(doc.body?.innerText || doc.documentElement?.innerText || '');
     for (const field of expectedFields) {
-      if (!pageText || !field.values.every((value) => pageText.includes(value))) continue;
-      const key = field.fieldKey + '|document.text|' + field.value;
+      const candidateNodes = collectTargetNodes(doc, field);
+      let matched = false;
+      for (const node of candidateNodes) {
+        const text = readFieldScopeText(node);
+        if (!fieldValuesMatchText(field, text)) continue;
+        const source = node === doc.body || node === doc.documentElement
+          ? 'document.target'
+          : 'field.target';
+        const path = field.readbackPath || field.selector || field.id || field.name || field.label || source;
+        const key = field.fieldKey + '|' + source + '|' + path + '|' + field.value;
+        if (seenFieldEvidence.has(key)) {
+          matched = true;
+          break;
+        }
+        seenFieldEvidence.add(key);
+        fieldReadbackEvidence.push({
+          fieldKey: field.fieldKey,
+          label: field.label,
+          value: field.value,
+          values: field.values,
+          source,
+          path,
+          controlType: field.controlType,
+          text: text.slice(0, 600),
+          url: normalizeText(doc.location?.href || ''),
+        });
+        fieldReadbackPaths[field.fieldKey] = path;
+        matched = true;
+        break;
+      }
+      if (matched || !pageText) continue;
+
+      const nearLabelSnippet = findNearLabelSnippet(pageText, field);
+      const fallbackSource = nearLabelSnippet
+        ? 'document.text.near_label'
+        : isComplexExpectedField(field)
+          ? ''
+          : 'document.text';
+      const fallbackText = nearLabelSnippet || pageText;
+      if (!fallbackSource || !fieldValuesMatchText(field, fallbackText)) continue;
+      const firstValueIndex = pageText.indexOf(field.values[0] || field.value);
+      const snippet = nearLabelSnippet || pageText.slice(
+        Math.max(0, firstValueIndex - 80),
+        Math.min(pageText.length, firstValueIndex + field.value.length + 80),
+      );
+      const key = field.fieldKey + '|' + fallbackSource + '|' + field.value;
       if (seenFieldEvidence.has(key)) continue;
       seenFieldEvidence.add(key);
       fieldReadbackEvidence.push({
         fieldKey: field.fieldKey,
         label: field.label,
         value: field.value,
-        source: 'document.text',
-        text: pageText.slice(Math.max(0, pageText.indexOf(field.value) - 80), Math.min(pageText.length, pageText.indexOf(field.value) + field.value.length + 80)),
+        values: field.values,
+        source: fallbackSource,
+        path: fallbackSource,
+        controlType: field.controlType,
+        text: snippet.slice(0, 600),
         url: normalizeText(doc.location?.href || ''),
       });
-      fieldReadbackPaths[field.fieldKey] = 'document.text';
+      fieldReadbackPaths[field.fieldKey] = fallbackSource;
     }
   }
 }

@@ -28,12 +28,39 @@ describe('BootstrapPublisherService', () => {
               truthLevel: 'readback_verified',
               requestFieldName: 'field0001',
               requestPatches: [{ path: 'body.field0001', source: 'start_date' }],
+              writeContract: {
+                interactionDiagnostics: {
+                  kind: 'choice_group',
+                  strategy: 'resolved_container',
+                  requestedChoices: ['事假'],
+                },
+              },
               evidence: ['dom_binding', 'request_binding', 'readback_verified'],
               source: 'runtime_field_contracts',
               readbackVerified: true,
               verificationStatus: 'readback_verified',
             },
           ],
+          fieldContracts: [
+            {
+              fieldKey: 'start_date',
+              label: '开始日期',
+              verificationStatus: 'readback_verified',
+            },
+          ],
+          flowBlueprint: {
+            processCode: 'flow_leave',
+            processName: '请假申请',
+            accessMode: 'page_flow',
+            orderedFieldKeys: ['start_date'],
+            verifiedFieldKeys: ['start_date'],
+            unresolvedFieldKeys: [],
+            definition: {
+              processCode: 'flow_leave',
+              processName: '请假申请',
+            },
+            uiHints: {},
+          },
           businessRecordEvidence: {
             exists: true,
             recordIds: ['REQ-1001'],
@@ -109,11 +136,15 @@ describe('BootstrapPublisherService', () => {
 
     expect(contract.contractVersion).toBe('runtime_execution_contract.v1');
     expect(contract.publishableFlowCodes).toEqual(['flow_leave']);
+    expect(contract.runtimeReachableFlowCodes).toEqual(['flow_leave']);
+    expect(contract.contractIncompleteFlowCodes).toEqual([]);
     expect(contract.blockedFlowCodes).toContain('flow_guest');
     expect(contract.flowExecutionContracts).toEqual(expect.arrayContaining([
       expect.objectContaining({
         processCode: 'flow_leave',
         publishable: true,
+        runtimeReachable: true,
+        contractComplete: true,
         runtimeVerified: true,
         accessMode: 'url',
         networkFieldContracts: expect.arrayContaining([
@@ -121,6 +152,21 @@ describe('BootstrapPublisherService', () => {
             fieldKey: 'start_date',
             inputMode: 'network_patch',
             verificationStatus: 'runtime_verified',
+            interactionDiagnostics: expect.objectContaining({
+              kind: 'choice_group',
+              strategy: 'resolved_container',
+              requestedChoices: ['事假'],
+            }),
+          }),
+        ]),
+        interactionDigests: expect.arrayContaining([
+          expect.objectContaining({
+            fieldKey: 'start_date',
+            digest: expect.objectContaining({
+              kind: 'choice_group',
+              strategy: 'resolved_container',
+              requestedChoices: ['事假'],
+            }),
           }),
         ]),
         evidenceLedger: expect.arrayContaining([
@@ -128,6 +174,11 @@ describe('BootstrapPublisherService', () => {
             ref: 'field:start_date',
             kind: 'field',
             truthLevel: 'readback_verified',
+          }),
+          expect.objectContaining({
+            ref: 'interaction:start_date',
+            kind: 'field',
+            source: 'interaction_digest',
           }),
           expect.objectContaining({
             ref: 'query_status:learned_runtime',
@@ -139,6 +190,80 @@ describe('BootstrapPublisherService', () => {
             truthLevel: 'business_verified',
           }),
         ]),
+      }),
+    ]));
+    expect(contract.fieldContracts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        fieldKey: 'start_date',
+      }),
+    ]));
+    expect(contract.flowBlueprint).toEqual(expect.objectContaining({
+      processCode: 'flow_leave',
+      orderedFieldKeys: ['start_date'],
+    }));
+  });
+
+  it('preserves runtime reachable flows even when the batch is not publishable', () => {
+    const service = new BootstrapPublisherService();
+
+    const contract = service.buildRuntimeContract({
+      decision: {
+        decision: 'retry',
+        publishable: false,
+        reason: 'batch incomplete',
+        missingEvidence: ['flow:flow_guest:field_gap'],
+        publishableFlowCodes: [],
+        runtimeReachableFlowCodes: ['flow_leave'],
+        contractIncompleteFlowCodes: ['flow_leave'],
+        blockedFlowCodes: ['flow_guest'],
+      },
+      validationResults: [
+        {
+          processCode: 'flow_leave',
+          overall: 'partial',
+          reason: 'contract incomplete',
+          runtimeFieldContracts: [],
+        },
+        {
+          processCode: 'flow_guest',
+          overall: 'failed',
+          failureType: 'missing_submit',
+          reason: 'submit not found',
+          runtimeFieldContracts: [],
+        },
+      ],
+    });
+
+    expect(contract.publishableFlowCodes).toEqual([]);
+    expect(contract.runtimeReachableFlowCodes).toEqual(['flow_leave']);
+    expect(contract.contractIncompleteFlowCodes).toEqual(['flow_leave']);
+    expect(contract.blockedFlowCodes).toEqual(['flow_guest']);
+    expect(contract.flowContracts).toEqual([
+      expect.objectContaining({
+        processCode: 'flow_leave',
+        publishable: false,
+        runtimeReachable: true,
+        contractComplete: false,
+      }),
+      expect.objectContaining({
+        processCode: 'flow_guest',
+        publishable: false,
+        runtimeReachable: false,
+        contractComplete: false,
+      }),
+    ]);
+    expect(contract.flowExecutionContracts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        processCode: 'flow_leave',
+        runtimeReachable: true,
+        contractComplete: false,
+        runtimeVerified: true,
+      }),
+      expect.objectContaining({
+        processCode: 'flow_guest',
+        runtimeReachable: false,
+        contractComplete: false,
+        runtimeVerified: false,
       }),
     ]));
   });

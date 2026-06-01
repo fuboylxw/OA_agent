@@ -24,12 +24,13 @@ describe('bootstrap runtime gate pipeline', () => {
           },
           businessRecordEvidence: {
             hasBusinessRecord: true,
-            queryConfirmed: true,
+            queryConfirmed: false,
+            submitConfirmed: true,
             recordIds: ['REQ-1001'],
           },
           endpointChecks: [
             { category: 'submit', status: 'passed', usable: true },
-            { category: 'query', status: 'passed', usable: true },
+            { category: 'query', status: 'skipped', usable: false },
           ],
           probeSummary: {
             totalAttempts: 2,
@@ -71,8 +72,8 @@ describe('bootstrap runtime gate pipeline', () => {
       expect.objectContaining({
         processCode: 'leave_request',
         submitEvidence: true,
-        queryEvidence: true,
-        usableEndpointCount: 2,
+        queryEvidence: false,
+        usableEndpointCount: 1,
         probeSummary: expect.objectContaining({
           totalAttempts: 2,
           confirmedBy: 'declared_query_status',
@@ -97,6 +98,61 @@ describe('bootstrap runtime gate pipeline', () => {
         usableEndpointCount: 0,
       }),
     ]);
+  });
+
+  it('does not describe partial publishability as all flows passed completeness gate', () => {
+    const critic = new CriticAgent();
+    const decision = critic.evaluateRuntimeEvidence({
+      runtimeEvidence: {
+        passedFlowCodes: ['flow_a'],
+        partialFlowCodes: ['flow_b'],
+        failedFlowCodes: [],
+        notes: [],
+        processFindings: [
+          {
+            processCode: 'flow_a',
+            overall: 'passed',
+            runtimeReachable: true,
+            contractComplete: true,
+            blockedReasons: [],
+          },
+          {
+            processCode: 'flow_b',
+            overall: 'partial',
+            runtimeReachable: true,
+            contractComplete: false,
+            blockedReasons: ['still incomplete'],
+            publishRisk: 'high',
+          },
+        ],
+      },
+      flowModels: [],
+    } as any);
+
+    expect(decision.decision).toBe('pass');
+    expect(decision.publishableFlowCodes).toEqual(['flow_a']);
+    expect(decision.contractIncompleteFlowCodes).toEqual(['flow_b']);
+    expect(decision.reason).toContain('1/2');
+    expect(decision.reason).not.toBe('所有候选流程均已通过运行验证与 completeness gate。');
+  });
+
+  it('preserves flow-code summaries in runtime outcome decisions', () => {
+    const critic = new CriticAgent();
+    const decision = critic.evaluateRuntimeOutcome({
+      finalStatus: 'PUBLISHED',
+      reason: 'published',
+      publishedCount: 2,
+      publishableFlowCodes: ['flow_a', 'flow_b'],
+      runtimeReachableFlowCodes: ['flow_a', 'flow_b'],
+      contractIncompleteFlowCodes: [],
+      blockedFlowCodes: [],
+    });
+
+    expect(decision.decision).toBe('pass');
+    expect(decision.publishableFlowCodes).toEqual(['flow_a', 'flow_b']);
+    expect(decision.runtimeReachableFlowCodes).toEqual(['flow_a', 'flow_b']);
+    expect(decision.contractIncompleteFlowCodes).toEqual([]);
+    expect(decision.blockedFlowCodes).toEqual([]);
   });
 
   it('upgrades semantic-only fields when runtime preflight returns real field contracts', () => {
@@ -175,6 +231,13 @@ describe('bootstrap runtime gate pipeline', () => {
                       requestedValue: '选项甲',
                       readbackValue: '选项甲',
                       readbackVerified: true,
+                      writeContract: {
+                        interactionDiagnostics: {
+                          kind: 'choice_group',
+                          strategy: 'resolved_container',
+                          requestedChoices: ['选项甲'],
+                        },
+                      },
                     },
                   ],
                   resolvedFieldMappings: [
@@ -206,6 +269,13 @@ describe('bootstrap runtime gate pipeline', () => {
                       requestedValue: '材料.pdf',
                       readbackValue: '材料.pdf',
                       readbackVerified: true,
+                      writeContract: {
+                        interactionDiagnostics: {
+                          kind: 'upload',
+                          inputFiles: ['材料.pdf'],
+                          requestFieldName: 'field0054',
+                        },
+                      },
                     },
                   },
                 },
@@ -264,6 +334,11 @@ describe('bootstrap runtime gate pipeline', () => {
         action: 'reclassify',
         changes: expect.objectContaining({
           contractStatus: 'runtime_verified',
+          interactionDigest: expect.objectContaining({
+            kind: 'choice_group',
+            strategy: 'resolved_container',
+            requestedChoices: ['选项甲'],
+          }),
           runtimeBinding: expect.objectContaining({
             fieldKey: 'choice_type',
             requestFieldName: 'field0053',
@@ -276,6 +351,11 @@ describe('bootstrap runtime gate pipeline', () => {
         action: 'reclassify',
         changes: expect.objectContaining({
           contractStatus: 'runtime_verified',
+          interactionDigest: expect.objectContaining({
+            kind: 'upload',
+            inputFiles: ['材料.pdf'],
+            requestFieldName: 'field0054',
+          }),
           runtimeBinding: expect.objectContaining({
             fieldKey: 'supporting_files',
             requestFieldName: 'field0054',
@@ -310,6 +390,23 @@ describe('bootstrap runtime gate pipeline', () => {
                 path: 'field0054',
               }),
             ]),
+          }),
+        ]),
+      }),
+      expect.objectContaining({
+        patchType: 'validation_summary',
+        interactionDigests: expect.arrayContaining([
+          expect.objectContaining({
+            fieldKey: 'choice_type',
+            digest: expect.objectContaining({
+              kind: 'choice_group',
+            }),
+          }),
+          expect.objectContaining({
+            fieldKey: 'supporting_files',
+            digest: expect.objectContaining({
+              kind: 'upload',
+            }),
           }),
         ]),
       }),
@@ -355,11 +452,19 @@ describe('bootstrap runtime gate pipeline', () => {
       expect.objectContaining({
         fieldKey: 'choice_type',
         contractStatus: 'runtime_verified',
+        interactionDigest: expect.objectContaining({
+          kind: 'choice_group',
+          requestedChoices: ['选项甲'],
+        }),
         expectedRuntimeLearning: [],
       }),
       expect.objectContaining({
         fieldKey: 'supporting_files',
         contractStatus: 'runtime_verified',
+        interactionDigest: expect.objectContaining({
+          kind: 'upload',
+          inputFiles: ['材料.pdf'],
+        }),
         expectedRuntimeLearning: [],
       }),
     ]));
@@ -375,6 +480,150 @@ describe('bootstrap runtime gate pipeline', () => {
           method: 'POST',
         }),
       }),
+    }));
+  });
+
+  it('critic blocks passed flows when complex controls still miss validated interaction digests', () => {
+    const critic = new CriticAgent();
+    const decision = critic.evaluateRuntimeEvidence({
+      runtimeEvidence: {
+        evidenceSource: 'runtime_validation_summary_with_flow_model_gate',
+        candidateFlowCount: 1,
+        passedFlowCodes: ['complex_apply'],
+        partialFlowCodes: [],
+        failedFlowCodes: [],
+        processFindings: [
+          {
+            processCode: 'complex_apply',
+            overall: 'passed',
+            submitEvidence: true,
+            queryEvidence: true,
+            usableEndpointCount: 2,
+            checkedEndpointCount: 2,
+            completenessScore: 0.9,
+            publishRisk: 'low',
+            blockedReasons: [],
+          },
+        ],
+        notes: [],
+      },
+      flowModels: [
+        {
+          processCode: 'complex_apply',
+          processName: '复杂表单',
+          fieldSemantics: [
+            {
+              fieldKey: 'seal_type',
+              label: '用印类型',
+              controlType: 'checkbox',
+              interactionDigest: {
+                kind: 'choice_group',
+              },
+            },
+            {
+              fieldKey: 'seal_attachment',
+              label: '用印附件',
+              controlType: 'file',
+            },
+          ],
+          verificationState: {
+            completenessScore: 0.9,
+            fieldCoverageScore: 0.9,
+            controlCoverageScore: 0.9,
+            tableCoverageScore: 1,
+            branchCoverageScore: 1,
+            submitReliabilityScore: 0.9,
+            businessTruthScore: 0.9,
+            publishRisk: 'low',
+            unresolvedItems: [],
+          },
+        } as any,
+      ],
+    });
+
+    expect(decision.publishable).toBe(false);
+    expect(decision.decision).toBe('retry');
+    expect(decision.criticReports?.[0]).toEqual(expect.objectContaining({
+      publishable: false,
+      runtimeReachable: true,
+      contractComplete: false,
+      blockedReasons: expect.arrayContaining([
+        expect.stringContaining('复杂控件真实交互摘要仍不完整'),
+      ]),
+      missingEvidence: expect.arrayContaining([
+        'complex_apply:interaction_digest_incomplete',
+      ]),
+    }));
+  });
+
+  it('critic does not block runtime-verified complex controls that already have interaction protocols', () => {
+    const critic = new CriticAgent();
+    const decision = critic.evaluateRuntimeEvidence({
+      runtimeEvidence: {
+        evidenceSource: 'runtime_validation_summary_with_flow_model_gate',
+        candidateFlowCount: 1,
+        passedFlowCodes: ['complex_apply'],
+        partialFlowCodes: [],
+        failedFlowCodes: [],
+        processFindings: [
+          {
+            processCode: 'complex_apply',
+            overall: 'passed',
+            submitEvidence: true,
+            queryEvidence: true,
+            usableEndpointCount: 2,
+            checkedEndpointCount: 2,
+            completenessScore: 0.9,
+            publishRisk: 'low',
+            blockedReasons: [],
+          },
+        ],
+        notes: [],
+      },
+      flowModels: [
+        {
+          processCode: 'complex_apply',
+          processName: '复杂表单',
+          fieldSemantics: [
+            {
+              fieldKey: 'seal_type',
+              label: '用印类型',
+              controlType: 'checkbox',
+              contractStatus: 'runtime_verified',
+              interactionProtocol: 'choice_group',
+              readbackProtocol: 'structured_choice',
+              contractEvidence: ['option_binding', 'readback_verified'],
+            },
+            {
+              fieldKey: 'seal_attachment',
+              label: '用印附件',
+              controlType: 'file',
+              contractStatus: 'runtime_verified',
+              interactionProtocol: 'file_attachment',
+              readbackProtocol: 'structured_value',
+              contractEvidence: ['upload_binding', 'readback_verified'],
+            },
+          ],
+          verificationState: {
+            completenessScore: 0.9,
+            fieldCoverageScore: 0.9,
+            controlCoverageScore: 0.9,
+            tableCoverageScore: 1,
+            branchCoverageScore: 1,
+            submitReliabilityScore: 0.9,
+            businessTruthScore: 0.9,
+            publishRisk: 'low',
+            unresolvedItems: [],
+          },
+        } as any,
+      ],
+    });
+
+    expect(decision.publishable).toBe(true);
+    expect(decision.decision).toBe('pass');
+    expect(decision.criticReports?.[0]).toEqual(expect.objectContaining({
+      publishable: true,
+      blockedReasons: [],
     }));
   });
 
@@ -416,6 +665,69 @@ describe('bootstrap runtime gate pipeline', () => {
           value: '2026-06-01',
         },
       },
+    });
+  });
+
+  it('applies option-level network bindings for multi-choice fields', () => {
+    const patchedPayload = applyNetworkFieldContractsToPayload({
+      payloadTemplate: {
+        body: {
+          field0101: '0',
+          field0102: '0',
+          field0103: '0',
+        },
+      },
+      fieldContracts: [
+        {
+          fieldKey: 'choice_field',
+          label: '选项字段',
+          inputMode: 'network_patch',
+          requestPatches: [],
+          optionBindings: [
+            {
+              label: '选项甲',
+              value: '选项甲',
+              requestScope: 'body',
+              requestPath: 'field0101',
+              selectedValue: '1',
+              unselectedValue: '0',
+              verified: true,
+              evidence: ['option_binding', 'request_binding'],
+            },
+            {
+              label: '选项乙',
+              value: '选项乙',
+              requestScope: 'body',
+              requestPath: 'field0102',
+              selectedValue: '1',
+              unselectedValue: '0',
+              verified: true,
+              evidence: ['option_binding', 'request_binding'],
+            },
+            {
+              label: '选项丙',
+              value: '选项丙',
+              requestScope: 'body',
+              requestPath: 'field0103',
+              selectedValue: '1',
+              unselectedValue: '0',
+              verified: true,
+              evidence: ['option_binding', 'request_binding'],
+            },
+          ],
+          verificationStatus: 'runtime_verified',
+          evidence: ['option_binding', 'request_binding', 'readback_verified'],
+        },
+      ],
+      values: {
+        choice_field: '选项甲、选项乙',
+      },
+    });
+
+    expect(patchedPayload.body).toEqual({
+      field0101: '1',
+      field0102: '1',
+      field0103: '0',
     });
   });
 
@@ -563,6 +875,8 @@ describe('bootstrap runtime gate pipeline', () => {
 
     expect(decision.publishable).toBe(false);
     expect(decision.publishableFlowCodes).toEqual([]);
+    expect(decision.runtimeReachableFlowCodes).toEqual(['leave_request']);
+    expect(decision.contractIncompleteFlowCodes).toEqual([]);
     expect(decision.blockedFlowCodes).toEqual(['expense_apply', 'choice_apply']);
     expect(decision.decision).toBe('retry');
   });
@@ -689,6 +1003,99 @@ describe('bootstrap runtime gate pipeline', () => {
     });
 
     expect(evidence.passedFlowCodes).toEqual(['generic_submit']);
+    expect(evidence.partialFlowCodes).toEqual([]);
+    expect(evidence.processFindings[0].blockedReasons).toEqual([]);
+  });
+
+  it('does not block publish when declared coverage is stale but runtime field proof is already strong', () => {
+    const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
+    const evidence = runtimeAgent.buildRuntimeValidationEvidence({
+      validationResults: [
+        {
+          processCode: 'petition_register',
+          overall: 'passed',
+          submit: {
+            success: true,
+            submissionId: 'PETITION-1001',
+          },
+          businessRecordEvidence: {
+            hasBusinessRecord: true,
+            queryConfirmed: true,
+            recordIds: ['PETITION-1001'],
+          },
+          declaredFieldCoverage: [
+            {
+              fieldKey: 'petition_title',
+              generated: true,
+              filled: false,
+              runtimeCandidateOnly: false,
+              evidence: ['generated_form_value'],
+            },
+          ],
+          fieldProbeResults: [
+            {
+              fieldKey: 'petition_title',
+              label: '信访标题',
+              probeStatus: 'needs_probe',
+              requestBound: true,
+              contract: {
+                fieldKey: 'petition_title',
+                label: '信访标题',
+                verificationStatus: 'readback_verified',
+                readbackVerified: true,
+                evidence: ['dom_binding', 'readback_verified'],
+                filled: true,
+              },
+              writeContract: {
+                mode: 'dom',
+                verified: true,
+              },
+              readbackContract: {
+                mode: 'structured_value',
+                verified: true,
+              },
+            },
+          ],
+          endpointChecks: [
+            { category: 'submit', status: 'passed', usable: true },
+            { category: 'query', status: 'passed', usable: true },
+          ],
+        },
+      ],
+      flowModels: [{
+        processCode: 'petition_register',
+        processName: '信访登记',
+        runtimeModel: {
+          resultVerificationStrategy: 'business_record_query',
+        },
+        fieldSemantics: [
+          {
+            fieldKey: 'petition_title',
+            label: '信访标题',
+            role: 'applicant_input',
+            controlType: 'text',
+            contractStatus: 'semantic_only',
+            confidence: 0.88,
+            sourceEvidenceRefs: ['petition_title'],
+          },
+        ],
+        verificationState: {
+          completenessScore: 0.82,
+          fieldCoverageScore: 0.8,
+          controlCoverageScore: 0.82,
+          tableCoverageScore: 1,
+          branchCoverageScore: 1,
+          submitReliabilityScore: 0.8,
+          businessTruthScore: 0.8,
+          semanticOnlyFieldCount: 1,
+          runtimeVerifiedFieldCount: 0,
+          publishRisk: 'medium',
+          unresolvedItems: [],
+        },
+      } as any],
+    });
+
+    expect(evidence.passedFlowCodes).toEqual(['petition_register']);
     expect(evidence.partialFlowCodes).toEqual([]);
     expect(evidence.processFindings[0].blockedReasons).toEqual([]);
   });
@@ -1140,6 +1547,265 @@ describe('bootstrap runtime gate pipeline', () => {
     }));
   });
 
+  it('treats strong field probe contract evidence as verified even when probeStatus is stale', () => {
+    const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
+    const flowModels: any[] = [{
+      processCode: 'petition_register',
+      processName: '信访登记',
+      runtimeModel: {
+        resultVerificationStrategy: 'business_record_query',
+      },
+      fieldSemantics: [
+        {
+          fieldKey: 'petition_title',
+          label: '信访标题',
+          role: 'applicant_input',
+          controlType: 'text',
+          contractStatus: 'semantic_only',
+          confidence: 0.88,
+          expectedRuntimeLearning: ['字段“信访标题”的真实 DOM/请求绑定'],
+          sourceEvidenceRefs: ['petition_title'],
+        },
+      ],
+      verificationState: {
+        completenessScore: 0.75,
+        fieldCoverageScore: 0.7,
+        controlCoverageScore: 0.8,
+        tableCoverageScore: 1,
+        branchCoverageScore: 1,
+        submitReliabilityScore: 0.84,
+        businessTruthScore: 0.84,
+        semanticOnlyFieldCount: 1,
+        runtimeVerifiedFieldCount: 0,
+        publishRisk: 'medium',
+        unresolvedItems: [
+          {
+            issueId: 'field_contract:petition_title:unverified',
+            severity: 'high',
+            category: 'field',
+            message: '字段“信访标题”当前只有语义识别结果，尚未完成真实字段契约验证。',
+            fieldKey: 'petition_title',
+          },
+        ],
+      },
+    }];
+
+    const validationResults: any[] = [
+      {
+        processCode: 'petition_register',
+        overall: 'passed',
+        reason: '系统已自动实测通过，并成功到达保存待发/草稿态。',
+        runtimeFieldContracts: [
+          {
+            fieldKey: 'petition_title',
+            label: '信访标题',
+            selector: 'div.field > input:nth-of-type(1)',
+            requestFieldName: 'field0006',
+            readbackVerified: true,
+            verificationStatus: 'readback_verified',
+            evidence: ['dom_binding', 'readback_verified'],
+            source: 'field_outcomes',
+          },
+        ],
+        declaredFieldCoverage: [
+          {
+            fieldKey: 'petition_title',
+            label: '信访标题',
+            filled: true,
+            generated: true,
+            runtimeCandidateOnly: false,
+            evidence: ['runtime_filled_field', 'readback_verified'],
+          },
+        ],
+        fieldProbeSummary: {
+          totalFields: 1,
+          hardFields: 1,
+          verifiedFields: 0,
+          needsProbeFields: 1,
+          blockedFields: 0,
+          skippedFields: 0,
+          readbackVerifiedFields: 0,
+          requestBoundOnlyFields: 0,
+          unverifiedHardFieldKeys: ['petition_title'],
+        },
+        fieldProbeResults: [
+          {
+            fieldKey: 'petition_title',
+            label: '信访标题',
+            probeStatus: 'needs_probe',
+            readbackVerified: false,
+            requestVerified: true,
+            businessVerified: false,
+            requestBound: true,
+            interactionProtocol: 'direct_input',
+            readbackProtocol: 'structured_value',
+            contract: {
+              fieldKey: 'petition_title',
+              label: '信访标题',
+              selector: 'div.field > input:nth-of-type(1)',
+              requestFieldName: 'field0006',
+              readbackVerified: true,
+              verificationStatus: 'readback_verified',
+              evidence: ['dom_binding', 'readback_verified'],
+              filled: true,
+            },
+            writeContract: {
+              mode: 'dom',
+              verified: true,
+            },
+            readbackContract: {
+              mode: 'structured_value',
+              verified: true,
+            },
+            blockingReason: 'request_binding_without_readback',
+          },
+        ],
+        businessRecordEvidence: {
+          hasBusinessRecord: true,
+          queryConfirmed: true,
+          recordIds: ['PETITION-001'],
+        },
+        endpointChecks: [
+          { category: 'submit', status: 'passed', usable: true },
+          { category: 'query', status: 'passed', usable: true },
+        ],
+      },
+    ];
+
+    const runtimePatches = runtimeAgent.buildRuntimePatches({
+      validationResults,
+      flowModels,
+    });
+
+    expect(runtimePatches[0].fieldPatches).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        fieldKey: 'petition_title',
+        changes: expect.objectContaining({
+          contractStatus: 'runtime_verified',
+        }),
+      }),
+    ]));
+    expect(runtimePatches[0].verificationUpdates?.unresolvedItems).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        issueId: 'field_contract:petition_title:unverified',
+      }),
+      expect.objectContaining({
+        message: expect.stringContaining('字段需要继续真实字段探测'),
+      }),
+    ]));
+
+    const evidence = runtimeAgent.buildRuntimeValidationEvidence({
+      validationResults,
+      flowModels,
+    });
+    expect(evidence.passedFlowCodes).toEqual(['petition_register']);
+    expect(evidence.partialFlowCodes).toEqual([]);
+    expect(evidence.processFindings[0]).toEqual(expect.objectContaining({
+      blockedReasons: [],
+    }));
+  });
+
+  it('does not keep stale field-probe blockers once updated flow model already marks the field runtime verified', () => {
+    const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
+    const flowModels: any[] = [{
+      processCode: 'petition_register',
+      processName: '信访登记',
+      runtimeModel: {
+        resultVerificationStrategy: 'business_record_query',
+      },
+      fieldSemantics: [
+        {
+          fieldKey: 'petition_title',
+          label: '信访标题',
+          role: 'applicant_input',
+          controlType: 'text',
+          contractStatus: 'runtime_verified',
+          contractEvidence: ['dom_binding', 'readback_verified'],
+          interactionProtocol: 'direct_input',
+          readbackProtocol: 'structured_value',
+          expectedRuntimeLearning: [],
+          confidence: 0.88,
+          sourceEvidenceRefs: ['petition_title'],
+        },
+      ],
+      verificationState: {
+        completenessScore: 0.95,
+        fieldCoverageScore: 0.95,
+        controlCoverageScore: 0.95,
+        tableCoverageScore: 1,
+        branchCoverageScore: 1,
+        submitReliabilityScore: 0.92,
+        businessTruthScore: 0.88,
+        semanticOnlyFieldCount: 0,
+        runtimeVerifiedFieldCount: 1,
+        publishRisk: 'low',
+        unresolvedItems: [],
+      },
+    }];
+
+    const validationResults: any[] = [
+      {
+        processCode: 'petition_register',
+        overall: 'passed',
+        reason: '系统已自动实测通过，并捕获到真实提交成功证据（业务编号：PETITION-002）。',
+        declaredFieldCoverage: [
+          {
+            fieldKey: 'petition_title',
+            label: '信访标题',
+            filled: true,
+            generated: true,
+            runtimeCandidateOnly: false,
+            evidence: ['runtime_filled_field', 'readback_verified'],
+          },
+        ],
+        fieldProbeSummary: {
+          totalFields: 1,
+          hardFields: 1,
+          verifiedFields: 0,
+          needsProbeFields: 1,
+          blockedFields: 0,
+          skippedFields: 0,
+          readbackVerifiedFields: 0,
+          requestBoundOnlyFields: 1,
+          unverifiedHardFieldKeys: ['petition_title'],
+        },
+        fieldProbeResults: [
+          {
+            fieldKey: 'petition_title',
+            label: '信访标题',
+            probeStatus: 'needs_probe',
+            readbackVerified: false,
+            requestVerified: true,
+            businessVerified: false,
+            requestBound: true,
+            blockingReason: 'request_binding_without_readback',
+          },
+        ],
+        businessRecordEvidence: {
+          hasBusinessRecord: true,
+          queryConfirmed: true,
+          recordIds: ['PETITION-002'],
+        },
+        endpointChecks: [
+          { category: 'submit', status: 'passed', usable: true },
+          { category: 'query', status: 'passed', usable: true },
+        ],
+      },
+    ];
+
+    const evidence = runtimeAgent.buildRuntimeValidationEvidence({
+      validationResults,
+      flowModels,
+    });
+
+    expect(evidence.passedFlowCodes).toEqual(['petition_register']);
+    expect(evidence.partialFlowCodes).toEqual([]);
+    expect(evidence.processFindings[0]).toEqual(expect.objectContaining({
+      overall: 'passed',
+      blockedReasons: [],
+    }));
+  });
+
   it('does not learn query runtime into worker patch when query truth is unconfirmed', () => {
     const runtimeAgent = new RuntimeAgent(new RuntimeToolsService());
     const flowModels: any[] = [{
@@ -1386,16 +2052,22 @@ describe('bootstrap runtime gate pipeline', () => {
 
     expect(contract.contractSource).toBe('runtime_compile_contract');
     expect(contract.publishableFlowCodes).toEqual(['leave_request']);
+    expect(contract.runtimeReachableFlowCodes).toEqual(['leave_request']);
+    expect(contract.contractIncompleteFlowCodes).toEqual([]);
     expect(contract.blockedFlowCodes).toEqual(['seal_apply']);
     expect(contract.flowContracts).toEqual([
       expect.objectContaining({
         processCode: 'leave_request',
         publishable: true,
+        runtimeReachable: true,
+        contractComplete: true,
         overall: 'passed',
       }),
       expect.objectContaining({
         processCode: 'seal_apply',
         publishable: false,
+        runtimeReachable: false,
+        contractComplete: false,
         overall: 'failed',
         failureType: 'missing_submit',
       }),
@@ -1454,10 +2126,22 @@ describe('bootstrap runtime gate pipeline', () => {
     });
 
     expect(result.publishableFlowCodes).toEqual([]);
-    expect(result.blockedFlowCodes).toEqual(expect.arrayContaining(['leave_request', 'seal_apply']));
+    expect(result.runtimeReachableFlowCodes).toEqual(['leave_request']);
+    expect(result.contractIncompleteFlowCodes).toEqual([]);
+    expect(result.blockedFlowCodes).toEqual(['seal_apply']);
     expect(result.runtimeContract.flowContracts).toEqual([
-      expect.objectContaining({ processCode: 'leave_request', publishable: false }),
-      expect.objectContaining({ processCode: 'seal_apply', publishable: false }),
+      expect.objectContaining({
+        processCode: 'leave_request',
+        publishable: false,
+        runtimeReachable: true,
+        contractComplete: true,
+      }),
+      expect.objectContaining({
+        processCode: 'seal_apply',
+        publishable: false,
+        runtimeReachable: false,
+        contractComplete: false,
+      }),
     ]);
     expect(artifactService.createArtifact).toHaveBeenCalledTimes(7);
     expect(artifactService.createArtifact.mock.calls.map((call: any[]) => call[0]?.artifactType)).toEqual([

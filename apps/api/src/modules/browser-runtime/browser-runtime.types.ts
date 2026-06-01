@@ -1,4 +1,10 @@
-import type { BrowserPageSnapshot, PageFlowDefinition, PageRuntimeDefinition } from '@uniflow/shared-types';
+import type {
+  BrowserPageSnapshot,
+  PageFlowDefinition,
+  PageRuntimeDefinition,
+  RuntimeFieldReadbackContract,
+  RuntimeFieldWriteContract,
+} from '@uniflow/shared-types';
 import type { RuntimeExecutionObserver } from '../delivery-runtime/runtime-execution-observer';
 import type {
   PageFlowExecutedStep,
@@ -109,13 +115,13 @@ export interface BrowserFieldOutcome {
   requestedValue?: string;
   readbackValue?: string;
   readbackVerified?: boolean;
+  writeContract?: RuntimeFieldWriteContract | null;
+  readbackContract?: RuntimeFieldReadbackContract | null;
   readbackReason?: string;
   readbackObservedKind?: BrowserObservedFieldState['kind'];
   readbackObservedValues?: string[];
-  readbackSource?: 'structured' | 'ocr_visual';
-  readbackScreenshotPath?: string;
-  readbackOcrText?: string;
-  readbackOcrConfidence?: number;
+  readbackSource?: 'structured';
+  interactionDiagnostics?: Record<string, any>;
 }
 
 export type BrowserFieldProbeControlFamily =
@@ -159,6 +165,9 @@ export interface BrowserFieldProbeAttemptRecord {
   reason?: string;
   requestedValue?: string;
   readbackValue?: string;
+  writeContract?: RuntimeFieldWriteContract | null;
+  readbackContract?: RuntimeFieldReadbackContract | null;
+  diagnostics?: Record<string, any>;
   at: string;
 }
 

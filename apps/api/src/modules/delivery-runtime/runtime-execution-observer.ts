@@ -1,5 +1,7 @@
 export interface RuntimeExecutionObserver {
   readonly signal?: AbortSignal;
+  readonly startedAtMs?: number;
+  readonly deadlineAtMs?: number;
   stage(stage: string, details?: Record<string, any>): void;
 }
 
@@ -15,4 +17,13 @@ export function throwIfRuntimeAborted(observer: RuntimeExecutionObserver | undef
   if (observer?.signal?.aborted) {
     throw new Error('runtime_execution_aborted');
   }
+}
+
+export function getRemainingRuntimeBudgetMs(
+  observer: RuntimeExecutionObserver | undefined,
+) {
+  if (!observer || !Number.isFinite(observer.deadlineAtMs)) {
+    return null;
+  }
+  return Math.max(0, Number(observer.deadlineAtMs) - Date.now());
 }

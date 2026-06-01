@@ -1,10 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
+  buildCanonicalRuntimeFieldContractIdentityIndex,
   buildRuntimeControlVerificationSummary,
   buildRuntimeFieldContractsFromPreflight,
   expandRuntimeFieldIdentityAliases,
   extractPreflightValuesFromExecutionPayload,
+  getRuntimeFieldContractSemanticIdentities,
   inferLearnedQueryRuntimeFromStatusResult,
   runtimeFieldIdentitiesMatch,
   type RuntimeFieldContract,
@@ -28,6 +30,7 @@ type BootstrapFieldSemantic = {
   contractEvidence?: string[];
   expectedRuntimeLearning?: string[];
   runtimeBinding?: Record<string, any> | null;
+  interactionDigest?: Record<string, any> | null;
   sourceEvidenceRefs?: string[];
   controlType?: string;
   confidence?: number;
@@ -287,6 +290,7 @@ export class BootstrapRuntimeLearningService {
             contractStatus: 'runtime_verified',
             contractEvidence: runtimeBinding.evidence,
             runtimeBinding,
+            interactionDigest: this.extractInteractionDigest(runtimeBinding),
             expectedRuntimeLearning: [],
             sourceEvidenceRefs: this.dedupeStrings([
               ...(field.sourceEvidenceRefs || []),
@@ -322,6 +326,12 @@ export class BootstrapRuntimeLearningService {
         branchObservationFieldKeys: input.runtimeControlSummary.branchObservationFieldKeys,
         pickerFieldKeys: input.runtimeControlSummary.pickerFieldKeys,
         verifiedPickerFieldKeys: input.runtimeControlSummary.verifiedPickerFieldKeys,
+        interactionDigests: input.runtimeFieldContracts
+          .map((contract) => ({
+            fieldKey: String(contract.fieldKey || '').trim(),
+            digest: this.extractInteractionDigest(contract),
+          }))
+          .filter((entry) => entry.fieldKey && entry.digest),
         businessRecordIds: this.collectBusinessRecordIds(input.execution, input.runtimeControlSummary.businessRecordIds),
         blockingPostActionSignals: input.runtimeControlSummary.blockingPostActionSignals,
         businessRecordConfirmed: queryConfirmed,
@@ -489,15 +499,7 @@ export class BootstrapRuntimeLearningService {
   private buildRuntimeFieldContractIdentityIndex(
     runtimeFieldContracts: RuntimeFieldContract[],
   ) {
-    const index = new Map<string, RuntimeFieldContract[]>();
-    for (const contract of runtimeFieldContracts) {
-      for (const identity of this.getRuntimeFieldContractIdentities(contract)) {
-        const existing = index.get(identity) || [];
-        existing.push(contract);
-        index.set(identity, existing);
-      }
-    }
-    return index;
+    return buildCanonicalRuntimeFieldContractIdentityIndex(runtimeFieldContracts);
   }
 
   private findRuntimeFieldContractForField(
@@ -534,7 +536,7 @@ export class BootstrapRuntimeLearningService {
     const deduped: RuntimeFieldContract[] = [];
     for (const contract of contracts) {
       const key = [
-        String(contract.fieldKey || '').trim(),
+        String(contract.canonicalFieldKey || contract.fieldKey || '').trim(),
         String(contract.selector || '').trim(),
         String(contract.id || '').trim(),
         String(contract.name || '').trim(),
@@ -559,17 +561,7 @@ export class BootstrapRuntimeLearningService {
   }
 
   private getRuntimeFieldContractIdentities(contract: RuntimeFieldContract) {
-    return [
-      contract.fieldKey,
-      contract.label,
-      contract.id,
-      contract.name,
-      contract.selector,
-      contract.requestFieldName,
-      contract.placeholder,
-    ]
-      .flatMap((value) => this.expandFieldIdentities(value))
-      .filter(Boolean);
+    return getRuntimeFieldContractSemanticIdentities(contract);
   }
 
   private expandFieldIdentities(value: unknown) {
@@ -600,6 +592,9 @@ export class BootstrapRuntimeLearningService {
         runtimeBinding: fieldPatch.changes?.runtimeBinding === undefined
           ? field.runtimeBinding
           : fieldPatch.changes.runtimeBinding,
+        interactionDigest: fieldPatch.changes?.interactionDigest === undefined
+          ? field.interactionDigest
+          : fieldPatch.changes.interactionDigest,
         sourceEvidenceRefs: this.dedupeStrings([
           ...(field.sourceEvidenceRefs || []),
           ...(Array.isArray(fieldPatch.changes?.sourceEvidenceRefs) ? fieldPatch.changes.sourceEvidenceRefs : []),
@@ -632,6 +627,44 @@ export class BootstrapRuntimeLearningService {
       return null;
     }
     return record as unknown as BootstrapFlowModel;
+  }
+
+  private extractInteractionDigest(contract: RuntimeFieldContract | Record<string, any> | null | undefined) {
+    const record = this.asRecord(contract);
+    const writeDiagnostics = this.asRecord(record.writeContract)?.interactionDiagnostics;
+    const readbackDiagnostics = this.asRecord(record.readbackContract)?.interactionDiagnostics;
+    const diagnostics = this.asRecord(writeDiagnostics) || this.asRecord(readbackDiagnostics);
+    if (!diagnostics) {
+      return null;
+    }
+
+    const kind = String(diagnostics.kind || '').trim() || null;
+    const strategy = String(diagnostics.strategy || '').trim() || null;
+    const requestedChoices = Array.isArray(diagnostics.requestedChoices)
+      ? diagnostics.requestedChoices.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+    const inputFiles = Array.isArray(diagnostics.inputFiles)
+      ? diagnostics.inputFiles.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+    const choiceGroup = Array.isArray(diagnostics.choiceGroup)
+      ? diagnostics.choiceGroup.slice(0, 10)
+      : undefined;
+
+    const digest = {
+      kind,
+      strategy,
+      requestedChoices: requestedChoices.length > 0 ? requestedChoices : undefined,
+      inputFiles: inputFiles.length > 0 ? inputFiles : undefined,
+      requestFieldName: String(diagnostics.requestFieldName || '').trim() || undefined,
+      postSetInputFiles: typeof diagnostics.postSetInputFiles === 'boolean'
+        ? diagnostics.postSetInputFiles
+        : undefined,
+      choiceGroup,
+    };
+
+    return Object.values(digest).some((value) => value !== undefined && value !== null)
+      ? digest
+      : null;
   }
 
   private computeFieldCoverageScore(fields: BootstrapFieldSemantic[]) {

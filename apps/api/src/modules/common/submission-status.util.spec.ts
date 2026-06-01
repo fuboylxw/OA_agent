@@ -1,6 +1,7 @@
 import {
   getSubmissionStatusText,
   hasConfirmedStatusQueryBusinessTruth,
+  hasConfirmedSubmitNetworkBusinessTruth,
   hasExplicitBusinessRecordSignalInStatusResult,
   inferSubmissionCompletionKind,
   normalizeSubmissionStatus,
@@ -23,6 +24,20 @@ describe('submission-status util', () => {
       metadata: {
         response: {
           data: '<script>parent.endSaveDraft(\"1\",\"2\",\"3\")</script>',
+        },
+      },
+    })).toBe('draft');
+  });
+
+  it('lets strong draft network signals override an incorrect submitted completion marker', () => {
+    expect(inferSubmissionCompletionKind({
+      metadata: {
+        request: {
+          completionKind: 'submitted',
+          url: 'https://oa.example.test/collaboration.do?method=saveDraft',
+        },
+        response: {
+          data: '<script>parent.endSaveDraft("DRAFT-1")</script>',
         },
       },
     })).toBe('draft');
@@ -71,6 +86,50 @@ describe('submission-status util', () => {
         },
       },
     })).toBe(true);
+  });
+
+  it('does not accept internal RPA-derived ids as status-query business truth', () => {
+    expect(hasConfirmedStatusQueryBusinessTruth({
+      packet: { success: true, output: { submissionId: 'RPA-FLOW_E7744A57-f52d713a41' } },
+      statusResult: {
+        status: 'draft_saved',
+        submissionId: 'RPA-FLOW_E7744A57-f52d713a41',
+        businessRecordId: 'RPA-FLOW_E7744A57-f52d713a41',
+        statusDetail: {
+          submissionId: 'RPA-FLOW_E7744A57-f52d713a41',
+          businessRecordId: 'RPA-FLOW_E7744A57-f52d713a41',
+          businessRecordIds: ['RPA-FLOW_E7744A57-f52d713a41'],
+        },
+      },
+    })).toBe(false);
+  });
+
+  it('accepts submit network business truth only when the response has business success evidence', () => {
+    expect(hasConfirmedSubmitNetworkBusinessTruth({
+      success: true,
+      metadata: {
+        businessTruth: {
+          status: 'positive',
+          transportSuccess: true,
+          signals: ['response.terminalBusinessRecordId'],
+          negativeSignals: [],
+        },
+        businessRecordId: 'DRAFT-1001',
+        businessRecordIds: ['DRAFT-1001'],
+      },
+    })).toBe(true);
+
+    expect(hasConfirmedSubmitNetworkBusinessTruth({
+      success: true,
+      metadata: {
+        businessTruth: {
+          status: 'positive',
+          transportSuccess: true,
+          signals: [],
+          negativeSignals: [],
+        },
+      },
+    })).toBe(false);
   });
 
   it('resolves a usable query id from business record ids when submitResult lacks an explicit external id', () => {

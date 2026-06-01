@@ -861,7 +861,7 @@ describe('ProcessLibraryService', () => {
 
     await jest.runOnlyPendingTimersAsync();
 
-    expect(storedUiHints.runtimeManifest.definition.runtime.networkSubmit.completionKind).toBe('submitted');
+    expect(storedUiHints.runtimeManifest.definition.runtime.networkSubmit.completionKind).toBe('draft');
     expect(bootstrapRuntimeProbeValidationService.validateRuntime).toHaveBeenCalledWith(expect.objectContaining({
       templateId: 'template-probe-1',
       connectorId: 'connector-1',
@@ -1168,7 +1168,7 @@ describe('ProcessLibraryService', () => {
       definition: expect.objectContaining({
         runtime: expect.objectContaining({
           networkSubmit: expect.objectContaining({
-            completionKind: 'submitted',
+            completionKind: 'draft',
           }),
         }),
       }),
@@ -1180,7 +1180,7 @@ describe('ProcessLibraryService', () => {
         multiple: true,
       }),
     ]));
-    expect(createCall.data.uiHints.pageFlowDefinition.runtime.networkSubmit.completionKind).toBe('submitted');
+    expect(createCall.data.uiHints.pageFlowDefinition.runtime.networkSubmit.completionKind).toBe('draft');
   });
 
   it('accepts rpa text templates and keeps rpa submit execution mode', async () => {

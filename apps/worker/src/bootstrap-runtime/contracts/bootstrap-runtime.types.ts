@@ -182,6 +182,10 @@ export interface BootstrapRuntimeFieldOptionBindingArtifact {
   value?: string | null;
   requestValue?: string | null;
   requestPath?: string | null;
+  selectedValue?: string | null;
+  unselectedValue?: string | null;
+  verified?: boolean | null;
+  evidence?: Array<'dom_binding' | 'request_binding' | 'readback_verified' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>;
 }
 
 export interface BootstrapRuntimeFieldContractArtifact {
@@ -241,6 +245,7 @@ export interface BootstrapFieldSemanticArtifact {
   contractEvidence?: Array<'dom_binding' | 'request_binding' | 'readback_verified' | 'format_verified' | 'option_binding' | 'upload_binding' | 'system_derived' | 'readonly'>;
   interactionProtocol?: RuntimeFieldInteractionProtocol;
   readbackProtocol?: RuntimeFieldReadbackProtocol;
+  interactionDigest?: Record<string, any> | null;
   expectedRuntimeLearning?: string[];
   runtimeBinding?: BootstrapRuntimeFieldContractArtifact | null;
   confidence: number;
@@ -441,6 +446,8 @@ export interface BootstrapCriticReportArtifact {
   processName: string;
   completenessScore: number;
   publishRisk: 'low' | 'medium' | 'high';
+  runtimeReachable: boolean;
+  contractComplete: boolean;
   publishable: boolean;
   blockedReasons: string[];
   missingEvidence: string[];
@@ -466,6 +473,8 @@ export interface BootstrapRuntimeEvidence {
   processFindings: Array<{
     processCode: string;
     overall: string;
+    runtimeReachable?: boolean;
+    contractComplete?: boolean;
     failureType?: string | null;
     reason?: string | null;
     submitEvidence: boolean;
@@ -506,11 +515,19 @@ export interface BootstrapFlowExecutionContract {
   accessMode: 'api' | 'url' | 'rpa' | 'unknown';
   publishable: boolean;
   overall: string;
+  runtimeReachable: boolean;
+  contractComplete: boolean;
   runtimeVerified: boolean;
   reason?: string | null;
   failureType?: string | null;
   runtimeFieldContracts: RuntimeFieldContract[];
   networkFieldContracts: NetworkFieldExecutionContract[];
+  fieldContracts?: Array<Record<string, any>> | null;
+  flowBlueprint?: Record<string, any> | null;
+  interactionDigests?: Array<{
+    fieldKey: string;
+    digest: Record<string, any>;
+  }> | null;
   learnedQueryRuntime?: LearnedQueryRuntimeDefinition | null;
   fieldProbeSummary?: Record<string, any> | null;
   fieldProbeResults?: Array<Record<string, any>> | null;
@@ -522,17 +539,23 @@ export interface BootstrapRuntimeContract {
   contractVersion?: 'runtime_execution_contract.v1';
   contractSource: string;
   publishableFlowCodes: string[];
+  runtimeReachableFlowCodes: string[];
+  contractIncompleteFlowCodes: string[];
   blockedFlowCodes: string[];
   flowContracts: Array<{
     processCode: string;
     publishable: boolean;
     overall: string;
+    runtimeReachable: boolean;
+    contractComplete: boolean;
     reason?: string | null;
     failureType?: string | null;
     completenessScore?: number | null;
     publishRisk?: 'low' | 'medium' | 'high' | null;
   }>;
   flowExecutionContracts?: BootstrapFlowExecutionContract[];
+  fieldContracts?: Array<Record<string, any>> | null;
+  flowBlueprint?: Record<string, any> | null;
   notes: string[];
 }
 
@@ -543,6 +566,8 @@ export interface BootstrapValidationDecision {
   missingEvidence: string[];
   nextAction?: string;
   publishableFlowCodes?: string[];
+  runtimeReachableFlowCodes?: string[];
+  contractIncompleteFlowCodes?: string[];
   blockedFlowCodes?: string[];
   criticReports?: BootstrapCriticReportArtifact[];
 }

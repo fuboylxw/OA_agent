@@ -13,29 +13,42 @@ export class CriticAgent {
     flowModels?: BootstrapFlowModelArtifact[];
   }): BootstrapValidationDecision {
     const criticReports = this.buildCriticReports(input);
+    const runtimeReachableFlowCodes = criticReports
+      .filter((report) => report.runtimeReachable)
+      .map((report) => report.processCode);
+    const contractIncompleteFlowCodes = criticReports
+      .filter((report) => report.runtimeReachable && !report.contractComplete)
+      .map((report) => report.processCode);
     const publishableFlowCodes = criticReports
       .filter((report) => report.publishable)
       .map((report) => report.processCode);
     const blockedFlowCodes = criticReports
-      .filter((report) => !report.publishable)
+      .filter((report) => !report.runtimeReachable)
       .map((report) => report.processCode);
 
     if (publishableFlowCodes.length > 0 && blockedFlowCodes.length === 0) {
+      const allCandidateCount = criticReports.length;
+      const publishableCount = publishableFlowCodes.length;
+      const incompleteCount = contractIncompleteFlowCodes.length;
       return {
         decision: 'pass',
         publishable: true,
-        reason: '所有候选流程均已通过运行验证与 completeness gate。',
+        reason: incompleteCount > 0
+          ? `已有 ${publishableCount}/${allCandidateCount} 个流程通过运行验证与 completeness gate；其余 ${incompleteCount} 个流程已真实可达，但字段契约仍未补完整。`
+          : '所有候选流程均已通过运行验证与 completeness gate。',
         missingEvidence: criticReports
           .filter((report) => !report.publishable)
           .flatMap((report) => report.missingEvidence.map((issueId) => `flow:${report.processCode}:${issueId}`)),
         nextAction: 'publish_all_validated_flows',
         publishableFlowCodes,
+        runtimeReachableFlowCodes,
+        contractIncompleteFlowCodes,
         blockedFlowCodes,
         criticReports,
       };
     }
 
-    if (publishableFlowCodes.length > 0 && blockedFlowCodes.length > 0) {
+    if (runtimeReachableFlowCodes.length > 0) {
       return {
         decision: 'retry',
         publishable: false,
@@ -45,6 +58,8 @@ export class CriticAgent {
           .flatMap((report) => report.missingEvidence.map((issueId) => `flow:${report.processCode}:${issueId}`)),
         nextAction: 'continue_runtime_validation',
         publishableFlowCodes: [],
+        runtimeReachableFlowCodes,
+        contractIncompleteFlowCodes,
         blockedFlowCodes,
         criticReports,
       };
@@ -65,6 +80,8 @@ export class CriticAgent {
       missingEvidence: criticReports.flatMap((report) => report.missingEvidence.map((issueId) => `flow:${report.processCode}:${issueId}`)),
       nextAction: hasRecoverableFailure ? 'continue_runtime_validation' : hasMediumOnlyGaps ? 'manual_review' : 'blocked',
       publishableFlowCodes: [],
+      runtimeReachableFlowCodes,
+      contractIncompleteFlowCodes,
       blockedFlowCodes,
       criticReports,
     };
@@ -75,7 +92,16 @@ export class CriticAgent {
     reason: string;
     publishedCount?: number;
     failedProcessCodes?: string[];
+    publishableFlowCodes?: string[];
+    runtimeReachableFlowCodes?: string[];
+    contractIncompleteFlowCodes?: string[];
+    blockedFlowCodes?: string[];
   }): BootstrapValidationDecision {
+    const publishableFlowCodes = [...new Set(input.publishableFlowCodes || [])];
+    const runtimeReachableFlowCodes = [...new Set(input.runtimeReachableFlowCodes || [])];
+    const contractIncompleteFlowCodes = [...new Set(input.contractIncompleteFlowCodes || [])];
+    const blockedFlowCodes = [...new Set(input.blockedFlowCodes || input.failedProcessCodes || [])];
+
     if (input.finalStatus === 'PUBLISHED') {
       return {
         decision: 'pass',
@@ -83,6 +109,10 @@ export class CriticAgent {
         reason: input.reason,
         missingEvidence: [],
         nextAction: 'publish_runtime_contract',
+        publishableFlowCodes,
+        runtimeReachableFlowCodes,
+        contractIncompleteFlowCodes,
+        blockedFlowCodes,
       };
     }
 
@@ -93,6 +123,10 @@ export class CriticAgent {
         reason: input.reason,
         missingEvidence: [],
         nextAction: 'manual_review',
+        publishableFlowCodes,
+        runtimeReachableFlowCodes,
+        contractIncompleteFlowCodes,
+        blockedFlowCodes,
       };
     }
 
@@ -100,8 +134,12 @@ export class CriticAgent {
       decision: 'block',
       publishable: false,
       reason: input.reason,
-      missingEvidence: (input.failedProcessCodes || []).map((code) => `flow:${code}`),
+      missingEvidence: blockedFlowCodes.map((code) => `flow:${code}`),
       nextAction: 'blocked',
+      publishableFlowCodes,
+      runtimeReachableFlowCodes,
+      contractIncompleteFlowCodes,
+      blockedFlowCodes,
     };
   }
 
@@ -112,6 +150,12 @@ export class CriticAgent {
     const flowModelByCode = new Map((input.flowModels || []).map((flowModel) => [flowModel.processCode, flowModel]));
     return input.runtimeEvidence.processFindings.map((finding) => {
       const flowModel = flowModelByCode.get(finding.processCode);
+      const complexFieldCount = (flowModel?.fieldSemantics || []).filter((field) =>
+        ['checkbox', 'radio', 'select', 'file', 'picker', 'date', 'table_cell'].includes(String(field.controlType || '').trim()),
+      ).length;
+      const verifiedInteractionDigestCount = (flowModel?.fieldSemantics || []).filter((field) => {
+        return this.hasVerifiedComplexInteractionSummary(field);
+      }).length;
       const completenessScore = typeof finding.completenessScore === 'number'
         ? finding.completenessScore
         : flowModel?.verificationState.completenessScore
@@ -122,18 +166,37 @@ export class CriticAgent {
       const blockedReasons = Array.isArray(finding.blockedReasons)
         ? finding.blockedReasons.filter(Boolean)
         : [];
+      const missingComplexInteractionEvidence = complexFieldCount > 0
+        && verifiedInteractionDigestCount < complexFieldCount;
+      const runtimeReachable = finding.runtimeReachable === true || finding.overall === 'passed';
+      const contractComplete = finding.contractComplete === true || (
+        finding.overall === 'passed'
+        && publishRisk !== 'high'
+        && completenessScore >= 0.72
+        && blockedReasons.length === 0
+        && !missingComplexInteractionEvidence
+      );
       const publishable = finding.overall === 'passed'
         && publishRisk !== 'high'
         && completenessScore >= 0.72
-        && blockedReasons.length === 0;
+        && blockedReasons.length === 0
+        && !missingComplexInteractionEvidence;
       return {
         processCode: finding.processCode,
         processName: flowModel?.processName || finding.processCode,
         completenessScore,
         publishRisk,
+        runtimeReachable,
+        contractComplete,
         publishable,
-        blockedReasons,
+        blockedReasons: missingComplexInteractionEvidence
+          ? [
+              ...blockedReasons,
+              `复杂控件真实交互摘要仍不完整（已验证 ${verifiedInteractionDigestCount}/${complexFieldCount}）`,
+            ]
+          : blockedReasons,
         missingEvidence: [
+          ...(missingComplexInteractionEvidence ? [`${finding.processCode}:interaction_digest_incomplete`] : []),
           ...blockedReasons.map((_, index) => `${finding.processCode}:blocked_reason:${index + 1}`),
           ...((flowModel?.verificationState.unresolvedItems || [])
             .filter((issue) => issue.severity === 'high')
@@ -147,5 +210,43 @@ export class CriticAgent {
             : 'manual_review',
       };
     });
+  }
+
+  private hasVerifiedComplexInteractionSummary(
+    field: BootstrapFlowModelArtifact['fieldSemantics'][number] | undefined,
+  ) {
+    if (!field) {
+      return false;
+    }
+
+    const digest = field.interactionDigest && typeof field.interactionDigest === 'object' && !Array.isArray(field.interactionDigest)
+      ? field.interactionDigest as Record<string, any>
+      : null;
+    if (digest && Object.keys(digest).length > 0) {
+      return true;
+    }
+
+    if (field.contractStatus !== 'runtime_verified') {
+      return false;
+    }
+
+    const interactionProtocol = String(field.interactionProtocol || '').trim();
+    const readbackProtocol = String(field.readbackProtocol || '').trim();
+    const runtimeBinding = field.runtimeBinding && typeof field.runtimeBinding === 'object' && !Array.isArray(field.runtimeBinding)
+      ? field.runtimeBinding as Record<string, any>
+      : null;
+    const evidence = Array.isArray(field.contractEvidence)
+      ? field.contractEvidence.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+
+    return Boolean(
+      interactionProtocol
+      || readbackProtocol
+      || runtimeBinding
+      || evidence.includes('readback_verified')
+      || evidence.includes('request_binding')
+      || evidence.includes('upload_binding')
+      || evidence.includes('option_binding'),
+    );
   }
 }

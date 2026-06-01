@@ -80,6 +80,16 @@ describe('BrowserEvaluateBuiltinRegistry', () => {
     expect(script).not.toMatch(/Array\.from\([^)]*querySelectorAll/u);
   });
 
+  it('returns a syntactically valid verify_business_record_readback script', () => {
+    const registry = new BrowserEvaluateBuiltinRegistry();
+    const script = registry.resolve({
+      type: 'evaluate',
+      builtin: 'verify_business_record_readback',
+    } as any);
+
+    expect(() => new vm.Script(`(async function () {\n${script}\n})`)).not.toThrow();
+  });
+
   it('guards against unsafe pseudo submit targets when ranking captured requests', () => {
     const registry = new BrowserEvaluateBuiltinRegistry();
     const script = registry.resolve({
@@ -228,7 +238,11 @@ describe('BrowserEvaluateBuiltinRegistry', () => {
 
     expect(script).toContain("Array.isArray(field?.value)");
     expect(script).toContain(".split(/[ ,\\n，、;；]/g".replace(' ', ''));
-    expect(script).toContain('field.values.every((value) => pageText.includes(value))');
+    expect(script).toContain('collectTargetNodes(doc, field)');
+    expect(script).toContain('fieldValuesMatchText(field, text)');
+    expect(script).toContain('document.text.near_label');
+    expect(script).toContain('isComplexExpectedField(field)');
+    expect(script).toContain("'field.target'");
   });
 
   it('keeps range field fallback constrained to matching boundary labels', () => {

@@ -292,23 +292,29 @@ export class ModelingToolsService {
   buildCriticReports(
     flowModels: BootstrapFlowModelArtifact[],
   ): BootstrapCriticReportArtifact[] {
-    return flowModels.map((flowModel) => ({
-      processCode: flowModel.processCode,
-      processName: flowModel.processName,
-      completenessScore: flowModel.verificationState.completenessScore,
-      publishRisk: flowModel.verificationState.publishRisk,
-      publishable: flowModel.verificationState.publishRisk !== 'high' && flowModel.verificationState.completenessScore >= 0.72,
-      blockedReasons: flowModel.verificationState.unresolvedItems
-        .filter((item) => item.severity === 'high')
-        .map((item) => item.message),
-      missingEvidence: flowModel.verificationState.unresolvedItems.map((item) => item.issueId),
-      unresolvedItems: flowModel.verificationState.unresolvedItems,
-      recommendedNextAction: flowModel.verificationState.publishRisk === 'high'
-        ? 'continue_runtime_validation'
-        : flowModel.verificationState.publishRisk === 'medium'
-          ? 'manual_review'
-          : 'publish',
-    }));
+    return flowModels.map((flowModel) => {
+      const contractComplete = flowModel.verificationState.publishRisk !== 'high'
+        && flowModel.verificationState.completenessScore >= 0.72;
+      return {
+        processCode: flowModel.processCode,
+        processName: flowModel.processName,
+        completenessScore: flowModel.verificationState.completenessScore,
+        publishRisk: flowModel.verificationState.publishRisk,
+        runtimeReachable: flowModel.verificationState.submitReliabilityScore >= 0.72,
+        contractComplete,
+        publishable: contractComplete,
+        blockedReasons: flowModel.verificationState.unresolvedItems
+          .filter((item) => item.severity === 'high')
+          .map((item) => item.message),
+        missingEvidence: flowModel.verificationState.unresolvedItems.map((item) => item.issueId),
+        unresolvedItems: flowModel.verificationState.unresolvedItems,
+        recommendedNextAction: flowModel.verificationState.publishRisk === 'high'
+          ? 'continue_runtime_validation'
+          : flowModel.verificationState.publishRisk === 'medium'
+            ? 'manual_review'
+            : 'publish',
+      };
+    });
   }
 
   buildInitialRuntimeHypothesis(

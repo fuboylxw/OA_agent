@@ -1,6 +1,14 @@
 import axios, { AxiosInstance } from 'axios';
 import { recordRuntimeDiagnostic, RuntimeDiagnosticTraceContext } from './runtime-diagnostics';
 
+type LlmProviderCircuitEntry = {
+  openUntil: number;
+  reason: string;
+};
+
+const llmProviderCircuits = new Map<string, LlmProviderCircuitEntry>();
+const DEFAULT_PROVIDER_CIRCUIT_TTL_MS = 120_000;
+
 // ============================================================
 // LLM Provider Types
 // ============================================================
@@ -119,6 +127,43 @@ export abstract class BaseLLMClient {
     errorLabel = 'LLM API Error',
   ): Promise<LLMResponse> {
     const startedAt = Date.now();
+    const providerCircuitKey = buildProviderCircuitKey(this.config);
+    const providerCircuit = getOpenProviderCircuit(providerCircuitKey);
+    if (providerCircuit) {
+      const circuitMessage = `LLM circuit open: ${providerCircuit.reason}`;
+      recordRuntimeDiagnostic({
+        category: 'llm',
+        eventType: 'llm_error',
+        level: 'error',
+        scope: options?.trace?.scope || 'llm.chat',
+        message: circuitMessage,
+        traceId: options?.trace?.traceId,
+        tenantId: options?.trace?.tenantId,
+        userId: options?.trace?.userId,
+        tags: options?.trace?.tags,
+        data: {
+          provider: this.config.provider,
+          model: this.config.model,
+          durationMs: 0,
+          request: {
+            path: requestPath,
+            messageCount: messages.length,
+            messages,
+            tools: options?.tools?.map((tool) => tool.function.name),
+            toolChoice: options?.toolChoice,
+          },
+          error: {
+            message: circuitMessage,
+          },
+          metadata: {
+            ...(options?.trace?.metadata || {}),
+            circuitState: 'open',
+            circuitReason: providerCircuit.reason,
+          },
+        },
+      });
+      throw new Error(circuitMessage);
+    }
 
     try {
       const response = await this.client.post(requestPath, requestBody);
@@ -185,6 +230,7 @@ export abstract class BaseLLMClient {
           metadata: options?.trace?.metadata,
         },
       });
+      maybeOpenProviderCircuit(providerCircuitKey, error);
 
       throw new Error(`${errorLabel}: ${error.message}`);
     }
@@ -470,4 +516,40 @@ export class LLMClientFactory {
       timeout: parseInt(process.env.LLM_TIMEOUT || '60000', 10),
     });
   }
+}
+
+function buildProviderCircuitKey(config: LLMConfig) {
+  return [config.provider, config.baseURL || '', config.model || '']
+    .map((part) => String(part || '').trim().toLowerCase())
+    .join('::');
+}
+
+function getOpenProviderCircuit(key: string, now = Date.now()) {
+  const entry = llmProviderCircuits.get(key);
+  if (!entry) {
+    return null;
+  }
+  if (entry.openUntil <= now) {
+    llmProviderCircuits.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function maybeOpenProviderCircuit(key: string, error: any, now = Date.now(), ttlMs = DEFAULT_PROVIDER_CIRCUIT_TTL_MS) {
+  const status = Number(error?.response?.status || error?.status);
+  const message = String(error?.message || error || '').trim();
+  const matched = message.match(/\bstatus code\s+(\d{3})\b/i);
+  const parsedStatus = Number.isFinite(status) && status >= 100 ? status : (matched?.[1] ? Number(matched[1]) : NaN);
+  const shouldOpen = [401, 402, 403, 429].includes(parsedStatus)
+    || /(?:insufficient_quota|quota exceeded|payment required|billing)/i.test(message);
+  if (!shouldOpen) {
+    return false;
+  }
+
+  llmProviderCircuits.set(key, {
+    openUntil: now + Math.max(10_000, ttlMs),
+    reason: message || `status code ${parsedStatus}`,
+  });
+  return true;
 }

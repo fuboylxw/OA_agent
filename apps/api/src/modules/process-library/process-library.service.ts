@@ -1125,6 +1125,8 @@ export class ProcessLibraryService {
             reason: probe.reason,
             failureType: probe.failureType || null,
           }],
+          fieldContracts: Array.isArray(probe.fieldContracts) ? probe.fieldContracts : [],
+          flowBlueprint: probe.flowBlueprint || null,
         },
         validationDecision: {
           decision: probe.status === 'passed' ? 'pass' : (probe.status === 'blocked' ? 'retry' : 'block'),
@@ -1693,12 +1695,7 @@ export class ProcessLibraryService {
 
       const nextVersion = (latestTemplate?.version || 0) + 1;
       const primaryApiTool = payload.apiTools.find((tool) => tool.category === 'submit');
-      const publishedDefinition = this.isDirectLinkDefinition(payload.definition)
-        ? withDirectLinkRuntimeCompletionKind({
-          definition: payload.definition as any,
-          completionKind: 'submitted',
-        })
-        : payload.definition;
+      const publishedDefinition = payload.definition;
       const publishedRuntimeDefinition = this.isDirectLinkDefinition(publishedDefinition)
         ? this.ensureDirectLinkQueryRuntime(publishedDefinition as Record<string, any>)
         : publishedDefinition;

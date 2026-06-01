@@ -26,6 +26,7 @@ import type {
   BrowserTaskRunResult,
 } from './browser-runtime.types';
 import {
+  getRemainingRuntimeBudgetMs,
   notifyRuntimeStage,
   throwIfRuntimeAborted,
 } from '../delivery-runtime/runtime-execution-observer';
@@ -51,6 +52,7 @@ class BrowserStepTimeoutError extends Error {
 }
 
 export class BrowserTaskRuntime {
+  private readonly initializeReserveMs = 4_000;
   private readonly sessionManager = new BrowserSessionManager();
   private readonly securityPolicy = new BrowserSecurityPolicy();
   private readonly refCache = new ElementRefCache();
@@ -80,17 +82,23 @@ export class BrowserTaskRuntime {
     const snapshots: BrowserTaskRunResult['snapshots'] = [];
     const adaptiveStepPlans = new Map<string, PageStepDefinition>();
     const runStartedAtMs = Date.now();
-    const runtimeBudgetMs = this.resolveRuntimeBudgetMs(request.runtime);
+    const runtimeBudgetMs = this.resolveRuntimeBudgetMs(request.runtime, request.runtimeObserver);
     let activeScope: AdaptiveExecutionScope | null = null;
     let currentSnapshot = undefined as BrowserTaskRunResult['finalSnapshot'];
     let success = true;
     let errorMessage: string | undefined;
 
     try {
+      const initializeBudgetMs = this.resolveInitializeTimeoutMs(request.runtimeObserver);
+      this.assertOperationBudget(initializeBudgetMs, -1, `${request.action}:initialize`);
       notifyRuntimeStage(request.runtimeObserver, `browser_task_${request.action}_initialize_started`, {
         provider: engineSelection.adapter.provider,
       });
-      await engineSelection.adapter.initialize(session, tab);
+      await this.withOperationDeadline(
+        engineSelection.adapter.initialize(session, tab),
+        initializeBudgetMs,
+        () => new BrowserStepTimeoutError(-1, `${request.action}:initialize`, initializeBudgetMs),
+      );
       notifyRuntimeStage(request.runtimeObserver, `browser_task_${request.action}_initialize_completed`, {
         provider: engineSelection.adapter.provider,
       });
@@ -393,6 +401,13 @@ export class BrowserTaskRuntime {
           }
         }
       }
+    } catch (error: any) {
+      if (this.isBrowserStepTimeoutError(error)) {
+        success = false;
+        errorMessage = error.message || 'browser_step_timeout';
+      } else {
+        throw error;
+      }
     } finally {
       notifyRuntimeStage(request.runtimeObserver, `browser_task_${request.action}_dispose_started`);
       await engineSelection.adapter.dispose(session);
@@ -505,6 +520,10 @@ export class BrowserTaskRuntime {
     runStartedAtMs: number;
     runtimeBudgetMs: number | null;
   }) {
+    if (input.effectiveStep.type === 'upload') {
+      return null;
+    }
+
     let reasoningSnapshot = input.initialSnapshot;
     let currentSnapshot = input.initialSnapshot;
     let latestErrorMessage = input.initialErrorMessage;
@@ -1468,7 +1487,7 @@ export class BrowserTaskRuntime {
   }
 
   private isScopeSensitiveStep(step: PageStepDefinition) {
-    return ['input', 'select', 'upload', 'extract', 'click'].includes(step.type);
+    return ['input', 'select', 'extract', 'click'].includes(step.type);
   }
 
   private readRuntimeHint(step: PageStepDefinition, key: string) {
@@ -1562,12 +1581,33 @@ export class BrowserTaskRuntime {
     return 30000;
   }
 
-  private resolveRuntimeBudgetMs(runtime: BrowserTaskRequest['runtime']) {
+  private resolveRuntimeBudgetMs(
+    runtime: BrowserTaskRequest['runtime'],
+    observer?: BrowserTaskRequest['runtimeObserver'],
+  ) {
+    const globalBudgetMs = getRemainingRuntimeBudgetMs(observer);
+    if (globalBudgetMs !== null) {
+      return Math.max(0, globalBudgetMs);
+    }
     const runtimeTimeout = Number(runtime.timeoutMs);
     if (!Number.isFinite(runtimeTimeout) || runtimeTimeout <= 0) {
       return null;
     }
     return Math.max(1000, Math.min(Math.round(runtimeTimeout), 120000));
+  }
+
+  private resolveInitializeTimeoutMs(
+    observer: BrowserTaskRequest['runtimeObserver'],
+  ) {
+    const remainingBudgetMs = getRemainingRuntimeBudgetMs(observer);
+    if (remainingBudgetMs === null) {
+      return 15_000;
+    }
+    const usableBudgetMs = remainingBudgetMs - this.initializeReserveMs;
+    if (usableBudgetMs <= 0) {
+      return 0;
+    }
+    return Math.max(1_000, Math.min(15_000, usableBudgetMs));
   }
 
   private resolveRemainingRuntimeBudgetMs(

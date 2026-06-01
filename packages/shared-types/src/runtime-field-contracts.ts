@@ -33,7 +33,6 @@ export type RuntimeFieldReadbackProtocol =
   | 'structured_choice'
   | 'structured_toggle'
   | 'hidden_value'
-  | 'ocr_visual'
   | 'business_query'
   | 'system_state'
   | 'none';
@@ -42,7 +41,43 @@ export interface RuntimeFieldOptionBinding {
   label?: string | null;
   value?: string | null;
   requestValue?: string | null;
+  requestScope?: 'body' | 'query' | 'headers' | null;
   requestPath?: string | null;
+  selectedValue?: string | null;
+  unselectedValue?: string | null;
+  verified?: boolean | null;
+  evidence?: RuntimeFieldContractEvidence[];
+}
+
+export interface RuntimeFieldWriteContract {
+  mode?: 'dom' | 'request_patch' | 'upload' | 'system_derived' | 'readonly' | 'unknown';
+  target?: {
+    selector?: string | null;
+    id?: string | null;
+    name?: string | null;
+    requestFieldName?: string | null;
+  } | null;
+  interactionProtocol?: RuntimeFieldInteractionProtocol;
+  requestPatches?: Array<Record<string, any>>;
+  interactionDiagnostics?: Record<string, any> | null;
+  valueSource?: 'declared_input' | 'system_value' | 'unknown';
+  verified?: boolean | null;
+  verifiedBy?: 'dom_binding' | 'request_binding' | 'runtime_outcome' | 'unknown' | null;
+}
+
+export interface RuntimeFieldReadbackContract {
+  mode?: 'dom_value' | 'structured_value' | 'structured_choice' | 'hidden_value' | 'uploaded_listing' | 'business_query' | 'system_state' | 'none' | 'unknown';
+  target?: {
+    selector?: string | null;
+    id?: string | null;
+    name?: string | null;
+    readbackPath?: string | null;
+  } | null;
+  readbackProtocol?: RuntimeFieldReadbackProtocol;
+  verifyStrategy?: RuntimeFieldContract['verifyStrategy'];
+  interactionDiagnostics?: Record<string, any> | null;
+  verified?: boolean | null;
+  verifiedBy?: 'dom_readback' | 'business_query' | 'runtime_outcome' | 'system_state' | 'unknown' | null;
 }
 
 export interface RuntimeFieldContract {
@@ -64,6 +99,8 @@ export interface RuntimeFieldContract {
   scopeSignature?: string | null;
   requestFieldName?: string | null;
   requestPatches?: Array<Record<string, any>>;
+  writeContract?: RuntimeFieldWriteContract | null;
+  readbackContract?: RuntimeFieldReadbackContract | null;
   options?: RuntimeFieldOptionBinding[];
   evidence: RuntimeFieldContractEvidence[];
   source: RuntimeFieldContractSource;
@@ -189,8 +226,10 @@ export interface NetworkFieldExecutionContract {
   label?: string | null;
   inputMode: 'network_patch' | 'upload_network' | 'system_derived' | 'readonly' | 'browser_fallback';
   requestPatches: NetworkPayloadPatch[];
+  interactionDiagnostics?: Record<string, any> | null;
   valueTransform?: NetworkPayloadValueTransform | null;
   optionValueMap?: Record<string, any>;
+  optionBindings?: RuntimeFieldOptionBinding[];
   dependencyPaths?: string[];
   readbackPath?: string | null;
   verificationStatus: 'runtime_verified' | 'needs_probe' | 'blocked';
@@ -271,6 +310,9 @@ export function applyNetworkFieldContractsToPayload(input: {
       continue;
     }
     const rawValue = input.values[contract.fieldKey];
+    if (applyNetworkOptionBindings(nextPayload, contract, rawValue)) {
+      continue;
+    }
     const mappedValue = resolveNetworkPatchValue(rawValue, contract.optionValueMap);
     const patches = Array.isArray(contract.requestPatches) ? contract.requestPatches : [];
     for (const patch of patches) {
@@ -388,6 +430,11 @@ export function buildNetworkFieldExecutionContract(
         .map((patch) => normalizeNetworkPayloadPatch(patch))
         .filter((patch): patch is NetworkPayloadPatch => Boolean(patch))
     : [];
+  const optionBindings = Array.isArray(normalized.options)
+    ? normalized.options
+        .map((option) => normalizeRuntimeFieldOptionBinding(option))
+        .filter((option): option is RuntimeFieldOptionBinding => Boolean(option?.requestPath))
+    : [];
   if (requestPatches.length === 0 && normalized.requestFieldName) {
     requestPatches.push({
       scope: 'body',
@@ -409,6 +456,7 @@ export function buildNetworkFieldExecutionContract(
     inputMode !== 'system_derived'
     && inputMode !== 'readonly'
     && requestPatches.length === 0
+    && optionBindings.length === 0
   ) {
     return null;
   }
@@ -418,10 +466,14 @@ export function buildNetworkFieldExecutionContract(
     label: normalized.label || null,
     inputMode,
     requestPatches,
+    interactionDiagnostics: normalized.writeContract?.interactionDiagnostics
+      || normalized.readbackContract?.interactionDiagnostics
+      || null,
     valueTransform: normalized.probeStrategy === 'date_input' || normalized.controlFamily === 'date'
       ? 'toString'
       : null,
     optionValueMap: buildNetworkOptionValueMap(normalized.options),
+    optionBindings: optionBindings.length > 0 ? optionBindings : undefined,
     dependencyPaths: [],
     readbackPath: normalized.readbackPath || null,
     verificationStatus: 'runtime_verified',
@@ -532,16 +584,12 @@ export function normalizeRuntimeFieldContract(value: unknown): RuntimeFieldContr
     scopeSignature: String(record.scopeSignature || '').trim() || undefined,
     requestFieldName: String(record.requestFieldName || '').trim() || undefined,
     requestPatches: Array.isArray(record.requestPatches) ? record.requestPatches : undefined,
+    writeContract: normalizeRuntimeFieldWriteContract(record.writeContract, record),
+    readbackContract: normalizeRuntimeFieldReadbackContract(record.readbackContract, record, evidence),
     options: Array.isArray(record.options)
-      ? record.options.map((option) => {
-        const next = asRecord(option);
-        return {
-          label: String(next.label || '').trim() || null,
-          value: String(next.value || '').trim() || null,
-          requestValue: String(next.requestValue || '').trim() || null,
-          requestPath: String(next.requestPath || '').trim() || null,
-        };
-      })
+      ? record.options
+          .map((option) => normalizeRuntimeFieldOptionBinding(option))
+          .filter((option): option is RuntimeFieldOptionBinding => Boolean(option))
       : undefined,
     evidence: dedupeEvidence(evidence),
     source: record.source === 'resolved_field_bindings'
@@ -559,6 +607,654 @@ export function normalizeRuntimeFieldContract(value: unknown): RuntimeFieldContr
     readbackVerified: typeof record.readbackVerified === 'boolean' ? record.readbackVerified : undefined,
     verificationStatus: normalizeRuntimeFieldVerificationStatus(record.verificationStatus, evidence),
   } satisfies RuntimeFieldContract;
+}
+
+function normalizeRuntimeFieldOptionBinding(value: unknown): RuntimeFieldOptionBinding | null {
+  const record = asRecord(value);
+  if (Object.keys(record).length === 0) {
+    return null;
+  }
+  const requestPath = String(record.requestPath || '').trim();
+  const explicitRequestScope = ['body', 'query', 'headers'].includes(String(record.requestScope || '').trim())
+    ? String(record.requestScope).trim() as 'body' | 'query' | 'headers'
+    : null;
+  const evidence = Array.isArray(record.evidence)
+    ? record.evidence.filter((item) =>
+      item === 'dom_binding'
+      || item === 'request_binding'
+      || item === 'readback_verified'
+      || item === 'format_verified'
+      || item === 'option_binding'
+      || item === 'upload_binding'
+      || item === 'system_derived'
+      || item === 'readonly')
+    : [];
+  const normalized: RuntimeFieldOptionBinding = {
+    label: String(record.label || '').trim() || null,
+    value: String(record.value || '').trim() || null,
+    requestValue: String(record.requestValue || record.selectedValue || '').trim() || null,
+    requestScope: explicitRequestScope || (requestPath ? 'body' : null),
+    requestPath: requestPath || null,
+    selectedValue: String(record.selectedValue || record.requestValue || '').trim() || null,
+    unselectedValue: record.unselectedValue === undefined || record.unselectedValue === null
+      ? null
+      : String(record.unselectedValue).trim(),
+    verified: typeof record.verified === 'boolean' ? record.verified : undefined,
+    evidence: dedupeEvidence(evidence),
+  };
+  return normalized.label
+    || normalized.value
+    || normalized.requestValue
+    || normalized.requestPath
+    ? normalized
+    : null;
+}
+
+export function canonicalizeRuntimeFieldContracts(
+  runtimeContracts: RuntimeFieldContract[],
+) {
+  const grouped = new Map<string, RuntimeFieldContract[]>();
+
+  for (const value of runtimeContracts) {
+    const contract = normalizeRuntimeFieldContract(value);
+    if (!contract) {
+      continue;
+    }
+    const canonicalFieldKey = resolveCanonicalRuntimeFieldContractKey(contract);
+    const existing = grouped.get(canonicalFieldKey) || [];
+    existing.push(contract);
+    grouped.set(canonicalFieldKey, existing);
+  }
+
+  return [...grouped.entries()]
+    .map(([canonicalFieldKey, contracts]) =>
+      mergeCanonicalRuntimeFieldContracts(canonicalFieldKey, contracts))
+    .filter((contract): contract is RuntimeFieldContract => Boolean(contract));
+}
+
+export function buildCanonicalRuntimeFieldContractIdentityIndex(
+  runtimeContracts: RuntimeFieldContract[],
+) {
+  const index = new Map<string, RuntimeFieldContract[]>();
+  for (const contract of canonicalizeRuntimeFieldContracts(runtimeContracts)) {
+    for (const identity of getRuntimeFieldContractSemanticIdentities(contract)) {
+      const existing = index.get(identity) || [];
+      existing.push(contract);
+      index.set(identity, existing);
+    }
+  }
+  return index;
+}
+
+export function getRuntimeFieldContractSemanticIdentities(
+  contract: RuntimeFieldContract | null | undefined,
+) {
+  if (!contract) {
+    return [];
+  }
+  return dedupeStrings([
+    contract.canonicalFieldKey,
+    contract.fieldKey,
+    ...(Array.isArray(contract.aliases)
+      ? contract.aliases.filter((value) => isSemanticRuntimeFieldIdentityCandidate(value))
+      : []),
+    contract.label,
+  ].flatMap((value) => expandRuntimeFieldIdentityAliases(value)));
+}
+
+function isSemanticRuntimeFieldIdentityCandidate(value: unknown) {
+  const normalized = String(value || '').trim();
+  if (!normalized) {
+    return false;
+  }
+  if (
+    normalized.startsWith('#')
+    || normalized.includes('>')
+    || normalized.includes('nth-of-type')
+    || normalized.includes('[')
+    || normalized.includes(']')
+  ) {
+    return false;
+  }
+  if (/^field[_-]?\d+([_-](inner|txt|id|name))?$/i.test(normalized)) {
+    return false;
+  }
+  return true;
+}
+
+function resolveCanonicalRuntimeFieldContractKey(
+  contract: RuntimeFieldContract,
+) {
+  const preferred = [
+    contract.canonicalFieldKey,
+    contract.fieldKey,
+    contract.label,
+    ...(Array.isArray(contract.aliases) ? contract.aliases : []),
+  ]
+    .flatMap((value) => expandRuntimeFieldIdentityAliases(value))
+    .find(Boolean);
+  return preferred || String(contract.fieldKey || '').trim();
+}
+
+function mergeCanonicalRuntimeFieldContracts(
+  canonicalFieldKey: string,
+  contracts: RuntimeFieldContract[],
+) {
+  const normalizedContracts = contracts
+    .map((contract) => normalizeRuntimeFieldContract(contract))
+    .filter((contract): contract is RuntimeFieldContract => Boolean(contract));
+  if (normalizedContracts.length === 0) {
+    return null;
+  }
+
+  const primary = selectPreferredRuntimeFieldContract(normalizedContracts);
+  const merged: RuntimeFieldContract = {
+    ...primary,
+    fieldKey: canonicalFieldKey,
+    canonicalFieldKey,
+    aliases: mergeRuntimeFieldContractAliases(
+      ...normalizedContracts.flatMap((contract) => [
+        contract.aliases,
+        [contract.fieldKey, contract.label, contract.selector, contract.id, contract.name, contract.requestFieldName, contract.placeholder],
+      ]),
+    ),
+    evidence: dedupeEvidence(normalizedContracts.flatMap((contract) => contract.evidence || [])),
+    requestPatches: mergeRuntimeFieldRequestPatches(normalizedContracts),
+    writeContract: mergeRuntimeFieldWriteContracts(normalizedContracts),
+    readbackContract: mergeRuntimeFieldReadbackContracts(normalizedContracts),
+    options: mergeRuntimeFieldOptions(normalizedContracts),
+    filled: normalizedContracts.some((contract) => contract.filled === true)
+      ? true
+      : normalizedContracts.some((contract) => contract.filled === false)
+        ? false
+        : undefined,
+    readbackVerified: normalizedContracts.some((contract) => contract.readbackVerified === true)
+      ? true
+      : normalizedContracts.some((contract) => contract.readbackVerified === false)
+        ? false
+        : undefined,
+    requestedValue: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.requestedValue)),
+    readbackValue: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.readbackValue)),
+    readbackPath: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.readbackPath)),
+    verificationStatus: mergeRuntimeFieldVerificationStatus(normalizedContracts),
+    truthLevel: mergeRuntimeFieldTruthLevel(normalizedContracts),
+    source: primary.source,
+    label: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.label)),
+    selector: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.selector)),
+    id: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.id)),
+    name: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.name)),
+    placeholder: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.placeholder)),
+    stage: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.stage)) as RuntimeFieldContract['stage'] | undefined,
+    controlFamily: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.controlFamily)) as RuntimeFieldContract['controlFamily'] | undefined,
+    probeStrategy: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.probeStrategy)) as RuntimeFieldContract['probeStrategy'] | undefined,
+    verifyStrategy: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.verifyStrategy)) as RuntimeFieldContract['verifyStrategy'] | undefined,
+    interactionProtocol: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.interactionProtocol)) as RuntimeFieldInteractionProtocol | undefined,
+    readbackProtocol: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.readbackProtocol)) as RuntimeFieldReadbackProtocol | undefined,
+    scopeSignature: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.scopeSignature)),
+    requestFieldName: firstNonEmptyRuntimeFieldValue(normalizedContracts.map((contract) => contract.requestFieldName)),
+  };
+
+  return normalizeRuntimeFieldContract(merged);
+}
+
+function normalizeRuntimeFieldWriteContract(
+  value: unknown,
+  record: Record<string, any>,
+): RuntimeFieldWriteContract | undefined {
+  const explicit = asRecord(value);
+  const requestPatches = Array.isArray(explicit.requestPatches)
+    ? explicit.requestPatches
+    : Array.isArray(record.requestPatches) ? record.requestPatches : undefined;
+  const requestFieldName = String(
+    explicit.target && typeof explicit.target === 'object'
+      ? asRecord(explicit.target).requestFieldName || ''
+      : '',
+  ).trim() || String(record.requestFieldName || '').trim() || undefined;
+  const selector = String(
+    explicit.target && typeof explicit.target === 'object'
+      ? asRecord(explicit.target).selector || ''
+      : '',
+  ).trim() || String(record.selector || '').trim() || undefined;
+  const id = String(
+    explicit.target && typeof explicit.target === 'object'
+      ? asRecord(explicit.target).id || ''
+      : '',
+  ).trim() || String(record.id || '').trim() || undefined;
+  const name = String(
+    explicit.target && typeof explicit.target === 'object'
+      ? asRecord(explicit.target).name || ''
+      : '',
+  ).trim() || String(record.name || '').trim() || undefined;
+  const interactionProtocol = normalizeRuntimeFieldInteractionProtocol(explicit.interactionProtocol)
+    || normalizeRuntimeFieldInteractionProtocol(record.interactionProtocol)
+    || inferRuntimeFieldInteractionProtocol(record as RuntimeFieldContract);
+  const mode = String(explicit.mode || '').trim()
+    || inferRuntimeFieldWriteMode({
+      requestPatches,
+      requestFieldName,
+      interactionProtocol,
+      controlFamily: String(record.controlFamily || '').trim(),
+      evidence: Array.isArray(record.evidence) ? record.evidence : [],
+    });
+  const verified = typeof explicit.verified === 'boolean'
+    ? explicit.verified
+    : inferRuntimeFieldWriteVerified(record);
+
+  if (
+    !mode
+    && !selector
+    && !id
+    && !name
+    && !requestFieldName
+    && !Array.isArray(requestPatches)
+  ) {
+    return undefined;
+  }
+
+  return {
+    mode: normalizeRuntimeFieldWriteMode(mode),
+    target: {
+      selector: selector || null,
+      id: id || null,
+      name: name || null,
+      requestFieldName: requestFieldName || null,
+    },
+    interactionProtocol,
+    requestPatches: Array.isArray(requestPatches) ? requestPatches : undefined,
+    interactionDiagnostics: explicit.interactionDiagnostics && typeof explicit.interactionDiagnostics === 'object'
+      ? explicit.interactionDiagnostics as Record<string, any>
+      : undefined,
+    valueSource: normalizeRuntimeFieldWriteValueSource(String(explicit.valueSource || '').trim() || 'declared_input'),
+    verified,
+    verifiedBy: normalizeRuntimeFieldWriteVerifiedBy(String(explicit.verifiedBy || '').trim())
+      || inferRuntimeFieldWriteVerifiedBy(record, verified),
+  };
+}
+
+function normalizeRuntimeFieldReadbackContract(
+  value: unknown,
+  record: Record<string, any>,
+  evidence: RuntimeFieldContractEvidence[],
+): RuntimeFieldReadbackContract | undefined {
+  const explicit = asRecord(value);
+  const selector = String(
+    explicit.target && typeof explicit.target === 'object'
+      ? asRecord(explicit.target).selector || ''
+      : '',
+  ).trim() || String(record.selector || '').trim() || undefined;
+  const id = String(
+    explicit.target && typeof explicit.target === 'object'
+      ? asRecord(explicit.target).id || ''
+      : '',
+  ).trim() || String(record.id || '').trim() || undefined;
+  const name = String(
+    explicit.target && typeof explicit.target === 'object'
+      ? asRecord(explicit.target).name || ''
+      : '',
+  ).trim() || String(record.name || '').trim() || undefined;
+  const readbackPath = String(
+    explicit.target && typeof explicit.target === 'object'
+      ? asRecord(explicit.target).readbackPath || ''
+      : '',
+  ).trim() || String(record.readbackPath || '').trim() || undefined;
+  const readbackProtocol = normalizeRuntimeFieldReadbackProtocol(explicit.readbackProtocol)
+    || normalizeRuntimeFieldReadbackProtocol(record.readbackProtocol)
+    || inferRuntimeFieldReadbackProtocol({
+      ...record,
+      evidence,
+    } as RuntimeFieldContract);
+  const verifyStrategy = [
+    'dom_readback',
+    'hidden_value',
+    'request_binding',
+    'uploaded_listing',
+    'business_query',
+    'choice_state',
+    'system_state',
+  ].includes(String(explicit.verifyStrategy || '').trim())
+    ? String(explicit.verifyStrategy).trim() as RuntimeFieldContract['verifyStrategy']
+    : [
+      'dom_readback',
+      'hidden_value',
+      'request_binding',
+      'uploaded_listing',
+      'business_query',
+      'choice_state',
+      'system_state',
+    ].includes(String(record.verifyStrategy || '').trim())
+      ? String(record.verifyStrategy).trim() as RuntimeFieldContract['verifyStrategy']
+      : undefined;
+  const mode = String(explicit.mode || '').trim()
+    || inferRuntimeFieldReadbackMode({
+      readbackProtocol,
+      verifyStrategy,
+      readbackPath,
+      evidence,
+    });
+  const verified = typeof explicit.verified === 'boolean'
+    ? explicit.verified
+    : typeof record.readbackVerified === 'boolean'
+      ? record.readbackVerified
+      : undefined;
+
+  if (!mode && !selector && !id && !name && !readbackPath && !readbackProtocol) {
+    return undefined;
+  }
+
+  return {
+    mode: normalizeRuntimeFieldReadbackMode(mode),
+    target: {
+      selector: selector || null,
+      id: id || null,
+      name: name || null,
+      readbackPath: readbackPath || null,
+    },
+    readbackProtocol,
+    verifyStrategy,
+    interactionDiagnostics: explicit.interactionDiagnostics && typeof explicit.interactionDiagnostics === 'object'
+      ? explicit.interactionDiagnostics as Record<string, any>
+      : undefined,
+    verified,
+    verifiedBy: normalizeRuntimeFieldReadbackVerifiedBy(String(explicit.verifiedBy || '').trim())
+      || inferRuntimeFieldReadbackVerifiedBy(record, verified, verifyStrategy),
+  };
+}
+
+function selectPreferredRuntimeFieldContract(
+  contracts: RuntimeFieldContract[],
+) {
+  return [...contracts].sort((left, right) =>
+    scoreRuntimeFieldContract(right) - scoreRuntimeFieldContract(left))[0];
+}
+
+function scoreRuntimeFieldContract(contract: RuntimeFieldContract) {
+  let score = 0;
+  if (contract.readbackVerified === true) score += 100;
+  if (contract.verificationStatus === 'business_verified') score += 90;
+  else if (contract.verificationStatus === 'readback_verified') score += 80;
+  else if (contract.verificationStatus === 'request_verified') score += 60;
+  else if (contract.verificationStatus === 'located') score += 30;
+  if (contract.truthLevel === 'business_verified') score += 70;
+  else if (contract.truthLevel === 'readback_verified') score += 60;
+  else if (contract.truthLevel === 'written') score += 30;
+  if (Array.isArray(contract.requestPatches) && contract.requestPatches.length > 0) score += 15;
+  if (Array.isArray(contract.options) && contract.options.length > 0) score += 10;
+  if (contract.selector) score += 8;
+  if (contract.requestFieldName) score += 8;
+  if (contract.label) score += 4;
+  if (contract.fieldKey === contract.canonicalFieldKey) score += 2;
+  return score;
+}
+
+function mergeRuntimeFieldContractAliases(...sources: Array<unknown>) {
+  return dedupeStrings(
+    sources.flatMap((source) =>
+      Array.isArray(source)
+        ? source.flatMap((value) => expandRuntimeFieldIdentityAliases(value))
+        : expandRuntimeFieldIdentityAliases(source)),
+  );
+}
+
+function mergeRuntimeFieldRequestPatches(contracts: RuntimeFieldContract[]) {
+  const merged = contracts.flatMap((contract) =>
+    Array.isArray(contract.requestPatches) ? contract.requestPatches : []);
+  const seen = new Set<string>();
+  return merged.filter((patch) => {
+    const normalized = normalizeNetworkPayloadPatch(patch);
+    if (!normalized) {
+      return false;
+    }
+    const key = [
+      normalized.scope || 'body',
+      normalized.path,
+      normalized.source || '',
+      normalized.transform || 'identity',
+    ].join('::');
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
+function mergeRuntimeFieldOptions(contracts: RuntimeFieldContract[]) {
+  const merged = contracts.flatMap((contract) =>
+    Array.isArray(contract.options) ? contract.options : []);
+  const seen = new Set<string>();
+  const next: RuntimeFieldOptionBinding[] = [];
+  for (const option of merged) {
+    const key = [
+      String(option?.label || '').trim(),
+      String(option?.value || '').trim(),
+      String(option?.requestValue || '').trim(),
+      String(option?.requestPath || '').trim(),
+    ].join('::');
+    if (!key.replace(/:/g, '')) {
+      continue;
+    }
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    next.push({
+      label: String(option?.label || '').trim() || null,
+      value: String(option?.value || '').trim() || null,
+      requestValue: String(option?.requestValue || '').trim() || null,
+      requestPath: String(option?.requestPath || '').trim() || null,
+      selectedValue: String(option?.selectedValue || option?.requestValue || '').trim() || null,
+      unselectedValue: option?.unselectedValue === undefined || option?.unselectedValue === null
+        ? null
+        : String(option.unselectedValue).trim(),
+      verified: typeof option?.verified === 'boolean' ? option.verified : undefined,
+      evidence: Array.isArray(option?.evidence) ? dedupeEvidence(option.evidence) : undefined,
+    });
+  }
+  return next.length > 0 ? next : undefined;
+}
+
+function mergeRuntimeFieldWriteContracts(contracts: RuntimeFieldContract[]) {
+  const writeContracts = contracts
+    .map((contract) => contract.writeContract)
+    .filter((contract): contract is RuntimeFieldWriteContract => Boolean(contract));
+  if (writeContracts.length === 0) {
+    return undefined;
+  }
+  return {
+    mode: firstNonEmptyRuntimeFieldValue(writeContracts.map((contract) => contract.mode)) as RuntimeFieldWriteContract['mode'] | undefined,
+    target: {
+      selector: firstNonEmptyRuntimeFieldValue(writeContracts.map((contract) => contract.target?.selector)) || null,
+      id: firstNonEmptyRuntimeFieldValue(writeContracts.map((contract) => contract.target?.id)) || null,
+      name: firstNonEmptyRuntimeFieldValue(writeContracts.map((contract) => contract.target?.name)) || null,
+      requestFieldName: firstNonEmptyRuntimeFieldValue(writeContracts.map((contract) => contract.target?.requestFieldName)) || null,
+    },
+    interactionProtocol: firstNonEmptyRuntimeFieldValue(writeContracts.map((contract) => contract.interactionProtocol)) as RuntimeFieldInteractionProtocol | undefined,
+    requestPatches: mergeRuntimeFieldRequestPatches(contracts),
+    interactionDiagnostics: writeContracts.find((contract) =>
+      Boolean(contract.interactionDiagnostics && Object.keys(contract.interactionDiagnostics).length > 0)
+    )?.interactionDiagnostics,
+    valueSource: firstNonEmptyRuntimeFieldValue(writeContracts.map((contract) => contract.valueSource)) as RuntimeFieldWriteContract['valueSource'] | undefined,
+    verified: writeContracts.some((contract) => contract.verified === true)
+      ? true
+      : writeContracts.some((contract) => contract.verified === false)
+        ? false
+        : undefined,
+    verifiedBy: firstNonEmptyRuntimeFieldValue(writeContracts.map((contract) => contract.verifiedBy)) as RuntimeFieldWriteContract['verifiedBy'] | undefined,
+  } satisfies RuntimeFieldWriteContract;
+}
+
+function mergeRuntimeFieldReadbackContracts(contracts: RuntimeFieldContract[]) {
+  const readbackContracts = contracts
+    .map((contract) => contract.readbackContract)
+    .filter((contract): contract is RuntimeFieldReadbackContract => Boolean(contract));
+  if (readbackContracts.length === 0) {
+    return undefined;
+  }
+  return {
+    mode: firstNonEmptyRuntimeFieldValue(readbackContracts.map((contract) => contract.mode)) as RuntimeFieldReadbackContract['mode'] | undefined,
+    target: {
+      selector: firstNonEmptyRuntimeFieldValue(readbackContracts.map((contract) => contract.target?.selector)) || null,
+      id: firstNonEmptyRuntimeFieldValue(readbackContracts.map((contract) => contract.target?.id)) || null,
+      name: firstNonEmptyRuntimeFieldValue(readbackContracts.map((contract) => contract.target?.name)) || null,
+      readbackPath: firstNonEmptyRuntimeFieldValue(readbackContracts.map((contract) => contract.target?.readbackPath)) || null,
+    },
+    readbackProtocol: firstNonEmptyRuntimeFieldValue(readbackContracts.map((contract) => contract.readbackProtocol)) as RuntimeFieldReadbackProtocol | undefined,
+    verifyStrategy: firstNonEmptyRuntimeFieldValue(readbackContracts.map((contract) => contract.verifyStrategy)) as RuntimeFieldContract['verifyStrategy'] | undefined,
+    interactionDiagnostics: readbackContracts.find((contract) =>
+      Boolean(contract.interactionDiagnostics && Object.keys(contract.interactionDiagnostics).length > 0)
+    )?.interactionDiagnostics,
+    verified: readbackContracts.some((contract) => contract.verified === true)
+      ? true
+      : readbackContracts.some((contract) => contract.verified === false)
+        ? false
+        : undefined,
+    verifiedBy: firstNonEmptyRuntimeFieldValue(readbackContracts.map((contract) => contract.verifiedBy)) as RuntimeFieldReadbackContract['verifiedBy'] | undefined,
+  } satisfies RuntimeFieldReadbackContract;
+}
+
+function mergeRuntimeFieldVerificationStatus(
+  contracts: RuntimeFieldContract[],
+) {
+  const ordered: Array<NonNullable<RuntimeFieldContract['verificationStatus']>> = [
+    'business_verified',
+    'readback_verified',
+    'request_verified',
+    'written',
+    'submit_bound',
+    'system_resolved',
+    'located',
+  ];
+  return ordered.find((status) =>
+    contracts.some((contract) => contract.verificationStatus === status));
+}
+
+function mergeRuntimeFieldTruthLevel(
+  contracts: RuntimeFieldContract[],
+) {
+  const ordered: Array<NonNullable<RuntimeFieldContract['truthLevel']>> = [
+    'business_verified',
+    'readback_verified',
+    'request_verified',
+    'written',
+    'located',
+    'none',
+  ];
+  return ordered.find((status) =>
+    contracts.some((contract) => contract.truthLevel === status));
+}
+
+function firstNonEmptyRuntimeFieldValue<T>(
+  values: Array<T | null | undefined>,
+) {
+  return values.find((value) => {
+    if (value === null || value === undefined) {
+      return false;
+    }
+    if (typeof value === 'string') {
+      return value.trim().length > 0;
+    }
+    return true;
+  });
+}
+
+function normalizeRuntimeFieldWriteMode(value: string) {
+  return ['dom', 'request_patch', 'upload', 'system_derived', 'readonly', 'unknown'].includes(value)
+    ? value as RuntimeFieldWriteContract['mode']
+    : undefined;
+}
+
+function normalizeRuntimeFieldReadbackMode(value: string) {
+  return ['dom_value', 'structured_value', 'structured_choice', 'hidden_value', 'uploaded_listing', 'business_query', 'system_state', 'none', 'unknown'].includes(value)
+    ? value as RuntimeFieldReadbackContract['mode']
+    : undefined;
+}
+
+function normalizeRuntimeFieldWriteValueSource(value: string) {
+  return ['declared_input', 'system_value', 'unknown'].includes(value)
+    ? value as RuntimeFieldWriteContract['valueSource']
+    : undefined;
+}
+
+function normalizeRuntimeFieldWriteVerifiedBy(value: string) {
+  return ['dom_binding', 'request_binding', 'runtime_outcome', 'unknown'].includes(value)
+    ? value as RuntimeFieldWriteContract['verifiedBy']
+    : undefined;
+}
+
+function normalizeRuntimeFieldReadbackVerifiedBy(value: string) {
+  return ['dom_readback', 'business_query', 'runtime_outcome', 'system_state', 'unknown'].includes(value)
+    ? value as RuntimeFieldReadbackContract['verifiedBy']
+    : undefined;
+}
+
+function inferRuntimeFieldWriteMode(input: {
+  requestPatches?: Array<Record<string, any>>;
+  requestFieldName?: string;
+  interactionProtocol?: RuntimeFieldInteractionProtocol;
+  controlFamily?: string;
+  evidence: RuntimeFieldContractEvidence[];
+}) {
+  if (input.evidence.includes('system_derived')) return 'system_derived';
+  if (input.evidence.includes('readonly')) return 'readonly';
+  if (input.evidence.includes('upload_binding') || input.interactionProtocol === 'file_attachment') return 'upload';
+  if ((Array.isArray(input.requestPatches) && input.requestPatches.length > 0) || input.requestFieldName) return 'request_patch';
+  if (input.interactionProtocol || input.controlFamily) return 'dom';
+  return 'unknown';
+}
+
+function inferRuntimeFieldReadbackMode(input: {
+  readbackProtocol?: RuntimeFieldReadbackProtocol;
+  verifyStrategy?: RuntimeFieldContract['verifyStrategy'];
+  readbackPath?: string;
+  evidence: RuntimeFieldContractEvidence[];
+}) {
+  if (input.verifyStrategy === 'system_state' || input.evidence.includes('system_derived') || input.evidence.includes('readonly')) return 'system_state';
+  if (input.verifyStrategy === 'business_query') return 'business_query';
+  if (input.verifyStrategy === 'uploaded_listing') return 'uploaded_listing';
+  if (input.verifyStrategy === 'hidden_value' || input.readbackProtocol === 'hidden_value') return 'hidden_value';
+  if (input.readbackProtocol === 'structured_choice') return 'structured_choice';
+  if (input.readbackProtocol === 'structured_value') return 'structured_value';
+  if (input.readbackPath) return 'dom_value';
+  return 'unknown';
+}
+
+function inferRuntimeFieldWriteVerified(record: Record<string, any>) {
+  const evidence = Array.isArray(record.evidence) ? record.evidence : [];
+  return Boolean(
+    record.filled === true
+    || evidence.includes('request_binding')
+    || evidence.includes('upload_binding')
+    || evidence.includes('system_derived')
+    || evidence.includes('readonly'),
+  );
+}
+
+function inferRuntimeFieldWriteVerifiedBy(
+  record: Record<string, any>,
+  verified: boolean | null | undefined,
+) {
+  if (verified !== true) {
+    return 'unknown';
+  }
+  const evidence = Array.isArray(record.evidence) ? record.evidence : [];
+  if (evidence.includes('request_binding')) return 'request_binding';
+  if (record.filled === true) return 'runtime_outcome';
+  if (evidence.includes('dom_binding')) return 'dom_binding';
+  return 'unknown';
+}
+
+function inferRuntimeFieldReadbackVerifiedBy(
+  record: Record<string, any>,
+  verified: boolean | null | undefined,
+  verifyStrategy: RuntimeFieldContract['verifyStrategy'] | undefined,
+) {
+  if (verified !== true) {
+    return 'unknown';
+  }
+  if (verifyStrategy === 'business_query') return 'business_query';
+  if (verifyStrategy === 'system_state') return 'system_state';
+  if (typeof record.readbackVerified === 'boolean') return 'runtime_outcome';
+  return 'dom_readback';
 }
 
 export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<string, any>): RuntimeFieldContract[] {
@@ -592,6 +1288,18 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
       }
     }
     next.fieldKey = normalizedFieldKey;
+    next.canonicalFieldKey = String(next.canonicalFieldKey || normalizedFieldKey).trim() || normalizedFieldKey;
+    next.aliases = mergeRuntimeFieldContractAliases(
+      current.aliases,
+      next.aliases,
+      normalizedFieldKey,
+      next.label,
+      next.selector,
+      next.id,
+      next.name,
+      next.requestFieldName,
+      next.placeholder,
+    );
     next.evidence = dedupeEvidence(next.evidence || []);
     contractByFieldKey.set(normalizedFieldKey, next);
   };
@@ -622,6 +1330,7 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
       evidence.push('readback_verified');
     }
     register(fieldKey, {
+      canonicalFieldKey: fieldKey || undefined,
       label: String(record.label || '').trim() || undefined,
       selector: String(record.selector || '').trim() || undefined,
       id: String(record.id || '').trim() || undefined,
@@ -629,10 +1338,25 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
       placeholder: String(record.placeholder || '').trim() || undefined,
       requestFieldName: String(record.requestFieldName || '').trim() || undefined,
       requestPatches: Array.isArray(record.requestPatches) ? record.requestPatches : undefined,
+      writeContract: Object.keys(asRecord(record.writeContract)).length > 0
+        ? asRecord(record.writeContract) as RuntimeFieldWriteContract
+        : undefined,
+      readbackContract: Object.keys(asRecord(record.readbackContract)).length > 0
+        ? asRecord(record.readbackContract) as RuntimeFieldReadbackContract
+        : undefined,
       requestedValue: String(record.requestedValue || '').trim() || undefined,
       readbackValue: String(record.readbackValue || '').trim() || undefined,
       readbackPath: String(record.readbackPath || '').trim() || undefined,
       readbackVerified: typeof record.readbackVerified === 'boolean' ? record.readbackVerified : undefined,
+      aliases: [
+        String(record.key || '').trim(),
+        String(record.fieldKey || '').trim(),
+        String(record.label || '').trim(),
+        String(record.selector || '').trim(),
+        String(record.id || '').trim(),
+        String(record.name || '').trim(),
+        String(record.requestFieldName || '').trim(),
+      ].filter(Boolean),
       source: 'resolved_field_bindings',
       interactionProtocol: normalizeRuntimeFieldInteractionProtocol(record.interactionProtocol),
       readbackProtocol: normalizeRuntimeFieldReadbackProtocol(record.readbackProtocol),
@@ -660,12 +1384,19 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
       evidence.push('readback_verified');
     }
     register(fieldKey, {
+      canonicalFieldKey: fieldKey || undefined,
       label: String(target.label || '').trim() || undefined,
       selector: String(target.selector || '').trim() || undefined,
       id: String(target.id || '').trim() || undefined,
       name: String(target.name || '').trim() || undefined,
       placeholder: String(target.placeholder || '').trim() || undefined,
       requestFieldName: String(target.requestFieldName || target.name || '').trim() || undefined,
+      writeContract: Object.keys(asRecord(record.writeContract || target.writeContract)).length > 0
+        ? asRecord(record.writeContract || target.writeContract) as RuntimeFieldWriteContract
+        : undefined,
+      readbackContract: Object.keys(asRecord(record.readbackContract || target.readbackContract)).length > 0
+        ? asRecord(record.readbackContract || target.readbackContract) as RuntimeFieldReadbackContract
+        : undefined,
       requestedValue: String(record.requestedValue || target.requestedValue || '').trim() || undefined,
       readbackValue: String(record.readbackValue || target.readbackValue || '').trim() || undefined,
       readbackPath: String(record.readbackPath || target.readbackPath || '').trim() || undefined,
@@ -673,16 +1404,18 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
         ? record.readbackVerified
         : typeof target.readbackVerified === 'boolean' ? target.readbackVerified : undefined,
       options: Array.isArray(record.options)
-        ? record.options.map((option) => {
-          const next = asRecord(option);
-          return {
-            label: String(next.label || '').trim() || null,
-            value: String(next.value || '').trim() || null,
-            requestValue: String(next.requestValue || '').trim() || null,
-            requestPath: String(next.requestPath || '').trim() || null,
-          };
-        })
+        ? record.options
+            .map((option) => normalizeRuntimeFieldOptionBinding(option))
+            .filter((option): option is RuntimeFieldOptionBinding => Boolean(option))
         : undefined,
+      aliases: [
+        fieldKey,
+        String(target.label || '').trim(),
+        String(target.selector || '').trim(),
+        String(target.id || '').trim(),
+        String(target.name || '').trim(),
+        String(target.requestFieldName || target.name || '').trim(),
+      ].filter(Boolean),
       source: 'resolved_field_mappings',
       interactionProtocol: normalizeRuntimeFieldInteractionProtocol(target.interactionProtocol || record.interactionProtocol),
       readbackProtocol: normalizeRuntimeFieldReadbackProtocol(target.readbackProtocol || record.readbackProtocol),
@@ -692,7 +1425,12 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
   const attachmentFieldMap = asRecord(preflightValues.attachmentFieldMap);
   for (const [fieldKey, requestFieldName] of Object.entries(attachmentFieldMap)) {
     register(fieldKey, {
+      canonicalFieldKey: fieldKey,
       requestFieldName: String(requestFieldName || '').trim() || undefined,
+      aliases: [
+        fieldKey,
+        String(requestFieldName || '').trim(),
+      ].filter(Boolean),
       source: 'attachment_field_map',
       interactionProtocol: 'file_attachment',
       readbackProtocol: 'structured_value',
@@ -705,7 +1443,9 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
       continue;
     }
     register(fieldKey, {
+      canonicalFieldKey: fieldKey,
       filled: true,
+      aliases: [fieldKey],
       source: 'filled_fields',
       interactionProtocol: 'direct_input',
       readbackProtocol: 'structured_value',
@@ -719,6 +1459,12 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
     if (!state) {
       continue;
     }
+    const canonicalFieldKey = String(
+      outcome.requestFieldKey
+      || outcome.requestFieldLabel
+      || fieldKey
+      || '',
+    ).trim();
     const requestFieldName = String(
       outcome.requestFieldName
       || outcome.actualFieldName
@@ -744,11 +1490,14 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
       evidence.push('readback_verified');
     }
     register(fieldKey, {
+      canonicalFieldKey: canonicalFieldKey || undefined,
       label: String(outcome.actualFieldLabel || outcome.label || outcome.fieldLabel || '').trim() || undefined,
       selector: String(outcome.actualFieldSelector || outcome.selector || outcome.fieldSelector || '').trim() || undefined,
       id: String(outcome.actualFieldId || outcome.fieldId || '').trim() || undefined,
       name: String(outcome.actualFieldName || outcome.fieldName || '').trim() || undefined,
       requestFieldName: requestFieldName || undefined,
+      writeContract: outcome.writeContract,
+      readbackContract: outcome.readbackContract,
       filled: state === 'filled'
         || state === 'choice_selected'
         || state === 'upload_attached'
@@ -758,6 +1507,22 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
       readbackValue: String(outcome.readbackValue || '').trim() || undefined,
       readbackPath: String(outcome.readbackPath || '').trim() || undefined,
       readbackVerified: typeof outcome.readbackVerified === 'boolean' ? outcome.readbackVerified : undefined,
+      aliases: [
+        fieldKey,
+        String(outcome.requestFieldKey || '').trim(),
+        String(outcome.requestFieldLabel || '').trim(),
+        String(outcome.requestFieldSelector || '').trim(),
+        String(outcome.actualFieldKey || '').trim(),
+        String(outcome.actualFieldLabel || '').trim(),
+        String(outcome.actualFieldSelector || '').trim(),
+        String(outcome.actualFieldId || '').trim(),
+        String(outcome.actualFieldName || '').trim(),
+        String(outcome.fieldKey || '').trim(),
+        String(outcome.fieldLabel || outcome.label || '').trim(),
+        String(outcome.fieldName || '').trim(),
+        String(outcome.fieldId || '').trim(),
+        String(outcome.fieldSelector || outcome.selector || '').trim(),
+      ].filter(Boolean),
       source: 'field_outcomes',
       interactionProtocol: normalizeRuntimeFieldInteractionProtocol(outcome.interactionProtocol)
         || inferRuntimeFieldInteractionProtocol({
@@ -780,9 +1545,11 @@ export function buildRuntimeFieldContractsFromPreflight(preflightValues: Record<
     }, evidence);
   }
 
-  return [...contractByFieldKey.values()]
-    .map((contract) => normalizeRuntimeFieldContract(contract))
-    .filter((contract): contract is RuntimeFieldContract => Boolean(contract));
+  return canonicalizeRuntimeFieldContracts(
+    [...contractByFieldKey.values()]
+      .map((contract) => normalizeRuntimeFieldContract(contract))
+      .filter((contract): contract is RuntimeFieldContract => Boolean(contract)),
+  );
 }
 
 export function extractPreflightValuesFromExecutionPayload(payload: unknown) {
@@ -962,7 +1729,6 @@ function normalizeRuntimeFieldReadbackProtocol(
     'structured_choice',
     'structured_toggle',
     'hidden_value',
-    'ocr_visual',
     'business_query',
     'system_state',
     'none',
@@ -1045,6 +1811,124 @@ function resolveNetworkPatchValue(value: any, valueMap?: Record<string, any>) {
     return valueMap[directKey];
   }
   return value;
+}
+
+function applyNetworkOptionBindings(
+  payload: {
+    body?: any;
+    query?: Record<string, any>;
+    headers?: Record<string, any>;
+  },
+  contract: NetworkFieldExecutionContract,
+  rawValue: any,
+) {
+  const bindings = Array.isArray(contract.optionBindings)
+    ? contract.optionBindings.filter((binding) => String(binding?.requestPath || '').trim())
+    : [];
+  if (bindings.length === 0) {
+    return false;
+  }
+
+  const requestedValues = normalizeNetworkRequestedOptionValues(rawValue);
+  const selectedBindings = bindings.filter((binding) =>
+    optionBindingMatchesRequestedValue(binding, requestedValues));
+  const selectedPathKeys = new Set(selectedBindings.map((binding) => [
+    normalizeRuntimeOptionRequestScope(binding.requestScope),
+    String(binding.requestPath || '').trim(),
+  ].join(':')));
+  let applied = false;
+
+  for (const binding of bindings) {
+    const requestPath = String(binding.requestPath || '').trim();
+    if (!requestPath) {
+      continue;
+    }
+    const selected = selectedBindings.includes(binding);
+    const requestScope = normalizeRuntimeOptionRequestScope(binding.requestScope);
+    const pathKey = [requestScope, requestPath].join(':');
+    if (!selected && selectedPathKeys.has(pathKey)) {
+      continue;
+    }
+    const hasUnselectedValue = binding.unselectedValue !== undefined
+      && binding.unselectedValue !== null;
+    if (!selected && !hasUnselectedValue) {
+      continue;
+    }
+    const value = selected
+      ? (binding.selectedValue ?? binding.requestValue ?? binding.value ?? binding.label ?? '')
+      : binding.unselectedValue;
+    applyNetworkPayloadPatch(payload, {
+      scope: requestScope,
+      path: requestPath,
+      source: contract.fieldKey,
+      transform: 'identity',
+    }, value);
+    applied = true;
+  }
+
+  return applied;
+}
+
+function normalizeRuntimeOptionRequestScope(value: unknown): NetworkPayloadPatchScope {
+  const normalized = String(value || '').trim();
+  return normalized === 'query' || normalized === 'headers'
+    ? normalized
+    : 'body';
+}
+
+function normalizeNetworkRequestedOptionValues(value: any): string[] {
+  const values: string[] = [];
+  const push = (entry: unknown) => {
+    if (entry === undefined || entry === null) {
+      return;
+    }
+    if (Array.isArray(entry)) {
+      entry.forEach(push);
+      return;
+    }
+    if (entry && typeof entry === 'object') {
+      const record = entry as Record<string, any>;
+      push(record.value ?? record.label ?? record.name ?? record.text);
+      return;
+    }
+    String(entry)
+      .split(/[,\n，、;；|]/g)
+      .map((item) => item.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .forEach((item) => values.push(item));
+  };
+  push(value);
+  return Array.from(new Set(values));
+}
+
+function optionBindingMatchesRequestedValue(
+  binding: RuntimeFieldOptionBinding,
+  requestedValues: string[],
+) {
+  if (requestedValues.length === 0) {
+    return false;
+  }
+  const aliases = [
+    binding.label,
+    binding.value,
+  ]
+    .map((value) => normalizeRuntimeOptionComparable(value))
+    .filter(Boolean);
+  return requestedValues
+    .map((value) => normalizeRuntimeOptionComparable(value))
+    .filter(Boolean)
+    .some((requested) =>
+      aliases.some((alias) =>
+        alias === requested
+        || alias.includes(requested)
+        || requested.includes(alias)));
+}
+
+function normalizeRuntimeOptionComparable(value: unknown) {
+  return String(value ?? '')
+    .replace(/\s+/g, '')
+    .trim()
+    .toLowerCase();
 }
 
 function normalizeNetworkPayloadPatch(value: unknown): NetworkPayloadPatch | null {

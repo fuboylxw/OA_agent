@@ -29,6 +29,7 @@ import {
 } from '../common/chat-retention.util';
 import {
   hasConfirmedStatusQueryBusinessTruth,
+  hasConfirmedSubmitNetworkBusinessTruth,
   inferSubmissionCompletionKind,
   getSubmissionStatusText,
   isActiveSubmissionStatus,
@@ -395,6 +396,7 @@ export class SubmissionService {
         : null;
       const queryStatusResult = queryExecution?.statusResult || null;
       const hasBusinessTruth = this.hasConfirmedBusinessTruth(queryExecution);
+      const hasNetworkBusinessTruth = hasConfirmedSubmitNetworkBusinessTruth(persistedResult);
       if (hasBusinessTruth) {
         await this.processToolRegistryService.learnCallableProjectionFromExecution({
           templateId: originalSubmission.templateId,
@@ -405,6 +407,7 @@ export class SubmissionService {
         submitSucceeded: Boolean(result.success),
         completionKind,
         hasBusinessTruth,
+        hasNetworkBusinessTruth,
       });
       const nextProcessStatus = mapSubmissionStatusToChatProcessStatus(nextSubmissionStatus);
       const restoreState = buildConversationRestoreState(nextProcessStatus);
@@ -416,7 +419,7 @@ export class SubmissionService {
           status: nextSubmissionStatus,
           oaSubmissionId: normalizedOaSubmissionId,
           submitResult: this.attachConfirmationOutcome(persistedResult, {
-            hasBusinessTruth,
+            hasBusinessTruth: hasBusinessTruth || hasNetworkBusinessTruth,
             queryExecution,
             queryStatusResult,
             nextSubmissionStatus,
@@ -1111,12 +1114,13 @@ export class SubmissionService {
     submitSucceeded: boolean;
     completionKind: 'draft' | 'submitted';
     hasBusinessTruth: boolean;
+    hasNetworkBusinessTruth?: boolean;
   }) {
     if (!input.submitSucceeded) {
       return 'failed';
     }
 
-    if (input.hasBusinessTruth) {
+    if (input.hasBusinessTruth || input.hasNetworkBusinessTruth) {
       return input.completionKind === 'draft' ? 'draft_saved' : 'submitted';
     }
 

@@ -4,6 +4,8 @@ import type {
   PageLocatorKind,
   PageRuntimeDefinition,
   PageStepActionType,
+  RuntimeFieldReadbackContract,
+  RuntimeFieldWriteContract,
 } from '@uniflow/shared-types';
 import type { RuntimeExecutionObserver } from '../delivery-runtime/runtime-execution-observer';
 
@@ -72,13 +74,13 @@ export interface PageFlowExecutedStep {
     requestedValue?: string;
     readbackValue?: string;
     readbackVerified?: boolean;
+    writeContract?: RuntimeFieldWriteContract | null;
+    readbackContract?: RuntimeFieldReadbackContract | null;
     readbackReason?: string;
     readbackObservedKind?: 'value' | 'choice' | 'toggle' | 'hidden_value' | 'text' | 'unknown';
     readbackObservedValues?: string[];
-    readbackSource?: 'structured' | 'ocr_visual';
-    readbackScreenshotPath?: string;
-    readbackOcrText?: string;
-    readbackOcrConfidence?: number;
+    readbackSource?: 'structured';
+    interactionDiagnostics?: Record<string, any>;
   };
 }
 
@@ -102,6 +104,8 @@ export interface PageFlowFieldProbeAttempt {
   reason?: string;
   requestedValue?: string;
   readbackValue?: string;
+  writeContract?: RuntimeFieldWriteContract | null;
+  readbackContract?: RuntimeFieldReadbackContract | null;
   at?: string;
 }
 

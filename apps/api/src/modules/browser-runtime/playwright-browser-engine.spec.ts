@@ -605,6 +605,194 @@ describe('PlaywrightBrowserEngineAdapter', () => {
     await expect((engine as any).locatorSupportsIntent(hiddenDescriptorLocator, 'editable')).resolves.toBe(false);
   });
 
+  it('collects all selected labels from multi-choice checkbox groups during readback', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const locator = {
+      evaluate: jest.fn().mockResolvedValue({
+        kind: 'choice',
+        value: '党委公章, 学校公章',
+        values: ['党委公章', '学校公章'],
+        checked: undefined,
+        ariaChecked: null,
+        selectedTexts: ['党委公章', '学校公章'],
+        selectedValues: ['党委公章', '学校公章'],
+        hiddenValues: [],
+      }),
+    };
+
+    jest.spyOn(engine as any, 'resolveLocatorForReadback').mockResolvedValue(locator);
+
+    const observed = await engine.observeFieldState(
+      { sessionId: 'session-multi-choice-readback' } as any,
+      {} as any,
+      {
+        ref: 'seal-type',
+        role: 'checkbox',
+        fieldKey: 'field_3',
+        label: '用印类型',
+        selector: '#seal-type',
+      } as any,
+    );
+
+    expect(observed).toEqual(expect.objectContaining({
+      kind: 'choice',
+      value: '党委公章, 学校公章',
+      values: expect.arrayContaining(['党委公章', '学校公章']),
+      selectedTexts: expect.arrayContaining(['党委公章', '学校公章']),
+      selectedValues: expect.arrayContaining(['党委公章', '学校公章']),
+    }));
+  });
+
+  it('retries multi-choice selection paths until the requested choice is truly read back', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const resolvedLocator = {
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'section',
+        role: 'checkbox',
+        type: '',
+        className: 'cap4-checkbox is-after',
+        ariaChecked: '',
+        ariaHaspopup: '',
+        contenteditable: '',
+        disabled: false,
+        readonly: false,
+        visible: true,
+        componentType: 'checkbox-group',
+      }),
+    } as any;
+    const clickVisible = jest.fn()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true);
+    const observeFieldState = jest.spyOn(engine as any, 'observeFieldState')
+      .mockResolvedValueOnce({
+        kind: 'choice',
+        value: '党委公章',
+        values: ['党委公章'],
+        selectedTexts: ['党委公章'],
+        selectedValues: ['党委公章'],
+      })
+      .mockResolvedValueOnce({
+        kind: 'choice',
+        value: '党委公章, 学校公章',
+        values: ['党委公章', '学校公章'],
+        selectedTexts: ['党委公章', '学校公章'],
+        selectedValues: ['党委公章', '学校公章'],
+      })
+      .mockResolvedValueOnce({
+        kind: 'choice',
+        value: '党委公章, 学校公章',
+        values: ['党委公章', '学校公章'],
+        selectedTexts: ['党委公章', '学校公章'],
+        selectedValues: ['党委公章', '学校公章'],
+      });
+
+    jest.spyOn(engine as any, 'findSelectableActivationLocator').mockResolvedValue(null);
+    jest.spyOn(engine as any, 'clickLocatorWithFallback').mockResolvedValue(undefined);
+    jest.spyOn(engine as any, 'waitForChoiceCandidates').mockResolvedValue(undefined);
+    jest.spyOn(engine as any, 'tryClickPopupChoiceOptions').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsWithinResolvedContainer').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'findNativeSelectDescendant').mockResolvedValue(null);
+    jest.spyOn(engine as any, 'tryClickVisibleChoiceOptions').mockImplementation(clickVisible);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsNearAnchor').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsByValue').mockResolvedValue(false);
+
+    const result = await (engine as any).selectChoiceByClickFallback(
+      { sessionId: 'session-multi-choice-verify' },
+      {
+        ref: 'seal-type',
+        role: 'checkbox',
+        fieldKey: 'field_3',
+        label: '用印类型',
+      },
+      resolvedLocator,
+      ['党委公章', '学校公章'],
+    );
+
+    expect(result).toBe(true);
+    expect(clickVisible).toHaveBeenCalledTimes(2);
+    expect(observeFieldState).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects multi-choice selection when per-choice attempts pass but final group readback is incomplete', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const resolvedLocator = {
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'section',
+        role: 'checkbox',
+        type: '',
+        className: 'cap4-checkbox is-after',
+        ariaChecked: '',
+        ariaHaspopup: '',
+        contenteditable: '',
+        disabled: false,
+        readonly: false,
+        visible: true,
+        componentType: 'checkbox-group',
+      }),
+    } as any;
+    const tab = {
+      artifacts: {},
+    } as any;
+    const session = {
+      sessionId: 'session-multi-choice-incomplete-group',
+      activeTabId: 'tab-1',
+      tabs: new Map([['tab-1', tab]]),
+    } as any;
+    const observeFieldState = jest.spyOn(engine as any, 'observeFieldState')
+      .mockResolvedValueOnce({
+        kind: 'choice',
+        value: '党委公章',
+        values: ['党委公章'],
+        selectedTexts: ['党委公章'],
+        selectedValues: ['党委公章'],
+      })
+      .mockResolvedValueOnce({
+        kind: 'choice',
+        value: '学校公章',
+        values: ['学校公章'],
+        selectedTexts: ['学校公章'],
+        selectedValues: ['学校公章'],
+      })
+      .mockResolvedValueOnce({
+        kind: 'choice',
+        value: '学校公章',
+        values: ['学校公章'],
+        selectedTexts: ['学校公章'],
+        selectedValues: ['学校公章'],
+      });
+
+    jest.spyOn(engine as any, 'findSelectableActivationLocator').mockResolvedValue(null);
+    jest.spyOn(engine as any, 'clickLocatorWithFallback').mockResolvedValue(undefined);
+    jest.spyOn(engine as any, 'waitForChoiceCandidates').mockResolvedValue(undefined);
+    jest.spyOn(engine as any, 'tryClickPopupChoiceOptions').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsWithinResolvedContainer').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'findNativeSelectDescendant').mockResolvedValue(null);
+    jest.spyOn(engine as any, 'tryClickVisibleChoiceOptions').mockResolvedValue(true);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsNearAnchor').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsByValue').mockResolvedValue(false);
+
+    const result = await (engine as any).selectChoiceByClickFallback(
+      session,
+      {
+        ref: 'seal-type',
+        role: 'checkbox',
+        fieldKey: 'field_3',
+        label: '用印类型',
+      },
+      resolvedLocator,
+      ['党委公章', '学校公章'],
+    );
+
+    expect(result).toBe(false);
+    expect(observeFieldState).toHaveBeenCalledTimes(3);
+    expect(tab.artifacts.lastChoiceGroupDiagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        strategy: 'group_readback',
+        verified: false,
+      }),
+    ]));
+  });
+
   it('anchors text targets to nearby select controls for select steps', async () => {
     const engine = new PlaywrightBrowserEngineAdapter();
     const inferredLocator = {
@@ -935,6 +1123,71 @@ describe('PlaywrightBrowserEngineAdapter', () => {
 
     expect(checkboxLocator.check).toHaveBeenCalled();
     expect(checkboxLocator.uncheck).not.toHaveBeenCalled();
+  });
+
+  it('keeps multi-value checkbox groups on choice protocol instead of native select fallback', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const checkboxGroupLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      selectOption: jest.fn().mockRejectedValue(new Error('native select fallback should not be used')),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'section',
+        role: 'checkbox',
+        type: '',
+        className: 'cap4-checkbox is-after',
+        ariaChecked: '',
+        ariaHaspopup: '',
+        contenteditable: '',
+        disabled: false,
+        readonly: false,
+        visible: true,
+        componentType: 'checkbox-group',
+      }),
+    };
+    const tab = { formValues: {}, extractedValues: {}, artifacts: {} } as any;
+    const session = {
+      sessionId: 'session-checkbox-multi',
+      activeTabId: 'tab-1',
+      tabs: new Map([['tab-1', tab]]),
+    } as any;
+
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsFromCapturedElements').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsNearAnchor').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsByValue').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'resolveLocatorForSelection').mockResolvedValue(checkboxGroupLocator);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsWithinResolvedContainer')
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true);
+    jest.spyOn(engine as any, 'tryClickPopupChoiceOptions').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'findNativeSelectDescendant').mockResolvedValue(null);
+    jest.spyOn(engine as any, 'tryClickVisibleChoiceOptions').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'verifyChoiceSelection').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'verifyChoiceGroupSelection').mockResolvedValue({
+      verified: false,
+      observedState: { kind: 'choice', values: [] },
+    });
+
+    const outcome = await engine.select(
+      session,
+      tab,
+      {
+        ref: 'choice-group',
+        role: 'checkbox',
+        fieldKey: 'field_choice',
+        label: '多选字段',
+        selector: '#choice-group',
+      } as any,
+      '选项A、选项B',
+    );
+
+    expect(outcome.state).toBe('choice_selected');
+    expect(checkboxGroupLocator.selectOption).not.toHaveBeenCalled();
+    expect(tab.artifacts.lastChoiceGroupDiagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        deferredToNetworkVerification: true,
+      }),
+    ]));
   });
 
   it('clicks and selects options for custom select containers instead of using native selectOption', async () => {
@@ -1497,6 +1750,17 @@ describe('PlaywrightBrowserEngineAdapter', () => {
       context: {},
       page,
     });
+    jest.spyOn(engine as any, 'verifyChoiceGroupSelection').mockResolvedValue({
+      verified: true,
+      observedState: {
+        kind: 'choice',
+        value: '选项甲, 选项乙',
+        values: ['选项甲', '选项乙'],
+        selectedTexts: ['选项甲', '选项乙'],
+        selectedValues: ['选项甲', '选项乙'],
+        hiddenValues: [],
+      },
+    });
 
     await engine.select(
       { sessionId: 'session-choice-group' } as any,
@@ -1586,6 +1850,17 @@ describe('PlaywrightBrowserEngineAdapter', () => {
       context: {},
       page,
     });
+    jest.spyOn(engine as any, 'verifyChoiceGroupSelection').mockResolvedValue({
+      verified: true,
+      observedState: {
+        kind: 'choice',
+        value: '选项甲, 选项乙',
+        values: ['选项甲', '选项乙'],
+        selectedTexts: ['选项甲', '选项乙'],
+        selectedValues: ['选项甲', '选项乙'],
+        hiddenValues: [],
+      },
+    });
 
     await engine.select(
       { sessionId: 'session-choice-group-by-value' } as any,
@@ -1658,6 +1933,17 @@ describe('PlaywrightBrowserEngineAdapter', () => {
       context: {},
       page,
     });
+    jest.spyOn(engine as any, 'verifyChoiceGroupSelection').mockResolvedValue({
+      verified: true,
+      observedState: {
+        kind: 'choice',
+        value: '选项甲, 选项乙',
+        values: ['选项甲', '选项乙'],
+        selectedTexts: ['选项甲', '选项乙'],
+        selectedValues: ['选项甲', '选项乙'],
+        hiddenValues: [],
+      },
+    });
 
     await engine.select(
       { sessionId: 'session-choice-group-from-capture' } as any,
@@ -1694,6 +1980,105 @@ describe('PlaywrightBrowserEngineAdapter', () => {
     expect(optionALocator.click).toHaveBeenCalled();
     expect(optionBLocator.click).toHaveBeenCalled();
     expect(page.getByText).not.toHaveBeenCalled();
+  });
+
+  it('does not re-run broad choice fallbacks after captured checkbox candidates were clicked', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const optionASelector = '#choice-option-a';
+    const optionBSelector = '#choice-option-b';
+    const optionALocator = {
+      count: jest.fn().mockResolvedValue(1),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'div',
+        role: 'checkbox',
+        ariaChecked: 'false',
+      }),
+      check: jest.fn().mockRejectedValue(new Error('not native')),
+      uncheck: jest.fn().mockRejectedValue(new Error('not native')),
+      click: jest.fn().mockResolvedValue(undefined),
+      isChecked: jest.fn().mockRejectedValue(new Error('not native')),
+    };
+    const optionBLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'div',
+        role: 'checkbox',
+        ariaChecked: 'false',
+      }),
+      check: jest.fn().mockRejectedValue(new Error('not native')),
+      uncheck: jest.fn().mockRejectedValue(new Error('not native')),
+      click: jest.fn().mockResolvedValue(undefined),
+      isChecked: jest.fn().mockRejectedValue(new Error('not native')),
+    };
+    const broadFallback = jest.spyOn(engine as any, 'trySelectChoiceOptionsNearAnchor');
+    const page = {
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === optionASelector
+          ? optionALocator
+          : selector === optionBSelector
+            ? optionBLocator
+            : {
+                count: jest.fn().mockResolvedValue(0),
+              },
+      })),
+      evaluate: jest.fn().mockResolvedValue(null),
+    };
+    const tab = {
+      formValues: {},
+      artifacts: {
+        lastPageCapture: {
+          interactiveElements: [
+            {
+              role: 'checkbox',
+              selector: optionASelector,
+              label: '多选字段',
+              text: '选项甲',
+            },
+            {
+              role: 'checkbox',
+              selector: optionBSelector,
+              label: '选项甲',
+              text: '选项乙',
+            },
+          ],
+        },
+      },
+    } as any;
+
+    (engine as any).sessions.set('session-choice-group-capture-defer', {
+      browser: {},
+      context: {},
+      page,
+    });
+    jest.spyOn(engine as any, 'verifyChoiceGroupSelection').mockResolvedValue({
+      verified: false,
+      observedState: {
+        kind: 'choice',
+        value: '选项甲',
+        values: ['选项甲'],
+      },
+    });
+
+    const outcome = await engine.select(
+      { sessionId: 'session-choice-group-capture-defer' } as any,
+      tab,
+      {
+        ref: 'choice-group',
+        role: 'checkbox',
+        text: '多选字段',
+        targetHints: [{ kind: 'text', value: '多选字段' }],
+      } as any,
+      '选项甲、选项乙',
+    );
+
+    expect(outcome.state).toBe('choice_selected');
+    expect(optionALocator.click).toHaveBeenCalled();
+    expect(optionBLocator.click).toHaveBeenCalled();
+    expect(broadFallback).not.toHaveBeenCalled();
+    expect(outcome.interactionDiagnostics).toEqual(expect.objectContaining({
+      deferredToNetworkVerification: true,
+      strategy: 'captured_elements',
+    }));
   });
 
   it('still tries anchored grouped-choice selection when the field already has a selector and fieldKey', async () => {
@@ -1751,6 +2136,17 @@ describe('PlaywrightBrowserEngineAdapter', () => {
       browser: {},
       context: {},
       page,
+    });
+    jest.spyOn(engine as any, 'verifyChoiceGroupSelection').mockResolvedValue({
+      verified: true,
+      observedState: {
+        kind: 'choice',
+        value: '选项甲, 选项乙',
+        values: ['选项甲', '选项乙'],
+        selectedTexts: ['选项甲', '选项乙'],
+        selectedValues: ['选项甲', '选项乙'],
+        hiddenValues: [],
+      },
     });
 
     await engine.select(
@@ -1837,6 +2233,17 @@ describe('PlaywrightBrowserEngineAdapter', () => {
       context: {},
       page,
     });
+    jest.spyOn(engine as any, 'verifyChoiceGroupSelection').mockResolvedValue({
+      verified: true,
+      observedState: {
+        kind: 'choice',
+        value: '选项甲, 选项乙',
+        values: ['选项甲', '选项乙'],
+        selectedTexts: ['选项甲', '选项乙'],
+        selectedValues: ['选项甲', '选项乙'],
+        hiddenValues: [],
+      },
+    });
 
     await engine.select(
       { sessionId: 'session-choice-group-resolved-container' } as any,
@@ -1854,6 +2261,366 @@ describe('PlaywrightBrowserEngineAdapter', () => {
     expect(optionALocator.click).toHaveBeenCalled();
     expect(optionBLocator.click).toHaveBeenCalled();
     expect(groupLocator.selectOption).not.toHaveBeenCalled();
+  });
+
+  it('does not treat partial grouped-choice selection as success before full group readback matches', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const optionASelector = '#choice-option-a';
+    const optionBSelector = '#choice-option-b';
+    const optionALocator = {
+      count: jest.fn().mockResolvedValue(1),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'div',
+        role: 'checkbox',
+        ariaChecked: 'false',
+      }),
+      check: jest.fn().mockRejectedValue(new Error('not a native checkbox')),
+      uncheck: jest.fn().mockRejectedValue(new Error('not a native checkbox')),
+      click: jest.fn().mockResolvedValue(undefined),
+      isChecked: jest.fn().mockRejectedValue(new Error('not a native checkbox')),
+    };
+    const optionBLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'div',
+        role: 'checkbox',
+        ariaChecked: 'false',
+      }),
+      check: jest.fn().mockRejectedValue(new Error('not a native checkbox')),
+      uncheck: jest.fn().mockRejectedValue(new Error('not a native checkbox')),
+      click: jest.fn().mockResolvedValue(undefined),
+      isChecked: jest.fn().mockRejectedValue(new Error('not a native checkbox')),
+    };
+    const fallbackLocator = {
+      count: jest.fn().mockResolvedValue(1),
+      selectOption: jest.fn().mockRejectedValue(new Error('still not a native select')),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'div',
+        role: '',
+        type: '',
+        className: 'field-content-wrapper',
+        ariaChecked: '',
+        ariaHaspopup: '',
+        contenteditable: '',
+        disabled: false,
+        readonly: false,
+        visible: true,
+        componentType: '',
+      }),
+      locator: jest.fn(() => ({
+        first: () => ({
+          count: jest.fn().mockResolvedValue(0),
+        }),
+      })),
+    } as any;
+    const page = {
+      locator: jest.fn((selector: string) => ({
+        first: () => selector === optionASelector
+          ? optionALocator
+          : selector === optionBSelector
+            ? optionBLocator
+            : selector === '#existing-group'
+              ? fallbackLocator
+              : {
+                  count: jest.fn().mockResolvedValue(0),
+                },
+      })),
+      evaluate: jest.fn((_fn: any, arg: any) => {
+        if (Array.isArray(arg?.anchors) && Array.isArray(arg?.values)) {
+          return Promise.resolve([optionASelector, optionBSelector]);
+        }
+        if (Array.isArray(arg?.values)) {
+          return Promise.resolve(null);
+        }
+        return Promise.resolve(null);
+      }),
+      waitForTimeout: jest.fn().mockResolvedValue(undefined),
+    };
+
+    (engine as any).sessions.set('session-choice-group-partial-readback', {
+      browser: {},
+      context: {},
+      page,
+    });
+
+    jest.spyOn(engine as any, 'verifyChoiceGroupSelection')
+      .mockResolvedValueOnce({
+        verified: false,
+        observedState: {
+          kind: 'choice',
+          value: '党委公章',
+          values: ['党委公章'],
+          selectedTexts: ['党委公章'],
+          selectedValues: ['党委公章'],
+          hiddenValues: [],
+        },
+      })
+      .mockResolvedValue({
+        verified: false,
+        observedState: {
+          kind: 'choice',
+          value: '党委公章',
+          values: ['党委公章'],
+          selectedTexts: ['党委公章'],
+          selectedValues: ['党委公章'],
+          hiddenValues: [],
+        },
+      });
+
+    jest.spyOn(engine as any, 'resolveLocatorForSelection').mockResolvedValue(fallbackLocator);
+    jest.spyOn(engine as any, 'selectOptionWithFallback').mockResolvedValue(undefined);
+    jest.spyOn(engine as any, 'readLocatorFieldMetadata').mockResolvedValue({
+      actualFieldSelector: '#existing-group',
+      actualControlRole: 'group',
+      actualControlType: 'custom',
+      actualComponentType: 'custom',
+    });
+
+    await engine.select(
+      { sessionId: 'session-choice-group-partial-readback' } as any,
+      { formValues: {} } as any,
+      {
+        ref: 'choice-group',
+        role: 'select',
+        label: '用印类型',
+        selector: '#existing-group',
+        fieldKey: 'choice_group',
+      } as any,
+      '党委公章、学校公章',
+    );
+
+    expect(optionALocator.click).toHaveBeenCalled();
+    expect(optionBLocator.click).toHaveBeenCalled();
+    expect((engine as any).verifyChoiceGroupSelection).toHaveBeenCalled();
+    expect((engine as any).selectOptionWithFallback).toHaveBeenCalled();
+  });
+
+  it('verifies grouped choices from captured sibling candidates when root readback is incomplete', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const frameUrl = 'https://example.com/form-frame';
+    const tab = {
+      artifacts: {
+        lastPageCapture: {
+          interactiveElements: [
+            {
+              role: 'checkbox',
+              selector: '#choice-a',
+              fieldKey: 'choice_group',
+              label: '选项分组',
+              text: '选项甲',
+              targetHints: [{ kind: 'url', label: 'scope:frame', value: frameUrl }],
+            },
+            {
+              role: 'checkbox',
+              selector: '#choice-b',
+              fieldKey: 'choice_group',
+              label: '选项分组',
+              text: '选项乙',
+              targetHints: [{ kind: 'url', label: 'scope:frame', value: frameUrl }],
+            },
+          ],
+        },
+      },
+    } as any;
+    const session = {
+      sessionId: 'session-choice-group-captured-readback',
+      activeTabId: 'tab-1',
+      tabs: new Map([['tab-1', tab]]),
+    } as any;
+    const page = {
+      frames: jest.fn(() => []),
+      mainFrame: jest.fn(() => undefined),
+    };
+    (engine as any).sessions.set('session-choice-group-captured-readback', {
+      browser: {},
+      context: {},
+      page,
+    });
+    const locatorA = {};
+    const locatorB = {};
+    jest.spyOn(engine as any, 'observeFieldState').mockResolvedValue({
+      kind: 'choice',
+      value: '选项甲',
+      values: ['选项甲'],
+      selectedTexts: ['选项甲'],
+      selectedValues: ['选项甲'],
+      hiddenValues: [],
+    });
+    const resolveLocatorSpy = jest.spyOn(engine as any, 'resolveLocator')
+      .mockResolvedValueOnce(locatorA)
+      .mockResolvedValueOnce(locatorB);
+    jest.spyOn(engine as any, 'observeLocatorFieldState')
+      .mockResolvedValueOnce({
+        kind: 'toggle',
+        value: '选项甲',
+        values: ['选项甲'],
+        checked: true,
+        selectedTexts: [],
+        selectedValues: [],
+        hiddenValues: [],
+      })
+      .mockResolvedValueOnce({
+        kind: 'toggle',
+        value: '选项乙',
+        values: ['选项乙'],
+        checked: true,
+        selectedTexts: [],
+        selectedValues: [],
+        hiddenValues: [],
+      });
+
+    const result = await (engine as any).verifyChoiceGroupSelection(
+      session,
+      {
+        ref: 'choice-group',
+        role: 'select',
+        fieldKey: 'choice_group',
+        label: '选项分组',
+        targetHints: [{ kind: 'url', label: 'scope:frame', value: frameUrl }],
+      },
+      ['选项甲', '选项乙'],
+    );
+
+    expect(result.verified).toBe(true);
+    expect(resolveLocatorSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'session-choice-group-captured-readback' }),
+      expect.objectContaining({
+        selector: '#choice-a',
+        targetHints: expect.arrayContaining([
+          expect.objectContaining({ label: 'scope:frame', value: frameUrl }),
+        ]),
+      }),
+      'toggle',
+    );
+    expect(result.observedState.groupState.selectedTexts).toEqual(expect.arrayContaining(['选项甲', '选项乙']));
+  });
+
+  it('verifies grouped choices from anchored DOM state when captured readback is unavailable', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const page = {
+      frames: jest.fn(() => []),
+      mainFrame: jest.fn(() => undefined),
+      evaluate: jest.fn((_fn: any, arg: any) => {
+        if (Array.isArray(arg?.anchors) && Array.isArray(arg?.values)) {
+          return Promise.resolve({
+            kind: 'choice',
+            value: '选项甲',
+            values: ['选项甲', '选项乙'],
+            selectedTexts: ['选项甲', '选项乙'],
+            selectedValues: [],
+            hiddenValues: [],
+          });
+        }
+        return Promise.resolve(null);
+      }),
+    };
+    (engine as any).sessions.set('session-choice-group-anchored-readback', {
+      browser: {},
+      context: {},
+      page,
+    });
+    jest.spyOn(engine as any, 'observeFieldState').mockResolvedValue({
+      kind: 'choice',
+      value: '选项甲',
+      values: ['选项甲'],
+      selectedTexts: ['选项甲'],
+      selectedValues: ['选项甲'],
+      hiddenValues: [],
+    });
+
+    const result = await (engine as any).verifyChoiceGroupSelection(
+      {
+        sessionId: 'session-choice-group-anchored-readback',
+        activeTabId: 'tab-1',
+        tabs: new Map(),
+      } as any,
+      {
+        ref: 'choice-group',
+        role: 'select',
+        label: '选项分组',
+        targetHints: [{ kind: 'text', value: '选项分组' }],
+      } as any,
+      ['选项甲', '选项乙'],
+    );
+
+    expect(result.verified).toBe(true);
+    expect(page.evaluate).toHaveBeenCalled();
+    expect(result.observedState.anchoredGroupState.selectedTexts).toEqual(expect.arrayContaining(['选项甲', '选项乙']));
+  });
+
+  it('treats checkbox fields with non-boolean choice values as selectable groups instead of toggle fallbacks', async () => {
+    const engine = new PlaywrightBrowserEngineAdapter();
+    const locator = {
+      count: jest.fn().mockResolvedValue(1),
+      evaluate: jest.fn().mockResolvedValue({
+        tagName: 'section',
+        role: 'checkbox',
+        type: '',
+        className: 'cap4-checkbox-group',
+        ariaChecked: '',
+        ariaHaspopup: '',
+        contenteditable: '',
+        disabled: false,
+        readonly: false,
+        visible: true,
+        componentType: 'checkbox-group',
+      }),
+    } as any;
+    const tab = {
+      formValues: {},
+      artifacts: {},
+    } as any;
+
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsFromCapturedElements').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsNearAnchor').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsByValue').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'resolveLocatorForSelection').mockResolvedValue(locator);
+    jest.spyOn(engine as any, 'trySelectChoiceOptionsWithinResolvedContainer').mockResolvedValue(false);
+    jest.spyOn(engine as any, 'selectOptionWithFallback').mockResolvedValue(undefined);
+    jest.spyOn(engine as any, 'selectToggleWithFallback').mockResolvedValue(undefined);
+    jest.spyOn(engine as any, 'describeLocatorControl').mockResolvedValue({
+      tagName: 'section',
+      role: 'checkbox',
+      type: '',
+      className: 'cap4-checkbox-group',
+      ariaChecked: '',
+      ariaHaspopup: '',
+      contenteditable: '',
+      disabled: false,
+      readonly: false,
+      visible: true,
+      componentType: 'checkbox-group',
+    });
+    jest.spyOn(engine as any, 'readLocatorFieldMetadata').mockResolvedValue({
+      actualFieldSelector: '#seal-type',
+      actualControlRole: 'checkbox',
+      actualControlType: 'custom',
+      actualComponentType: 'checkbox-group',
+    });
+
+    await engine.select(
+      { sessionId: 'session-checkbox-choice-group' } as any,
+      tab,
+      {
+        ref: 'seal-type',
+        role: 'checkbox',
+        label: '用印类型',
+        selector: '#seal-type',
+        fieldKey: 'field_3',
+      } as any,
+      '党委公章、学校公章',
+    );
+
+    expect((engine as any).selectOptionWithFallback).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        ref: 'seal-type',
+        role: 'checkbox',
+      }),
+      locator,
+      '党委公章、学校公章',
+    );
+    expect((engine as any).selectToggleWithFallback).not.toHaveBeenCalled();
   });
 
   it('anchors table label cells to controls in sibling cells for input steps', async () => {

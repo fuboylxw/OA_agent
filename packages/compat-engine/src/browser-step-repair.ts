@@ -7,6 +7,7 @@ import type {
 } from '@uniflow/shared-types';
 import { z } from 'zod';
 import type { InferenceLlmClient, InferenceTraceContext } from './system-inference';
+import { isLlmScopeCircuitOpen, recordLlmScopeFailure } from './llm-failure-circuit';
 
 const BrowserStepRepairSchema = z.object({
   canRepair: z.boolean(),
@@ -71,6 +72,9 @@ export class BrowserStepRepairEngine {
 
   async repair(input: BrowserStepRepairInput): Promise<BrowserStepRepairJudgement> {
     const heuristic = inferBrowserStepRepairHeuristically(input);
+    if (heuristic.canRepair && heuristic.confidence >= 0.9) {
+      return heuristic;
+    }
     const llm = await this.tryRepairWithLLM(input, heuristic);
     if (!llm) {
       return heuristic;
@@ -101,7 +105,11 @@ export class BrowserStepRepairEngine {
     input: BrowserStepRepairInput,
     heuristic: BrowserStepRepairJudgement,
   ): Promise<(z.infer<typeof BrowserStepRepairSchema> & { model?: string; usage?: BrowserStepRepairJudgement['usage'] }) | null> {
+    const traceScope = input.trace?.scope || 'compat.browser_step_repair';
     if (!this.llmClient || !isRepairableStep(input.step)) {
+      return null;
+    }
+    if (isLlmScopeCircuitOpen(traceScope)) {
       return null;
     }
 
@@ -136,7 +144,7 @@ export class BrowserStepRepairEngine {
         },
       ], {
         trace: {
-          scope: input.trace?.scope || 'compat.browser_step_repair',
+          scope: traceScope,
           traceId: input.trace?.traceId,
           tenantId: input.trace?.tenantId,
           userId: input.trace?.userId,
@@ -159,7 +167,8 @@ export class BrowserStepRepairEngine {
         model: response.model,
         usage: response.usage,
       };
-    } catch {
+    } catch (error) {
+      recordLlmScopeFailure(traceScope, error);
       return null;
     }
   }
@@ -711,7 +720,7 @@ function buildLlmEvidence(
 }
 
 function isRepairableStep(step: PageStepDefinition) {
-  return ['input', 'select', 'click', 'upload', 'extract', 'download'].includes(step.type);
+  return ['input', 'select', 'click', 'extract', 'download'].includes(step.type);
 }
 
 function resolveElementFrameUrl(element: BrowserSnapshotElement) {

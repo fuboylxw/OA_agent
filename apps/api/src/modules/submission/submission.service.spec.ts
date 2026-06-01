@@ -253,6 +253,119 @@ describe('SubmissionService', () => {
     }));
   });
 
+  it('accepts network-level draft business truth when status query is unavailable', async () => {
+    const { service, prisma, adapterRuntimeService, deliveryOrchestrator, chatSessionProcessService } = createService();
+
+    prisma.submission.findUnique
+      .mockResolvedValueOnce({
+        id: 'submission-draft-ok',
+        status: 'pending',
+        tenantId: 'tenant-1',
+        userId: 'user-1',
+        templateId: 'template-1',
+        formData: { reason: 'seal' },
+        template: {
+          schema: { fields: [] },
+        },
+      })
+      .mockResolvedValueOnce({
+        id: 'submission-draft-ok',
+        tenantId: 'tenant-1',
+        oaSubmissionId: 'DRAFT-1001',
+        submitResult: { success: true },
+        status: 'pending',
+      });
+
+    prisma.processTemplate.findUnique.mockResolvedValue({
+      id: 'template-1',
+      connectorId: 'connector-1',
+      processCode: 'seal_apply',
+      processName: '用印申请',
+      processCategory: '行政',
+      schema: { fields: [] },
+    });
+    (service as any).attachmentService.prepareSubmissionPayload.mockResolvedValue({
+      sanitizedFormData: {},
+      adapterAttachments: [],
+    });
+
+    adapterRuntimeService.createAdapterForConnector.mockResolvedValue({
+      queryStatus: jest.fn(),
+    });
+
+    deliveryOrchestrator.submit.mockResolvedValue({
+      submitResult: {
+        success: true,
+        metadata: {
+          deliveryPath: 'url',
+          request: {
+            completionKind: 'submitted',
+            url: 'https://oa.example.test/collaboration.do?method=saveDraft',
+          },
+          response: {
+            status: 200,
+            data: '<script>parent.endSaveDraft("DRAFT-1001","CONTENT-1002","CASE-1003")</script>',
+          },
+          businessTruth: {
+            status: 'positive',
+            transportSuccess: true,
+            signals: ['response.terminalBusinessRecordId'],
+            negativeSignals: [],
+          },
+          businessRecordIds: ['DRAFT-1001', 'CONTENT-1002', 'CASE-1003'],
+          businessRecordId: 'DRAFT-1001',
+          businessRecordExists: true,
+          querySubmissionId: 'DRAFT-1001',
+        },
+      },
+      packet: {
+        success: true,
+      },
+    });
+    deliveryOrchestrator.queryStatus.mockResolvedValue({
+      statusResult: {
+        status: 'error',
+        statusDetail: {
+          error: 'No delivery agent succeeded for seal_apply',
+          attemptedPaths: [],
+        },
+      },
+      packet: {
+        success: false,
+      },
+    });
+
+    await service.executeSubmission({
+      submissionId: 'submission-draft-ok',
+      connectorId: 'connector-1',
+      processCode: 'seal_apply',
+      processName: '用印申请',
+      formData: {},
+      idempotencyKey: 'idem-draft-ok',
+      selectedPath: 'url',
+      fallbackPolicy: ['url'],
+    });
+
+    expect(prisma.submission.update).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: { id: 'submission-draft-ok' },
+      data: expect.objectContaining({
+        status: 'draft_saved',
+        submitResult: expect.objectContaining({
+          metadata: expect.objectContaining({
+            confirmation: expect.objectContaining({
+              status: 'confirmed',
+              submissionStatus: 'draft_saved',
+              querySucceeded: false,
+            }),
+          }),
+        }),
+      }),
+    }));
+    expect(chatSessionProcessService.syncSubmissionStatusToSession).toHaveBeenCalledWith(expect.objectContaining({
+      externalStatus: 'draft_saved',
+    }));
+  });
+
   it('keeps a submission unconfirmed when queryStatus only returns a generic non-error status', async () => {
     const { service, prisma, adapterRuntimeService, deliveryOrchestrator, chatSessionProcessService } = createService();
 

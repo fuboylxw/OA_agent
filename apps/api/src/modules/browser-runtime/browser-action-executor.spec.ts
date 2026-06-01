@@ -161,6 +161,168 @@ describe('BrowserActionExecutor', () => {
     }));
   });
 
+  it('adds interactionDigest hints into ad-hoc target resolution', async () => {
+    const engine = {
+      select: jest.fn().mockResolvedValue({
+        state: 'choice_selected',
+        actualFieldSelector: '#field0010',
+        actualFieldLabel: '用印类型',
+      }),
+      extract: jest.fn().mockResolvedValue('党委公章'),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue(undefined),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    await executor.executeStep(
+      { sessionId: 'session-digest-hints' } as any,
+      {
+        tabId: 'tab-digest-hints',
+        payload: {
+          formData: {
+            seal_type: '党委公章',
+          },
+        },
+        extractedValues: {},
+        artifacts: {},
+        flow: {
+          fields: [{
+            key: 'seal_type',
+            label: '用印类型',
+            required: true,
+          }],
+        },
+      } as any,
+      {
+        type: 'input',
+        fieldKey: 'seal_type',
+        selector: '.seal-type-field',
+        description: '填写用印类型',
+        options: {
+          __runtime: {
+            interactionDigest: {
+              kind: 'choice_group',
+              requestedChoices: ['党委公章', '学校公章'],
+              requestFieldName: 'field0053',
+            },
+          },
+        },
+      },
+      0,
+      'snapshot-digest-hints',
+    );
+
+    expect(engine.select).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        targetHints: expect.arrayContaining([
+          expect.objectContaining({
+            value: '党委公章',
+            description: 'runtime_digest_choice',
+          }),
+          expect.objectContaining({
+            value: '学校公章',
+            description: 'runtime_digest_choice',
+          }),
+          expect.objectContaining({
+            value: 'field0053',
+            description: 'runtime_digest_request_field',
+          }),
+        ]),
+      }),
+      '党委公章',
+    );
+  });
+
+  it('uses interactionDigest to recover the correct action family when protocol is absent', async () => {
+    const engine = {
+      select: jest.fn().mockResolvedValue({
+        state: 'choice_selected',
+        actualFieldSelector: '#field-choice',
+        actualFieldLabel: '人员类别',
+      }),
+      observeFieldState: jest.fn().mockResolvedValue({
+        kind: 'choice',
+        values: ['学生'],
+        selectedTexts: ['学生'],
+      }),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'field-choice',
+        role: 'input',
+        selector: '#field-choice',
+        fieldKey: 'person_type',
+        label: '人员类别',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    const result = await executor.executeStep(
+      { sessionId: 'session-digest-action' } as any,
+      {
+        tabId: 'tab-digest-action',
+        payload: {
+          formData: {
+            person_type: '学生',
+          },
+        },
+        extractedValues: {},
+        artifacts: {},
+        flow: {
+          fields: [{
+            key: 'person_type',
+            label: '人员类别',
+            required: true,
+          }],
+        },
+      } as any,
+      {
+        type: 'input',
+        fieldKey: 'person_type',
+        selector: '#field-choice',
+        description: '填写人员类别',
+        options: {
+          __runtime: {
+            interactionDigest: {
+              kind: 'choice_group',
+              requestedChoices: ['学生'],
+            },
+          },
+        },
+      },
+      0,
+      'snapshot-digest-action',
+    );
+
+    expect(engine.select).toHaveBeenCalled();
+    expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
+      state: 'choice_selected',
+    }));
+  });
+
   it('prefers structured field observation when generic extract is not reliable for date-like controls', async () => {
     const engine = {
       input: jest.fn().mockResolvedValue({
@@ -247,6 +409,89 @@ describe('BrowserActionExecutor', () => {
     }));
   });
 
+  it('verifies date-like fields from hidden timestamp readback when visible text is unavailable', async () => {
+    const engine = {
+      input: jest.fn().mockResolvedValue({
+        state: 'filled',
+        actualFieldSelector: '#field0010',
+        actualFieldId: 'field0010',
+        actualFieldName: 'field0010',
+        actualFieldLabel: '登记日期',
+      }),
+      observeFieldState: jest.fn().mockResolvedValue({
+        kind: 'hidden_value',
+        value: '1777075200000',
+        values: ['1777075200000'],
+        hiddenValues: ['1777075200000'],
+      }),
+      extract: jest.fn().mockResolvedValue('登记日期'),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'register-date',
+        role: 'input',
+        selector: '.register-date',
+        fieldKey: 'field_10',
+        label: '登记日期',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    const session = { sessionId: 'session-date-hidden-readback' } as any;
+    const tab = {
+      tabId: 'tab-date-hidden-readback',
+      payload: {
+        formData: {
+          field_10: '2026-04-25',
+        },
+      },
+      extractedValues: {},
+      artifacts: {},
+      flow: {
+        fields: [{
+          key: 'field_10',
+          label: '登记日期',
+          required: true,
+        }],
+      },
+    } as any;
+
+    const result = await executor.executeStep(
+      session,
+      tab,
+      {
+        type: 'input',
+        fieldKey: 'field_10',
+        selector: '.register-date',
+        description: '填写登记日期',
+        options: {
+          __runtime: {
+            interactionProtocol: 'date_with_format',
+            readbackProtocol: 'hidden_value',
+          },
+        },
+      },
+      0,
+      'snapshot-date-hidden-readback',
+    );
+
+    expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
+      readbackVerified: true,
+      readbackObservedKind: 'hidden_value',
+      readbackObservedValues: expect.arrayContaining(['1777075200000']),
+    }));
+  });
+
   it('verifies pseudo-select choices from structured observed selections', async () => {
     const engine = {
       select: jest.fn().mockResolvedValue({
@@ -324,7 +569,276 @@ describe('BrowserActionExecutor', () => {
     }));
   });
 
-  it('falls back to OCR readback when structured readback only returns field label text', async () => {
+  it('verifies picker-dialog fields from structured entity readback', async () => {
+    const engine = {
+      select: jest.fn().mockResolvedValue({
+        state: 'choice_selected',
+        actualFieldSelector: '#field0018',
+        actualFieldId: 'field0018',
+        actualFieldName: 'field0018',
+        actualFieldLabel: '办理人',
+        actualControlType: 'picker',
+        actualComponentType: 'dialog_picker',
+        actualControlRole: 'picker',
+      }),
+      observeFieldState: jest.fn().mockResolvedValue({
+        kind: 'value',
+        value: '张三',
+        values: ['张三', '工号1001'],
+        hiddenValues: ['zhangsan'],
+      }),
+      extract: jest.fn().mockResolvedValue('办理人'),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'handler-picker',
+        role: 'select',
+        selector: '.handler-picker',
+        fieldKey: 'field_18',
+        label: '办理人',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    const result = await executor.executeStep(
+      { sessionId: 'session-picker-readback' } as any,
+      {
+        tabId: 'tab-picker-readback',
+        payload: {
+          formData: {
+            field_18: '张三',
+          },
+        },
+        extractedValues: {},
+        artifacts: {},
+        flow: {
+          fields: [{
+            key: 'field_18',
+            label: '办理人',
+            required: true,
+          }],
+        },
+      } as any,
+      {
+        type: 'select',
+        fieldKey: 'field_18',
+        selector: '.handler-picker',
+        description: '选择办理人',
+        options: {
+          __runtime: {
+            interactionProtocol: 'picker_dialog',
+            readbackProtocol: 'business_query',
+          },
+        },
+      },
+      0,
+      'snapshot-picker-readback',
+    );
+
+    expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
+      interactionProtocol: 'picker_dialog',
+      readbackProtocol: 'business_query',
+      readbackVerified: true,
+      readbackObservedKind: 'value',
+      readbackObservedValues: expect.arrayContaining(['张三']),
+    }));
+  });
+
+  it('verifies table-cell fields from structured row readback', async () => {
+    const engine = {
+      input: jest.fn().mockResolvedValue({
+        state: 'filled',
+        actualFieldSelector: '#detail-row-1-amount',
+        actualFieldId: 'detail-row-1-amount',
+        actualFieldName: 'detail.row[0].amount',
+        actualFieldLabel: '金额',
+        actualControlType: 'table-cell',
+        actualComponentType: 'subtable_input',
+        actualControlRole: 'subtable',
+      }),
+      observeFieldState: jest.fn().mockResolvedValue({
+        kind: 'value',
+        value: '金额: 100.50',
+        values: ['金额: 100.50', '100.50'],
+      }),
+      extract: jest.fn().mockResolvedValue('金额: 100.50'),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'detail-amount',
+        role: 'input',
+        selector: '.detail-row .amount',
+        fieldKey: 'detail_amount',
+        label: '金额',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    const result = await executor.executeStep(
+      { sessionId: 'session-table-cell-readback' } as any,
+      {
+        tabId: 'tab-table-cell-readback',
+        payload: {
+          formData: {
+            detail_amount: '100.50',
+          },
+        },
+        extractedValues: {},
+        artifacts: {},
+        flow: {
+          fields: [{
+            key: 'detail_amount',
+            label: '金额',
+            required: true,
+          }],
+        },
+      } as any,
+      {
+        type: 'input',
+        fieldKey: 'detail_amount',
+        selector: '.detail-row .amount',
+        description: '填写金额',
+        options: {
+          __runtime: {
+            interactionProtocol: 'table_cell',
+            readbackProtocol: 'structured_value',
+          },
+        },
+      },
+      0,
+      'snapshot-table-cell-readback',
+    );
+
+    expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
+      interactionProtocol: 'table_cell',
+      readbackVerified: true,
+      readbackObservedKind: 'value',
+      readbackObservedValues: expect.arrayContaining(['100.50']),
+    }));
+  });
+
+  it('propagates interaction diagnostics into write and readback contracts for complex controls', async () => {
+    const engine = {
+      select: jest.fn().mockResolvedValue({
+        state: 'choice_selected',
+        actualFieldSelector: '#choice-group',
+        actualFieldLabel: '用印类型',
+        interactionDiagnostics: {
+          kind: 'choice_group',
+          strategy: 'resolved_container',
+          requestedChoices: ['党委公章', '学校公章'],
+          choiceGroup: [
+            { desiredChoice: '党委公章', verified: true },
+            { desiredChoice: '学校公章', verified: true },
+          ],
+        },
+      }),
+      observeFieldState: jest.fn().mockResolvedValue({
+        kind: 'choice',
+        value: '党委公章, 学校公章',
+        values: ['党委公章', '学校公章'],
+        selectedTexts: ['党委公章', '学校公章'],
+        selectedValues: ['党委公章', '学校公章'],
+      }),
+      extract: jest.fn().mockResolvedValue('党委公章, 学校公章'),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'seal-type',
+        role: 'checkbox',
+        selector: '#choice-group',
+        fieldKey: 'field_3',
+        label: '用印类型',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    const result = await executor.executeStep(
+      { sessionId: 'session-diagnostics-contracts' } as any,
+      {
+        tabId: 'tab-diagnostics-contracts',
+        payload: {
+          formData: {
+            field_3: '党委公章、学校公章',
+          },
+        },
+        extractedValues: {},
+        artifacts: {},
+        flow: {
+          fields: [{
+            key: 'field_3',
+            label: '用印类型',
+            required: true,
+          }],
+        },
+      } as any,
+      {
+        type: 'select',
+        fieldKey: 'field_3',
+        selector: '#choice-group',
+        description: '勾选用印类型',
+        options: {
+          __runtime: {
+            interactionProtocol: 'choice_group',
+            readbackProtocol: 'structured_choice',
+          },
+        },
+      },
+      0,
+      'snapshot-diagnostics-contracts',
+    );
+
+    expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
+      interactionDiagnostics: expect.objectContaining({
+        kind: 'choice_group',
+        strategy: 'resolved_container',
+      }),
+      writeContract: expect.objectContaining({
+        interactionDiagnostics: expect.objectContaining({
+          kind: 'choice_group',
+          strategy: 'resolved_container',
+        }),
+      }),
+      readbackContract: expect.objectContaining({
+        interactionDiagnostics: expect.objectContaining({
+          kind: 'choice_group',
+          strategy: 'resolved_container',
+        }),
+      }),
+    }));
+  });
+
+  it('does not use OCR readback when structured readback only returns field label text', async () => {
     const engine = {
       input: jest.fn().mockResolvedValue({
         state: 'filled',
@@ -357,18 +871,10 @@ describe('BrowserActionExecutor', () => {
       assertStepAllowed: jest.fn(),
       sanitizeUrl: jest.fn((value: string) => value),
     };
-    const ocrReadback = {
-      recognize: jest.fn().mockResolvedValue({
-        text: '2026-04-25',
-        confidence: 92,
-      }),
-    };
-
     const executor = new BrowserActionExecutor(
       engine as any,
       refCache as any,
       securityPolicy as any,
-      ocrReadback as any,
     );
 
     const session = { sessionId: 'session-ocr-readback' } as any;
@@ -403,25 +909,16 @@ describe('BrowserActionExecutor', () => {
       'snapshot-ocr-readback',
     );
 
-    expect(engine.captureElementScreenshot).toHaveBeenCalledWith(
-      session,
-      tab,
-      expect.objectContaining({
-        selector: '#field0008',
-        fieldKey: 'field_8',
-      }),
-    );
+    expect(engine.captureElementScreenshot).not.toHaveBeenCalled();
     expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
-      readbackValue: '2026-04-25',
-      readbackVerified: true,
-      readbackSource: 'ocr_visual',
-      readbackScreenshotPath: '/tmp/readback-field.png',
-      readbackOcrText: '2026-04-25',
-      readbackOcrConfidence: 92,
+      readbackValue: '信访日期',
+      readbackVerified: false,
+      readbackSource: 'structured',
+      readbackReason: 'structured business readback did not match the requested field value',
     }));
   });
 
-  it('keeps readback failed when OCR fallback also does not match the requested value', async () => {
+  it('keeps readback failed when structured readback fails', async () => {
     const engine = {
       input: jest.fn().mockResolvedValue({
         state: 'filled',
@@ -450,18 +947,10 @@ describe('BrowserActionExecutor', () => {
       assertStepAllowed: jest.fn(),
       sanitizeUrl: jest.fn((value: string) => value),
     };
-    const ocrReadback = {
-      recognize: jest.fn().mockResolvedValue({
-        text: '信访日期',
-        confidence: 51,
-      }),
-    };
-
     const executor = new BrowserActionExecutor(
       engine as any,
       refCache as any,
       securityPolicy as any,
-      ocrReadback as any,
     );
 
     const session = { sessionId: 'session-ocr-mismatch' } as any;
@@ -500,12 +989,173 @@ describe('BrowserActionExecutor', () => {
       readbackValue: '',
       readbackVerified: false,
       readbackSource: 'structured',
-      readbackScreenshotPath: '/tmp/readback-field-failed.png',
-      readbackOcrText: '信访日期',
-      readbackOcrConfidence: 51,
       readbackReason: expect.stringContaining('structured readback failed: locator detached'),
     }));
-    expect(result.stepResult.fieldOutcome?.readbackReason).toContain('OCR visual readback also did not match');
+    expect(engine.captureElementScreenshot).not.toHaveBeenCalled();
+  });
+
+  it('prefers business page upload readback over transient tab upload records', async () => {
+    const engine = {
+      upload: jest.fn().mockResolvedValue({
+        state: 'upload_attached',
+        actualFieldSelector: '#field0030',
+        actualFieldId: 'field0030',
+        actualFieldName: 'field0030',
+        actualFieldLabel: '材料附件',
+        actualControlRole: 'upload',
+        actualControlType: 'file',
+        actualComponentType: 'input:file',
+      }),
+      observeFieldState: jest.fn().mockResolvedValue({
+        kind: 'value',
+        value: 'test-upload.pdf',
+        values: ['test-upload.pdf'],
+      }),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'upload-field',
+        role: 'upload',
+        selector: '.upload-field',
+        fieldKey: 'field_30',
+        label: '材料附件',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    const result = await executor.executeStep(
+      { sessionId: 'session-upload-readback' } as any,
+      {
+        tabId: 'tab-upload-readback',
+        payload: {
+          formData: {
+            field_30: '/tmp/test-upload.pdf',
+          },
+        },
+        uploads: [{
+          fieldKey: 'field_30',
+          filename: 'stale-local-name.pdf',
+        }],
+        extractedValues: {},
+        artifacts: {},
+        flow: {
+          fields: [{
+            key: 'field_30',
+            label: '材料附件',
+            required: true,
+          }],
+        },
+      } as any,
+      {
+        type: 'upload',
+        fieldKey: 'field_30',
+        selector: '.upload-field',
+        description: '上传材料附件',
+        options: {
+          __runtime: {
+            interactionProtocol: 'file_attachment',
+            readbackProtocol: 'structured_value',
+          },
+        },
+      },
+      0,
+      'snapshot-upload-readback',
+    );
+
+    expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
+      readbackValue: 'test-upload.pdf',
+      readbackVerified: true,
+      readbackObservedKind: 'value',
+      readbackObservedValues: ['test-upload.pdf'],
+      readbackReason: 'uploaded file list was confirmed from business page readback after the file input was accepted',
+    }));
+  });
+
+  it('uses interactionDigest inputFiles as upload readback expectation when runtime payload is ambiguous', async () => {
+    const engine = {
+      upload: jest.fn().mockResolvedValue({
+        state: 'upload_attached',
+        actualFieldSelector: '.upload-field',
+        actualFieldLabel: '材料附件',
+      }),
+      observeFieldState: jest.fn().mockResolvedValue({
+        kind: 'value',
+        values: ['材料附件.pdf'],
+      }),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'upload-field',
+        role: 'upload',
+        selector: '.upload-field',
+        fieldKey: 'field_31',
+        label: '材料附件',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    const result = await executor.executeStep(
+      { sessionId: 'session-upload-digest-readback' } as any,
+      {
+        tabId: 'tab-upload-digest-readback',
+        payload: {
+          formData: {
+            field_31: '/tmp/材料附件.pdf',
+          },
+        },
+        extractedValues: {},
+        uploads: [],
+        artifacts: {},
+        flow: {
+          fields: [{
+            key: 'field_31',
+            label: '材料附件',
+            required: true,
+          }],
+        },
+      } as any,
+      {
+        type: 'upload',
+        fieldKey: 'field_31',
+        selector: '.upload-field',
+        description: '上传材料附件',
+        options: {
+          __runtime: {
+            interactionDigest: {
+              kind: 'upload',
+              inputFiles: ['材料附件.pdf'],
+            },
+          },
+        },
+      },
+      0,
+      'snapshot-upload-digest-readback',
+    );
+
+    expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
+      readbackValue: '材料附件.pdf',
+      readbackVerified: true,
+    }));
   });
 
   it('passes an explicit timeout to navigation steps', async () => {
@@ -1816,6 +2466,87 @@ describe('BrowserActionExecutor', () => {
     expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
       readbackVerified: true,
       readbackObservedKind: 'choice',
+      readbackObservedValues: expect.arrayContaining(['党委公章', '学校公章']),
+    }));
+  });
+
+  it('uses interactionDigest requestedChoices as choice readback expectation when submitted value is compacted', async () => {
+    const engine = {
+      select: jest.fn().mockResolvedValue({
+        state: 'choice_selected',
+        actualFieldSelector: '#field-choice',
+        actualFieldLabel: '用印类型',
+      }),
+      observeFieldState: jest.fn().mockResolvedValue({
+        kind: 'choice',
+        value: '党委公章,学校公章',
+        values: ['党委公章', '学校公章'],
+        selectedTexts: ['党委公章', '学校公章'],
+      }),
+      extract: jest.fn().mockResolvedValue('党委公章,学校公章'),
+      stabilize: jest.fn().mockResolvedValue(undefined),
+    };
+    const refCache = {
+      resolveElement: jest.fn().mockReturnValue({
+        ref: 'field-choice',
+        role: 'checkbox',
+        selector: '#field-choice',
+        fieldKey: 'seal_type',
+        label: '用印类型',
+      }),
+    };
+    const securityPolicy = {
+      assertStepAllowed: jest.fn(),
+      sanitizeUrl: jest.fn((value: string) => value),
+    };
+
+    const executor = new BrowserActionExecutor(
+      engine as any,
+      refCache as any,
+      securityPolicy as any,
+    );
+
+    const result = await executor.executeStep(
+      { sessionId: 'session-choice-digest-readback' } as any,
+      {
+        tabId: 'tab-choice-digest-readback',
+        payload: {
+          formData: {
+            seal_type: '1,2',
+          },
+        },
+        extractedValues: {},
+        artifacts: {},
+        flow: {
+          fields: [{
+            key: 'seal_type',
+            label: '用印类型',
+            required: true,
+          }],
+        },
+      } as any,
+      {
+        type: 'select',
+        fieldKey: 'seal_type',
+        selector: '#field-choice',
+        description: '勾选用印类型',
+        options: {
+          __runtime: {
+            interactionProtocol: 'choice_group',
+            readbackProtocol: 'structured_choice',
+            interactionDigest: {
+              kind: 'choice_group',
+              requestedChoices: ['党委公章', '学校公章'],
+            },
+          },
+        },
+      },
+      0,
+      'snapshot-choice-digest-readback',
+    );
+
+    expect(result.stepResult.fieldOutcome).toEqual(expect.objectContaining({
+      readbackVerified: true,
       readbackObservedValues: expect.arrayContaining(['党委公章', '学校公章']),
     }));
   });

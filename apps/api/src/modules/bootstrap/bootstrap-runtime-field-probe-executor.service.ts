@@ -7,6 +7,7 @@ import {
   type BrowserSnapshotElement,
   type PageFlowDefinition,
   type PageStepDefinition,
+  type RuntimeFieldOptionBinding,
 } from '@uniflow/shared-types';
 import { BrowserStepRepairEngine } from '@uniflow/compat-engine';
 import { BootstrapRuntimeProberService } from './bootstrap-runtime-prober.service';
@@ -15,12 +16,19 @@ import type {
   BootstrapRuntimeProbeAttempt,
   BootstrapRuntimeProbeExecutionResult,
 } from './bootstrap-runtime-prober.types';
-import type { RuntimeExecutionObserver } from '../delivery-runtime/runtime-execution-observer';
+import {
+  getRemainingRuntimeBudgetMs,
+  throwIfRuntimeAborted,
+  type RuntimeExecutionObserver,
+} from '../delivery-runtime/runtime-execution-observer';
 
 type FieldProbeQueueItem = {
   order: number;
   fieldKey: string;
   label: string | null;
+  optionLabel?: string | null;
+  optionValue?: string | null;
+  parentFieldKey?: string | null;
   probeStatus: string;
   blockingReason: string | null;
   objective: string;
@@ -31,6 +39,7 @@ type FieldProbeQueueItem = {
   candidateHints: {
     selector: string | null;
     requestFieldName: string | null;
+    elementRef: string | null;
     controlFamily: string | null;
     declaredControlType: string | null;
     exhaustedProtocols: string[];
@@ -48,7 +57,17 @@ type FieldProbeExecutionEvidence = {
   observed: boolean;
   confirmed: boolean;
   outcomeState: string | null;
+  uiReadbackVerified: boolean;
   readbackVerified: boolean;
+  requestVerified: boolean;
+  businessVerified: boolean;
+  requestPath: string | null;
+  readbackPath: string | null;
+  requestValue: unknown;
+  submitRequestObserved: boolean;
+  probeRequestedValue: unknown;
+  usedDifferentialProbe: boolean;
+  optionBindings?: RuntimeFieldOptionBinding[];
 };
 
 type FieldProbePageTruthCandidate = {
@@ -80,6 +99,11 @@ type FieldProbeStepCandidate = {
   protocol: string | null;
   elementRef: string | null;
   selector: string | null;
+  probeValueOverride?: unknown;
+  optionLabel?: string | null;
+  optionValue?: string | null;
+  requiresTerminalCapture?: boolean;
+  requiresFullFormContext?: boolean;
   preferredRole: string | null;
   preferredRegionId: string | null;
   preferredFrameUrl: string | null;
@@ -93,6 +117,7 @@ export interface BootstrapRuntimeFieldProbeQueueExecutionRun {
   candidate: FieldProbeStepCandidate;
   probeExecution: BootstrapRuntimeProbeExecutionResult;
   injectedSteps: PageStepDefinition[];
+  probeFormData: Record<string, any>;
   evidence: FieldProbeExecutionEvidence;
 }
 
@@ -101,12 +126,17 @@ export interface BootstrapRuntimeFieldProbeQueueExecutionResult {
   attempts: BootstrapRuntimeProbeAttempt[];
   runs: BootstrapRuntimeFieldProbeQueueExecutionRun[];
   finalProbeExecution: BootstrapRuntimeProbeExecutionResult | null;
+  latestProbeExecution: BootstrapRuntimeProbeExecutionResult | null;
   finalUiHints: Record<string, any>;
   finalDefinition: Record<string, any>;
+  finalProbeUiHints: Record<string, any>;
+  finalProbeDefinition: Record<string, any>;
 }
 
 @Injectable()
 export class BootstrapRuntimeFieldProbeExecutorService {
+  private readonly minProbeExecutionBudgetMs = 8_000;
+  private readonly minFinalConsolidationBudgetMs = 12_000;
   private readonly stepRepairEngine = new BrowserStepRepairEngine();
 
   constructor(
@@ -148,20 +178,25 @@ export class BootstrapRuntimeFieldProbeExecutorService {
         attempts: [],
         runs: [],
         finalProbeExecution: null,
+        latestProbeExecution: null,
         finalUiHints: input.uiHints,
         finalDefinition: input.definition,
+        finalProbeUiHints: input.uiHints,
+        finalProbeDefinition: input.definition,
       };
     }
 
     const attempts: BootstrapRuntimeProbeAttempt[] = [];
     const runs: BootstrapRuntimeFieldProbeQueueExecutionRun[] = [];
-    let accumulatedProbeSteps: PageStepDefinition[] = [];
-    let currentDefinition = this.cloneRecord(input.definition);
-    let currentUiHints = this.mergeDefinitionIntoUiHints(input.uiHints, currentDefinition);
+    const baseDefinition = this.cloneRecord(input.definition);
+    const confirmedProbeSteps: PageStepDefinition[] = [];
+    let latestProbeExecution: BootstrapRuntimeProbeExecutionResult | null = null;
 
     for (const queueItem of queue) {
-      const field = Array.isArray(currentDefinition.fields)
-        ? currentDefinition.fields.find((item: any) => String(item?.key || '').trim() === queueItem.fieldKey)
+      throwIfRuntimeAborted(input.runtimeObserver);
+      const runsBeforeField = runs.length;
+      const field = Array.isArray(baseDefinition.fields)
+        ? baseDefinition.fields.find((item: any) => String(item?.key || '').trim() === queueItem.fieldKey)
         : null;
       const label = queueItem.label || String(field?.label || '').trim() || queueItem.fieldKey;
       const description = String(field?.description || '').trim() || label;
@@ -192,15 +227,38 @@ export class BootstrapRuntimeFieldProbeExecutorService {
 
       let fieldConfirmed = false;
       for (const candidate of probeCandidates) {
-        const probeStep = this.buildProbeStep(queueItem, currentDefinition, candidate);
+        const probeBudgetCheck = this.ensureProbeBudget(input.runtimeObserver, {
+          minimumBudgetMs: this.minProbeExecutionBudgetMs,
+          stage: 'field_probe_execution_budget_exhausted',
+          queueItem,
+          candidate,
+        });
+        if (!probeBudgetCheck.ok) {
+          attempts.push(this.buildBudgetExhaustedAttempt({
+            queueItem,
+            startedAt: new Date().toISOString(),
+            stage: 'field_probe_execution_budget_exhausted',
+            minimumBudgetMs: this.minProbeExecutionBudgetMs,
+            remainingBudgetMs: probeBudgetCheck.remainingBudgetMs,
+            candidate,
+          }));
+          break;
+        }
+        const probeStep = this.buildProbeStep(queueItem, baseDefinition, candidate);
         if (!probeStep) {
           continue;
         }
+        const probeFormData = this.buildProbeFormData(input.formData, queueItem, candidate);
 
         const startedAt = new Date().toISOString();
-        const injectedSteps = [...accumulatedProbeSteps, probeStep];
-        const nextDefinition = this.injectProbeSteps(currentDefinition, injectedSteps);
-        const nextUiHints = this.mergeDefinitionIntoUiHints(currentUiHints, nextDefinition);
+        const injectedSteps = [probeStep];
+        const nextDefinition = this.injectProbeSteps(baseDefinition, injectedSteps, {
+          isolatedFieldKey: candidate.requiresFullFormContext === true ? null : queueItem.fieldKey,
+        });
+        const nextProbeDefinition = candidate.requiresTerminalCapture === true
+          ? nextDefinition
+          : this.stripTerminalSubmitCapture(nextDefinition);
+        const nextUiHints = this.mergeDefinitionIntoUiHints(input.uiHints, nextProbeDefinition);
 
         try {
           const probeExecution = await this.runtimeProber.probeExecution({
@@ -212,12 +270,18 @@ export class BootstrapRuntimeFieldProbeExecutorService {
             uiHints: nextUiHints,
             tenantId: input.tenantId,
             userId: input.userId,
-            formData: input.formData,
+            formData: candidate.requiresFullFormContext === true
+              ? {
+                  ...input.formData,
+                  ...probeFormData,
+                }
+              : probeFormData,
             attachments: input.attachments,
             queryPaths: input.queryPaths,
             statusAvailable: input.statusAvailable,
             runtimeObserver: input.runtimeObserver,
           });
+          latestProbeExecution = probeExecution;
           const evidence = this.detectFieldProbeEvidence(queueItem, probeExecution);
           runs.push({
             fieldKey: queueItem.fieldKey,
@@ -225,6 +289,7 @@ export class BootstrapRuntimeFieldProbeExecutorService {
             candidate,
             probeExecution,
             injectedSteps,
+            probeFormData,
             evidence,
           });
           attempts.push(this.buildFieldProbeAttempt({
@@ -238,14 +303,25 @@ export class BootstrapRuntimeFieldProbeExecutorService {
               queryPacketSuccess: probeExecution.queryResult?.packet?.success === true,
               observedState: evidence.outcomeState,
               readbackVerified: evidence.readbackVerified,
+              uiReadbackVerified: evidence.uiReadbackVerified,
+              requestVerified: evidence.requestVerified,
+              businessVerified: evidence.businessVerified,
+              requestPath: evidence.requestPath,
+              readbackPath: evidence.readbackPath,
+              submitRequestObserved: evidence.submitRequestObserved,
+              probeRequestedValue: evidence.probeRequestedValue,
+              usedDifferentialProbe: evidence.usedDifferentialProbe,
               injectedStepCount: injectedSteps.length,
               candidateCount: probeCandidates.length,
+              writeContract: this.extractFieldOutcomeContract(probeExecution, queueItem, 'write'),
+              readbackContract: this.extractFieldOutcomeContract(probeExecution, queueItem, 'readback'),
+              choiceGroupDiagnostics: this.extractChoiceGroupDiagnostics(probeExecution),
+              optionLabel: candidate.optionLabel || null,
+              optionValue: candidate.optionValue || null,
             },
           }));
-          if (evidence.confirmed) {
-            accumulatedProbeSteps = injectedSteps;
-            currentDefinition = nextDefinition;
-            currentUiHints = nextUiHints;
+          if (evidence.confirmed && !candidate.optionLabel) {
+            confirmedProbeSteps.push(probeStep);
             fieldConfirmed = true;
             break;
           }
@@ -261,71 +337,113 @@ export class BootstrapRuntimeFieldProbeExecutorService {
         }
       }
 
+      const optionProbeSummary = this.summarizeOptionProbeBindings(
+        queueItem,
+        runs.slice(runsBeforeField),
+      );
+      if (optionProbeSummary.complete) {
+        attempts.push(this.buildFieldProbeAttempt({
+          queueItem,
+          startedAt: new Date().toISOString(),
+          success: true,
+          confirmed: true,
+          details: {
+            requestVerified: true,
+            businessVerified: optionProbeSummary.businessVerified,
+            readbackVerified: false,
+            submitSuccess: optionProbeSummary.submitSuccess,
+            submitRequestObserved: true,
+            optionBindings: optionProbeSummary.optionBindings,
+            optionProbeRunCount: optionProbeSummary.runCount,
+            requiredOptionCount: optionProbeSummary.requiredOptionCount,
+            mappedOptionCount: optionProbeSummary.optionBindings.length,
+          },
+        }));
+        fieldConfirmed = true;
+      }
+
       if (!fieldConfirmed) {
         continue;
       }
     }
 
-    let finalProbeExecution: BootstrapRuntimeProbeExecutionResult | null = null;
-    if (accumulatedProbeSteps.length > 0) {
-      const startedAt = new Date().toISOString();
-      try {
-        finalProbeExecution = await this.runtimeProber.probeExecution({
-          accessMode: 'page_flow',
-          templateId: input.templateId || undefined,
-          connectorId: input.connectorId,
-          processCode: input.processCode,
-          processName: input.processName,
-          uiHints: currentUiHints,
-          tenantId: input.tenantId,
-          userId: input.userId,
-          formData: input.formData,
-          attachments: input.attachments,
-          queryPaths: input.queryPaths,
-          statusAvailable: input.statusAvailable,
-          runtimeObserver: input.runtimeObserver,
-        });
-        attempts.push({
-          phase: 'field_probe',
-          strategy: 'field_evidence_evaluation',
-          accessPath: 'browser',
-          mode: 'deterministic',
-          startedAt,
-          finishedAt: new Date().toISOString(),
-          success: finalProbeExecution.execution.submitResult.success === true,
-          confirmed: finalProbeExecution.execution.submitResult.success === true,
-          details: {
-            stage: 'final_consolidation',
-            injectedStepCount: accumulatedProbeSteps.length,
-            queryPacketSuccess: finalProbeExecution.queryResult?.packet?.success === true,
-          },
-        });
-      } catch (error: any) {
-        attempts.push({
-          phase: 'field_probe',
-          strategy: 'field_evidence_evaluation',
-          accessPath: 'browser',
-          mode: 'deterministic',
-          startedAt,
-          finishedAt: new Date().toISOString(),
-          success: false,
-          confirmed: false,
-          error: String(error?.message || error || 'field_probe_final_consolidation_failed'),
-          details: {
-            stage: 'final_consolidation',
-            injectedStepCount: accumulatedProbeSteps.length,
-          },
-        });
-      }
-    }
+    const finalDefinition = confirmedProbeSteps.length > 0
+      ? this.injectProbeSteps(baseDefinition, confirmedProbeSteps)
+      : baseDefinition;
+    const finalUiHints = this.mergeDefinitionIntoUiHints(input.uiHints, finalDefinition);
+    const finalProbeDefinition = this.stripTerminalSubmitCapture(finalDefinition);
+    const finalProbeUiHints = this.mergeDefinitionIntoUiHints(input.uiHints, finalProbeDefinition);
 
     return {
       queue,
       attempts,
       runs,
-      finalProbeExecution,
-      finalUiHints: currentUiHints,
-      finalDefinition: currentDefinition,
+      finalProbeExecution: null,
+      latestProbeExecution,
+      finalUiHints,
+      finalDefinition,
+      finalProbeUiHints,
+      finalProbeDefinition,
+    };
+  }
+
+  private ensureProbeBudget(
+    observer: RuntimeExecutionObserver | undefined,
+    details: Record<string, any> & {
+      minimumBudgetMs: number;
+      stage: string;
+    },
+  ) {
+    const remainingBudgetMs = getRemainingRuntimeBudgetMs(observer);
+    if (remainingBudgetMs === null || remainingBudgetMs >= details.minimumBudgetMs) {
+      return {
+        ok: true as const,
+        remainingBudgetMs,
+      };
+    }
+    observer?.stage(details.stage, {
+      ...details,
+      remainingBudgetMs,
+    });
+    return {
+      ok: false as const,
+      remainingBudgetMs,
+    };
+  }
+
+  private buildBudgetExhaustedAttempt(input: {
+    queueItem: FieldProbeQueueItem;
+    startedAt: string;
+    stage: string;
+    minimumBudgetMs: number;
+    remainingBudgetMs: number | null;
+    candidate?: FieldProbeStepCandidate | null;
+  }): BootstrapRuntimeProbeAttempt {
+    return {
+      phase: 'field_probe',
+      strategy: 'field_evidence_evaluation',
+      accessPath: 'browser',
+      mode: 'deterministic',
+      startedAt: input.startedAt,
+      finishedAt: new Date().toISOString(),
+      success: false,
+      confirmed: false,
+      candidateDescriptor: input.candidate
+        ? {
+            source: input.candidate.source,
+            protocol: input.candidate.protocol,
+            selector: input.candidate.selector,
+            elementRef: input.candidate.elementRef,
+          }
+        : undefined,
+      error: 'runtime_budget_exhausted_before_field_probe',
+      details: {
+        fieldKey: input.queueItem.fieldKey,
+        label: input.queueItem.label,
+        stage: input.stage,
+        minimumBudgetMs: input.minimumBudgetMs,
+        remainingBudgetMs: input.remainingBudgetMs,
+      },
     };
   }
 
@@ -333,53 +451,105 @@ export class BootstrapRuntimeFieldProbeExecutorService {
     fieldProbeResults: BootstrapRuntimeFieldProbeResult[],
     pageTruth: FieldProbePageTruth,
   ) {
-    return (Array.isArray(fieldProbeResults) ? fieldProbeResults : [])
-      .filter((item) => {
-        const fieldKey = String(item?.fieldKey || '').trim();
-        const status = String(item?.probeStatus || '').trim();
-        return Boolean(fieldKey) && (status === 'needs_probe' || status === 'blocked');
+    const queue: FieldProbeQueueItem[] = [];
+    for (const item of Array.isArray(fieldProbeResults) ? fieldProbeResults : []) {
+      const fieldKey = String(item?.fieldKey || '').trim();
+      const status = String(item?.probeStatus || '').trim();
+      if (!fieldKey || (status !== 'needs_probe' && status !== 'blocked')) {
+        continue;
+      }
+      const base = this.buildQueueItem(item, pageTruth, queue.length + 1);
+      queue.push(base);
+    }
+    return queue;
+  }
+
+  private buildQueueItem(
+    item: BootstrapRuntimeFieldProbeResult,
+    pageTruth: FieldProbePageTruth,
+    order: number,
+  ): FieldProbeQueueItem {
+    const plan = this.asRecord(item.nextProbePlan);
+    const hints = this.asRecord(plan.candidateHints);
+    const fieldKey = String(item.fieldKey || '').trim();
+    return {
+      order,
+      fieldKey,
+      label: String(item.label || '').trim() || null,
+      probeStatus: String(item.probeStatus || '').trim(),
+      blockingReason: String(item.blockingReason || '').trim() || null,
+      objective: String(plan.objective || '').trim() || 'locate_and_write_field',
+      needsLlm: plan.needsLlm === true,
+      requiredEvidence: Array.isArray(plan.requiredEvidence)
+        ? plan.requiredEvidence.map((value) => String(value || '').trim()).filter(Boolean)
+        : [],
+      interactionProtocol: String(plan.interactionProtocol || '').trim() || null,
+      readbackProtocol: String(plan.readbackProtocol || '').trim() || null,
+      candidateHints: {
+        selector: String(hints.selector || '').trim() || null,
+        requestFieldName: String(hints.requestFieldName || '').trim() || null,
+        elementRef: String(hints.elementRef || item.runtimeLastAttempt?.elementRef || '').trim() || null,
+        controlFamily: String(hints.controlFamily || '').trim() || null,
+        declaredControlType: String(hints.declaredControlType || '').trim() || null,
+        exhaustedProtocols: Array.isArray(hints.exhaustedProtocols)
+          ? hints.exhaustedProtocols.map((value: unknown) => String(value || '').trim()).filter(Boolean)
+          : [],
+        lastFailureKind: String(hints.lastFailureKind || '').trim() || null,
+        exhaustedTargets: Array.isArray(hints.exhaustedTargets)
+          ? hints.exhaustedTargets
+              .map((value: unknown) => this.asRecord(value))
+              .map((value) => ({
+                protocol: String(value.protocol || '').trim() || null,
+                selector: String(value.selector || '').trim() || null,
+                elementRef: String(value.elementRef || '').trim() || null,
+              }))
+              .filter((value) => value.protocol || value.selector || value.elementRef)
+          : [],
+      },
+      resolvedCandidates: Array.isArray(pageTruth.candidateMap[fieldKey])
+        ? pageTruth.candidateMap[fieldKey]
+        : [],
+    };
+  }
+
+  private normalizeDeclaredOptions(value: unknown): RuntimeFieldOptionBinding[] {
+    const record = this.asRecord(value);
+    const rawOptions = Array.isArray(value)
+      ? value
+      : Array.isArray(record.options)
+        ? record.options
+        : [];
+    return rawOptions
+      .map((option): RuntimeFieldOptionBinding | null => {
+        if (typeof option === 'string') {
+          const normalized = option.trim();
+          return normalized ? { label: normalized, value: normalized } : null;
+        }
+        const next = this.asRecord(option);
+        const label = String(next.label || next.name || next.text || next.value || '').trim();
+        const optionValue = String(next.value || next.label || next.name || next.text || '').trim();
+        return label || optionValue
+          ? {
+              label: label || optionValue,
+              value: optionValue || label,
+            }
+          : null;
       })
-      .map((item, index) => {
-        const plan = this.asRecord(item.nextProbePlan);
-        const hints = this.asRecord(plan.candidateHints);
-        return {
-          order: index + 1,
-          fieldKey: String(item.fieldKey || '').trim(),
-          label: String(item.label || '').trim() || null,
-          probeStatus: String(item.probeStatus || '').trim(),
-          blockingReason: String(item.blockingReason || '').trim() || null,
-          objective: String(plan.objective || '').trim() || 'locate_and_write_field',
-          needsLlm: plan.needsLlm === true,
-          requiredEvidence: Array.isArray(plan.requiredEvidence)
-            ? plan.requiredEvidence.map((value) => String(value || '').trim()).filter(Boolean)
-            : [],
-          interactionProtocol: String(plan.interactionProtocol || '').trim() || null,
-          readbackProtocol: String(plan.readbackProtocol || '').trim() || null,
-          candidateHints: {
-            selector: String(hints.selector || '').trim() || null,
-            requestFieldName: String(hints.requestFieldName || '').trim() || null,
-            controlFamily: String(hints.controlFamily || '').trim() || null,
-            declaredControlType: String(hints.declaredControlType || '').trim() || null,
-            exhaustedProtocols: Array.isArray(hints.exhaustedProtocols)
-              ? hints.exhaustedProtocols.map((value: unknown) => String(value || '').trim()).filter(Boolean)
-              : [],
-            lastFailureKind: String(hints.lastFailureKind || '').trim() || null,
-            exhaustedTargets: Array.isArray(hints.exhaustedTargets)
-              ? hints.exhaustedTargets
-                  .map((value: unknown) => this.asRecord(value))
-                  .map((value) => ({
-                    protocol: String(value.protocol || '').trim() || null,
-                    selector: String(value.selector || '').trim() || null,
-                    elementRef: String(value.elementRef || '').trim() || null,
-                  }))
-                  .filter((value) => value.protocol || value.selector || value.elementRef)
-              : [],
-          },
-          resolvedCandidates: Array.isArray(pageTruth.candidateMap[String(item.fieldKey || '').trim()])
-            ? pageTruth.candidateMap[String(item.fieldKey || '').trim()]
-            : [],
-        } satisfies FieldProbeQueueItem;
-      });
+      .filter((option): option is RuntimeFieldOptionBinding => Boolean(option));
+  }
+
+  private dedupeOptionBindings(options: RuntimeFieldOptionBinding[]) {
+    const seen = new Set<string>();
+    const result: RuntimeFieldOptionBinding[] = [];
+    for (const option of options) {
+      const key = [option.label || '', option.value || ''].join('::');
+      if (!key.replace(/:/g, '') || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      result.push(option);
+    }
+    return result;
   }
 
   private buildProbeStep(
@@ -425,6 +595,12 @@ export class BootstrapRuntimeFieldProbeExecutorService {
     if (queueItem.readbackProtocol) {
       runtimeOptions.readbackProtocol = queueItem.readbackProtocol;
     }
+    if (candidate.optionLabel || candidate.optionValue) {
+      runtimeOptions.interactionDigest = {
+        kind: 'choice_group',
+        requestedChoices: [candidate.optionLabel || candidate.optionValue].filter(Boolean),
+      };
+    }
     const target = candidate.elementRef
       ? {
           kind: 'element_ref',
@@ -455,12 +631,54 @@ export class BootstrapRuntimeFieldProbeExecutorService {
       stabilityKey: `field_probe:${queueItem.fieldKey}`,
       ...(Object.keys(runtimeOptions).length > 0
         ? {
-            options: {
-              __runtime: runtimeOptions,
-            },
+          options: {
+            __runtime: runtimeOptions,
+          },
           }
         : {}),
     } satisfies PageStepDefinition;
+  }
+
+  private buildProbeFormData(
+    formData: Record<string, any>,
+    queueItem: FieldProbeQueueItem,
+    candidate: FieldProbeStepCandidate,
+  ) {
+    const next = this.cloneRecord(formData || {});
+    const probeValue = candidate.probeValueOverride !== undefined
+      ? candidate.probeValueOverride
+      : this.buildDifferentialProbeValue(queueItem, candidate, next[queueItem.fieldKey]);
+    if (probeValue === undefined) {
+      return next;
+    }
+    next[queueItem.fieldKey] = probeValue;
+    return next;
+  }
+
+  private buildDifferentialProbeValue(
+    queueItem: FieldProbeQueueItem,
+    candidate: FieldProbeStepCandidate,
+    currentValue: unknown,
+  ): unknown {
+    const controlFamily = this.resolveControlFamily(queueItem);
+    if (!['text', 'textarea', 'number'].includes(String(controlFamily || '').trim())) {
+      return undefined;
+    }
+    const protocol = String(candidate.protocol || queueItem.interactionProtocol || '').trim().toLowerCase();
+    if (protocol && protocol !== 'direct_input' && protocol !== 'table_cell') {
+      return undefined;
+    }
+    const normalizedCurrent = this.normalizeProbeComparableValue(currentValue);
+    if (!normalizedCurrent) {
+      return undefined;
+    }
+    const suffix = `__probe__${queueItem.fieldKey}__${String(candidate.elementRef || candidate.selector || 'generic')
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .slice(0, 40)}`;
+    if (normalizedCurrent.includes(suffix)) {
+      return normalizedCurrent;
+    }
+    return `${normalizedCurrent} ${suffix}`.trim();
   }
 
   private buildLocatorHintTexts(
@@ -507,7 +725,7 @@ export class BootstrapRuntimeFieldProbeExecutorService {
   ) {
     const deterministic = this.buildDeterministicProbeCandidates(queueItem, field, label, description);
     if (deterministic.length > 0) {
-      return deterministic;
+      return this.expandChoiceProbeCandidates(queueItem, field, deterministic, executionInput.formData);
     }
     const reactCandidate = await this.buildReactFallbackCandidate(
       queueItem,
@@ -518,6 +736,113 @@ export class BootstrapRuntimeFieldProbeExecutorService {
       executionInput,
     );
     return reactCandidate ? [reactCandidate] : [];
+  }
+
+  private expandChoiceProbeCandidates(
+    queueItem: FieldProbeQueueItem,
+    field: Record<string, any> | null,
+    candidates: FieldProbeStepCandidate[],
+    formData: Record<string, any>,
+  ) {
+    if (!this.isChoiceProbeQueueItem(queueItem, field)) {
+      return candidates;
+    }
+    const options = this.resolveChoiceProbeOptions(field, formData[queueItem.fieldKey]);
+    if (options.length <= 1) {
+      return candidates;
+    }
+    const expanded: FieldProbeStepCandidate[] = [];
+    for (const candidate of candidates) {
+      if (String(candidate.protocol || queueItem.interactionProtocol || '').trim() !== 'choice_group') {
+        expanded.push(candidate);
+        continue;
+      }
+      for (const option of options) {
+        const optionLabel = String(option.label || option.value || '').trim();
+        const optionValue = String(option.value || option.label || '').trim();
+        if (!optionLabel && !optionValue) {
+          continue;
+        }
+        expanded.push({
+          ...candidate,
+          ordinal: expanded.length + 1,
+          probeValueOverride: optionValue || optionLabel,
+          optionLabel: optionLabel || optionValue,
+          optionValue: optionValue || optionLabel,
+          requiresTerminalCapture: true,
+          requiresFullFormContext: true,
+          locatorHintTexts: Array.from(new Set([
+            ...candidate.locatorHintTexts,
+            optionLabel,
+            optionValue,
+          ].filter(Boolean))),
+          summary: {
+            ...candidate.summary,
+            optionProbe: true,
+            optionLabel: optionLabel || optionValue,
+            optionValue: optionValue || optionLabel,
+          },
+        });
+      }
+    }
+    return expanded.length > 0 ? expanded : candidates;
+  }
+
+  private isChoiceProbeQueueItem(
+    queueItem: FieldProbeQueueItem,
+    field: Record<string, any> | null,
+  ) {
+    const family = String(
+      queueItem.candidateHints.controlFamily
+      || queueItem.candidateHints.declaredControlType
+      || field?.type
+      || '',
+    ).toLowerCase();
+    const protocol = String(queueItem.interactionProtocol || '').toLowerCase();
+    return protocol === 'choice_group'
+      || family.includes('checkbox')
+      || family.includes('radio')
+      || family.includes('select')
+      || family.includes('option');
+  }
+
+  private resolveChoiceProbeOptions(
+    field: Record<string, any> | null,
+    currentValue: unknown,
+  ) {
+    const declared = this.dedupeOptionBindings(this.normalizeDeclaredOptions(field?.options));
+    if (declared.length > 0) {
+      return declared;
+    }
+    return this.normalizeChoiceProbeValues(currentValue).map((value) => ({
+      label: value,
+      value,
+    }));
+  }
+
+  private normalizeChoiceProbeValues(value: unknown): string[] {
+    const values: string[] = [];
+    const push = (entry: unknown) => {
+      if (entry === undefined || entry === null) {
+        return;
+      }
+      if (Array.isArray(entry)) {
+        entry.forEach(push);
+        return;
+      }
+      if (entry && typeof entry === 'object') {
+        const record = this.asRecord(entry);
+        push(record.value ?? record.label ?? record.name ?? record.text);
+        return;
+      }
+      String(entry)
+        .split(/[,\n，、;；|]/g)
+        .map((item) => item.replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .forEach((item) => values.push(item));
+    };
+    push(value);
+    return Array.from(new Set(values));
   }
 
   private buildDeterministicProbeCandidates(
@@ -532,6 +857,7 @@ export class BootstrapRuntimeFieldProbeExecutorService {
     const remainingProtocols = protocols.filter((protocol) => !exhausted.has(protocol));
 
     const genericSelector = String(queueItem.candidateHints.selector || '').trim() || null;
+    const genericElementRef = String(queueItem.candidateHints.elementRef || '').trim() || null;
     for (const protocol of remainingProtocols) {
       for (const resolvedCandidate of queueItem.resolvedCandidates) {
         if (this.isExhaustedTarget(queueItem, protocol, resolvedCandidate.selector, resolvedCandidate.ref)) {
@@ -566,6 +892,38 @@ export class BootstrapRuntimeFieldProbeExecutorService {
         && candidate.selector === genericSelector
         && candidate.protocol === protocol,
       );
+      if (
+        genericElementRef
+        && !candidates.some((candidate) => candidate.elementRef === genericElementRef && candidate.protocol === protocol)
+        && !this.isExhaustedTarget(queueItem, protocol, null, genericElementRef)
+      ) {
+        candidates.push({
+          source: 'generic',
+          ordinal: candidates.length + 1,
+          protocol,
+          elementRef: genericElementRef,
+          selector: genericSelector,
+          preferredRole: this.resolvePreferredRoleFromQueueItem(queueItem),
+          preferredRegionId: null,
+          preferredFrameUrl: null,
+          locatorHintTexts: this.buildLocatorHintTexts(
+            queueItem,
+            field,
+            label,
+            description,
+            null,
+          ),
+          summary: {
+            source: 'generic',
+            elementRef: genericElementRef,
+            selector: genericSelector,
+            fieldKey: queueItem.fieldKey,
+            label,
+            protocol,
+          },
+        });
+      }
+
       if ((!genericDuplicate && genericSelector) || (queueItem.resolvedCandidates.length === 0 && genericSelector)) {
         if (this.isExhaustedTarget(queueItem, protocol, genericSelector, null)) {
           continue;
@@ -655,7 +1013,12 @@ export class BootstrapRuntimeFieldProbeExecutorService {
       tenantId: string;
     },
   ): Promise<FieldProbeStepCandidate | null> {
-    if (!pageTruth.snapshot || (!queueItem.needsLlm && queueItem.candidateHints.exhaustedProtocols.length === 0)) {
+    const noDeterministicCandidate = queueItem.resolvedCandidates.length === 0
+      && !String(queueItem.candidateHints.selector || '').trim();
+    if (
+      !pageTruth.snapshot
+      || (!queueItem.needsLlm && queueItem.candidateHints.exhaustedProtocols.length === 0 && !noDeterministicCandidate)
+    ) {
       return null;
     }
     const fallbackProtocol = this.resolveReactFallbackProtocol(queueItem);
@@ -852,7 +1215,13 @@ export class BootstrapRuntimeFieldProbeExecutorService {
     }
   }
 
-  private injectProbeSteps(definition: Record<string, any>, probeSteps: PageStepDefinition[]) {
+  private injectProbeSteps(
+    definition: Record<string, any>,
+    probeSteps: PageStepDefinition[],
+    options?: {
+      isolatedFieldKey?: string | null;
+    },
+  ) {
     const nextDefinition = this.cloneRecord(definition);
     const runtime = this.asRecord(nextDefinition.runtime);
     const preflight = this.asRecord(runtime.preflight);
@@ -860,7 +1229,7 @@ export class BootstrapRuntimeFieldProbeExecutorService {
     if (preflightSteps.length > 0) {
       runtime.preflight = {
         ...preflight,
-        steps: this.insertProbeSteps(preflightSteps, probeSteps),
+        steps: this.mergeProbeSteps(preflightSteps, probeSteps, options?.isolatedFieldKey || null),
       };
       nextDefinition.runtime = runtime;
       return nextDefinition;
@@ -872,12 +1241,102 @@ export class BootstrapRuntimeFieldProbeExecutorService {
     if (submitSteps.length > 0) {
       actions.submit = {
         ...submit,
-        steps: this.insertProbeSteps(submitSteps, probeSteps),
+        steps: this.mergeProbeSteps(submitSteps, probeSteps, options?.isolatedFieldKey || null),
       };
       nextDefinition.actions = actions;
     }
 
     return nextDefinition;
+  }
+
+  private mergeProbeSteps(
+    existingSteps: Record<string, any>[],
+    probeSteps: PageStepDefinition[],
+    isolatedFieldKey: string | null = null,
+  ) {
+    const preserved = existingSteps.filter((step) => !this.isSyntheticProbeStep(step));
+    const probeByFieldKey = new Map<string, PageStepDefinition>();
+    for (const probeStep of Array.isArray(probeSteps) ? probeSteps : []) {
+      const fieldKey = String(probeStep?.fieldKey || '').trim();
+      if (fieldKey) {
+        probeByFieldKey.set(fieldKey, probeStep);
+      }
+    }
+
+    const merged: Record<string, any>[] = [];
+    for (const step of preserved) {
+      const fieldKey = String(step?.fieldKey || '').trim();
+      if (
+        isolatedFieldKey
+        && fieldKey
+        && this.isFieldMutationStep(step)
+        && fieldKey !== isolatedFieldKey
+      ) {
+        continue;
+      }
+      if (
+        fieldKey
+        && this.isFieldMutationStep(step)
+        && probeByFieldKey.has(fieldKey)
+      ) {
+        merged.push(this.cloneRecord(probeByFieldKey.get(fieldKey)));
+        probeByFieldKey.delete(fieldKey);
+        continue;
+      }
+      merged.push(step);
+    }
+
+    const remainingProbeSteps = (Array.isArray(probeSteps) ? probeSteps : [])
+      .filter((step) => {
+        const fieldKey = String(step?.fieldKey || '').trim();
+        return !fieldKey || probeByFieldKey.has(fieldKey);
+      });
+    if (remainingProbeSteps.length === 0) {
+      return merged;
+    }
+    return this.insertProbeSteps(merged, remainingProbeSteps);
+  }
+
+  private stripTerminalSubmitCapture(definition: Record<string, any>) {
+    const nextDefinition = this.cloneRecord(definition);
+    const runtime = this.asRecord(nextDefinition.runtime);
+    const preflight = this.asRecord(runtime.preflight);
+    const preflightSteps = Array.isArray(preflight.steps)
+      ? preflight.steps.map((item) => this.cloneRecord(item))
+      : [];
+    if (preflightSteps.length > 0) {
+      runtime.preflight = {
+        ...preflight,
+        steps: preflightSteps.filter((step) => !this.isTerminalCaptureSubmitStep(step)),
+      };
+      nextDefinition.runtime = runtime;
+    }
+
+    const actions = this.asRecord(nextDefinition.actions);
+    const submit = this.asRecord(actions.submit);
+    const submitSteps = Array.isArray(submit.steps)
+      ? submit.steps.map((item) => this.cloneRecord(item))
+      : [];
+    if (submitSteps.length > 0) {
+      actions.submit = {
+        ...submit,
+        steps: submitSteps.filter((step) => !this.isTerminalCaptureSubmitStep(step)),
+      };
+      nextDefinition.actions = actions;
+    }
+
+    const nextRuntime = this.asRecord(nextDefinition.runtime);
+    if (nextRuntime.networkSubmit) {
+      delete nextRuntime.networkSubmit;
+      nextDefinition.runtime = nextRuntime;
+    }
+
+    return nextDefinition;
+  }
+
+  private isTerminalCaptureSubmitStep(step: Record<string, any>) {
+    return String(step?.type || '').trim().toLowerCase() === 'evaluate'
+      && String(step?.builtin || '').trim() === 'capture_form_submit';
   }
 
   private insertProbeSteps(existingSteps: Record<string, any>[], probeSteps: PageStepDefinition[]) {
@@ -893,6 +1352,17 @@ export class BootstrapRuntimeFieldProbeExecutorService {
   private isSyntheticProbeStep(step: Record<string, any>) {
     const stabilityKey = String(step?.stabilityKey || '').trim();
     return stabilityKey.startsWith('field_probe:');
+  }
+
+  private isFieldMutationStep(step: Record<string, any>) {
+    const type = String(step?.type || '').trim().toLowerCase();
+    if (['input', 'select', 'upload', 'extract'].includes(type)) {
+      return true;
+    }
+    if (type !== 'click') {
+      return false;
+    }
+    return Boolean(String(step?.fieldKey || '').trim());
   }
 
   private findProbeInsertIndex(steps: Record<string, any>[]) {
@@ -915,19 +1385,41 @@ export class BootstrapRuntimeFieldProbeExecutorService {
     const fieldOutcomes = this.asRecord(extractedValues.fieldOutcomes);
     const matchingOutcome = Object.entries(fieldOutcomes)
       .find(([identity]) => this.fieldMatchesQueueItem(identity, queueItem))?.[1];
+    const requestEvidence = this.findFieldValueEvidenceInProbeSubmitRequest(queueItem, matchingOutcome, probeExecution);
+    const readbackEvidence = this.findFieldValueEvidenceInProbeStatusReadback(queueItem, matchingOutcome, probeExecution);
+    const probeRequestedValue = this.resolveProbeRequestedValue(queueItem, matchingOutcome, probeExecution);
+    const uiReadbackVerified = Boolean(
+      matchingOutcome
+      && typeof matchingOutcome === 'object'
+      && !Array.isArray(matchingOutcome)
+      && (matchingOutcome as Record<string, any>).readbackVerified === true,
+    );
     if (matchingOutcome && typeof matchingOutcome === 'object' && !Array.isArray(matchingOutcome)) {
       const outcome = matchingOutcome as Record<string, any>;
       const outcomeState = String(outcome.state || '').trim();
-      const readbackVerified = outcome.readbackVerified === true;
+      const readbackVerified = readbackEvidence.verified;
+      const requestVerified = requestEvidence.verified;
+      const submitRequestObserved = requestEvidence.observed;
+      const businessVerified = readbackEvidence.verified;
       const confirmed = outcomeState === 'system_derived'
         || outcomeState === 'readonly'
-        || readbackVerified;
+        || businessVerified
+        || requestVerified;
       return {
         observed: ['filled', 'choice_selected', 'upload_attached', 'system_derived', 'readonly']
           .includes(outcomeState),
         confirmed,
         outcomeState: outcomeState || null,
+        uiReadbackVerified,
         readbackVerified,
+        requestVerified,
+        businessVerified,
+        requestPath: requestEvidence.path,
+        readbackPath: readbackEvidence.path,
+        requestValue: requestEvidence.value,
+        submitRequestObserved,
+        probeRequestedValue,
+        usedDifferentialProbe: this.isDifferentialProbeValue(probeRequestedValue, queueItem.fieldKey),
       };
     }
 
@@ -938,13 +1430,651 @@ export class BootstrapRuntimeFieldProbeExecutorService {
       observed: filled,
       confirmed: false,
       outcomeState: null,
+      uiReadbackVerified: false,
       readbackVerified: false,
+      requestVerified: requestEvidence.verified,
+      businessVerified: readbackEvidence.verified,
+      requestPath: requestEvidence.path,
+      readbackPath: readbackEvidence.path,
+      requestValue: requestEvidence.value,
+      submitRequestObserved: requestEvidence.observed,
+      probeRequestedValue,
+      usedDifferentialProbe: this.isDifferentialProbeValue(probeRequestedValue, queueItem.fieldKey),
     };
+  }
+
+  private summarizeOptionProbeBindings(
+    queueItem: FieldProbeQueueItem,
+    runs: BootstrapRuntimeFieldProbeQueueExecutionRun[],
+  ) {
+    const optionRuns = runs.filter((run) =>
+      run.queueItem.fieldKey === queueItem.fieldKey
+      && Boolean(run.candidate.optionLabel || run.candidate.optionValue));
+    const requiredOptions = this.dedupeRuntimeStrings(optionRuns
+      .map((run) => String(run.candidate.optionLabel || run.candidate.optionValue || '').trim())
+      .filter(Boolean));
+    const optionBindings: RuntimeFieldOptionBinding[] = [];
+    for (const run of optionRuns) {
+      const optionLabel = String(run.candidate.optionLabel || run.candidate.optionValue || '').trim();
+      const optionValue = String(run.candidate.optionValue || run.candidate.optionLabel || '').trim();
+      if (!optionLabel && !optionValue) {
+        continue;
+      }
+      const diff = this.findChoiceOptionRequestDiff(run, optionBindings);
+      if (!diff) {
+        continue;
+      }
+      optionBindings.push({
+        label: optionLabel || optionValue,
+        value: optionValue || optionLabel,
+        requestPath: diff.path,
+        requestScope: diff.scope,
+        requestValue: String(diff.selectedValue ?? '').trim(),
+        selectedValue: String(diff.selectedValue ?? '').trim(),
+        unselectedValue: diff.unselectedValue === undefined || diff.unselectedValue === null
+          ? null
+          : String(diff.unselectedValue).trim(),
+        verified: true,
+        evidence: ['option_binding', 'request_binding'],
+      });
+    }
+    const mappedLabels = new Set(optionBindings.map((binding) =>
+      String(binding.label || binding.value || '').trim()));
+    const complete = requiredOptions.length > 0
+      && requiredOptions.every((option) => mappedLabels.has(option));
+    return {
+      complete,
+      submitSuccess: optionRuns.some((run) => run.probeExecution.execution.submitResult.success === true),
+      businessVerified: optionRuns.some((run) => run.probeExecution.execution.submitResult.success === true),
+      runCount: optionRuns.length,
+      requiredOptionCount: requiredOptions.length,
+      optionBindings,
+    };
+  }
+
+  private findChoiceOptionRequestDiff(
+    run: BootstrapRuntimeFieldProbeQueueExecutionRun,
+    existingBindings: RuntimeFieldOptionBinding[],
+  ) {
+    const targets = this.buildProbeSubmitRequestEvidenceTargets(run.probeExecution)
+      .filter((target) => /captureEvents\.\d+\.fields$/.test(target.scope));
+    if (targets.length === 0) {
+      return null;
+    }
+    const optionValue = String(run.candidate.optionValue || run.candidate.optionLabel || '').trim();
+    const requestedValue = this.normalizeProbeComparableValue(optionValue || run.evidence.probeRequestedValue);
+    const flattened = targets.flatMap((target) =>
+      this.flattenProbeRequestValues(target.value)
+        .map((entry) => ({
+          evidencePath: entry.path ? `${target.scope}.${entry.path}` : target.scope,
+          path: entry.path,
+          scope: this.resolveChoiceProbeRequestScope(target.scope),
+          value: entry.value,
+        })))
+      .filter((entry) => String(entry.path || '').trim());
+    const usedPaths = new Set(existingBindings
+      .map((binding) => [
+        String((binding as any).requestScope || 'body').trim() || 'body',
+        String(binding.requestPath || '').trim(),
+      ].join(':'))
+      .filter((value) => !value.endsWith(':')));
+    const positive = flattened
+      .filter((entry) => !usedPaths.has([entry.scope, entry.path].join(':')))
+      .filter((entry) => this.isLikelySelectedChoiceRequestValue(entry.value))
+      .filter((entry) => !this.pathLooksUnrelatedToChoiceProbe(entry.evidencePath))
+      .sort((left, right) => this.scoreChoiceDiffPath(right.evidencePath, requestedValue) - this.scoreChoiceDiffPath(left.evidencePath, requestedValue))[0];
+    if (!positive) {
+      return null;
+    }
+    const siblingValues = flattened.filter((entry) =>
+      this.choiceDiffPathsLookRelated(entry.evidencePath, positive.evidencePath)
+      && entry.evidencePath !== positive.evidencePath);
+    const unselected = siblingValues.find((entry) => this.isLikelyUnselectedChoiceRequestValue(entry.value));
+    return {
+      path: positive.path,
+      scope: positive.scope,
+      selectedValue: positive.value,
+      unselectedValue: unselected?.value ?? null,
+    };
+  }
+
+  private dedupeRuntimeStrings(values: unknown[]) {
+    return Array.from(new Set(values.map((value) => String(value || '').trim()).filter(Boolean)));
+  }
+
+  private resolveChoiceProbeRequestScope(scope: string): 'body' | 'query' | 'headers' {
+    const normalized = String(scope || '').trim();
+    if (normalized === 'query' || /\.query$/.test(normalized)) {
+      return 'query';
+    }
+    if (normalized === 'headers' || /\.headers$/.test(normalized)) {
+      return 'headers';
+    }
+    return 'body';
+  }
+
+  private flattenProbeRequestValues(value: unknown, prefix = '', depth = 0): Array<{ path: string; value: unknown }> {
+    if (depth > 12) {
+      return [];
+    }
+    const current = typeof value === 'string'
+      ? this.tryParseProbeJson(value) ?? value
+      : value;
+    if (!current || typeof current !== 'object') {
+      return prefix ? [{ path: prefix, value: current }] : [];
+    }
+    if (Array.isArray(current)) {
+      return current.flatMap((item, index) =>
+        this.flattenProbeRequestValues(item, prefix ? `${prefix}.${index}` : String(index), depth + 1));
+    }
+    return Object.entries(current).flatMap(([key, child]) =>
+      this.flattenProbeRequestValues(child, prefix ? `${prefix}.${key}` : key, depth + 1));
+  }
+
+  private isLikelySelectedChoiceRequestValue(value: unknown) {
+    const normalized = String(value ?? '').trim().toLowerCase();
+    return normalized === '1'
+      || normalized === 'true'
+      || normalized === 'yes'
+      || normalized === 'on'
+      || normalized === '是'
+      || normalized === 'checked'
+      || normalized === 'selected';
+  }
+
+  private isLikelyUnselectedChoiceRequestValue(value: unknown) {
+    const normalized = String(value ?? '').trim().toLowerCase();
+    return normalized === '0'
+      || normalized === 'false'
+      || normalized === 'no'
+      || normalized === 'off'
+      || normalized === '否'
+      || normalized === ''
+      || normalized === 'unchecked'
+      || normalized === 'unselected';
+  }
+
+  private pathLooksUnrelatedToChoiceProbe(path: string) {
+    const normalized = String(path || '').toLowerCase();
+    return /\.(filename|fileurl|mimetype|createdate|content|title|subject|token|csrf|id|date|time)$/.test(normalized)
+      || /attachments\.\d+\./i.test(normalized);
+  }
+
+  private choiceDiffPathsLookRelated(left: string, right: string) {
+    const leftParent = left.split('.').slice(0, -1).join('.');
+    const rightParent = right.split('.').slice(0, -1).join('.');
+    return Boolean(leftParent && rightParent && leftParent === rightParent);
+  }
+
+  private scoreChoiceDiffPath(path: string, requestedValue: string) {
+    let score = 0;
+    if (/\.fields\./.test(path)) score += 8;
+    if (/\.form[^.]*\./i.test(path)) score += 8;
+    if (/\.field\d+$/i.test(path)) score += 6;
+    if (requestedValue && path.includes(requestedValue)) score += 3;
+    return score;
+  }
+
+  private findFieldValueEvidenceInProbeSubmitRequest(
+    queueItem: FieldProbeQueueItem,
+    matchingOutcome: unknown,
+    probeExecution: BootstrapRuntimeProbeExecutionResult,
+  ) {
+    const targets = this.buildProbeSubmitRequestEvidenceTargets(probeExecution);
+    const requestedValue = this.resolveProbeRequestedValue(queueItem, matchingOutcome, probeExecution);
+    if (targets.length === 0 || this.isEmptyProbeComparableValue(requestedValue)) {
+      return {
+        observed: targets.length > 0,
+        verified: false,
+        path: null,
+        value: null,
+      };
+    }
+
+    const expectedPaths = this.collectProbeRequestEvidencePaths(queueItem, matchingOutcome);
+    for (const target of targets) {
+      for (const path of expectedPaths) {
+        const actual = this.readProbePath(target.value, path);
+        if (this.probeValuesMatch(actual, requestedValue)) {
+          return {
+            observed: true,
+            verified: true,
+            path: path ? `${target.scope}.${path}` : target.scope,
+            value: actual,
+          };
+        }
+      }
+    }
+
+    for (const target of targets) {
+      const found = this.findProbeValuePath(target.value, requestedValue);
+      if (found) {
+        return {
+          observed: true,
+          verified: true,
+          path: `${target.scope}.${found.path}`,
+          value: found.value,
+        };
+      }
+    }
+
+    return {
+      observed: true,
+      verified: false,
+      path: null,
+      value: null,
+    };
+  }
+
+  private findFieldValueEvidenceInProbeStatusReadback(
+    queueItem: FieldProbeQueueItem,
+    matchingOutcome: unknown,
+    probeExecution: BootstrapRuntimeProbeExecutionResult,
+  ) {
+    const requestedValue = this.resolveProbeRequestedValue(queueItem, matchingOutcome, probeExecution);
+    if (!probeExecution.queryResult || this.isEmptyProbeComparableValue(requestedValue)) {
+      return {
+        verified: false,
+        path: null,
+        value: null,
+      };
+    }
+    const statusResult = this.asRecord(probeExecution.queryResult.statusResult);
+    const packet = this.asRecord(probeExecution.queryResult.packet);
+    const packetOutput = this.asRecord(packet.output);
+    const statusDetail = this.asRecord(statusResult.statusDetail);
+    const candidates = [
+      { scope: 'statusResult', value: statusResult },
+      { scope: 'statusDetail', value: statusDetail },
+      { scope: 'packetOutput', value: packetOutput },
+    ].filter((item) => !this.isEmptyRequestEvidenceValue(item.value));
+    for (const candidate of candidates) {
+      const found = this.findProbeValuePath(candidate.value, requestedValue);
+      if (found) {
+        return {
+          verified: true,
+          path: `${candidate.scope}.${found.path}`,
+          value: found.value,
+        };
+      }
+    }
+    return {
+      verified: false,
+      path: null,
+      value: null,
+    };
+  }
+
+  private buildProbeSubmitRequestEvidenceTargets(probeExecution: BootstrapRuntimeProbeExecutionResult) {
+    const metadata = this.asRecord(probeExecution.execution.submitResult?.metadata);
+    const request = this.asRecord(metadata.request);
+    const targets: Array<{ scope: string; value: unknown }> = [];
+    const pushTarget = (scope: string, value: unknown) => {
+      const normalizedScope = String(scope || '').trim();
+      if (!normalizedScope || this.isEmptyRequestEvidenceValue(value)) {
+        return;
+      }
+      targets.push({ scope: normalizedScope, value });
+    };
+
+    pushTarget('body', this.restoreMaskedBodyShape(request.body));
+    pushTarget('query', request.query);
+    pushTarget('headers', request.headers);
+
+    const preflight = this.asRecord(metadata.preflight);
+    const extractedValues = this.asRecord(preflight.extractedValues);
+    this.appendCapturedProbeSubmitRequestTargets(targets, extractedValues.submitCaptureEvents, 'captureEvents');
+    this.appendCapturedProbeSubmitRequestTargets(targets, extractedValues.submitCaptureCandidates, 'captureCandidates');
+    this.appendCapturedProbeSubmitRequestTargets(targets, this.asRecord(metadata.extractedValues).submitCaptureEvents, 'metadataCaptureEvents');
+    this.appendCapturedProbeSubmitRequestTargets(targets, this.asRecord(metadata.extractedValues).submitCaptureCandidates, 'metadataCaptureCandidates');
+    return targets;
+  }
+
+  private appendCapturedProbeSubmitRequestTargets(
+    targets: Array<{ scope: string; value: unknown }>,
+    value: unknown,
+    prefix: string,
+  ) {
+    if (!Array.isArray(value)) {
+      return;
+    }
+    value.forEach((item, index) => {
+      const event = this.asRecord(item);
+      if (Object.keys(event).length === 0) {
+        return;
+      }
+      const baseScope = `${prefix}.${index}`;
+      const fields = this.restoreMaskedBodyShape(event.fields);
+      if (!this.isEmptyRequestEvidenceValue(fields)) {
+        targets.push({ scope: `${baseScope}.fields`, value: fields });
+      }
+      const parsedRawBody = this.parseSubmitRequestRawBody(event.rawBody, event.bodyMode);
+      if (!this.isEmptyRequestEvidenceValue(parsedRawBody)) {
+        targets.push({ scope: `${baseScope}.rawBody`, value: parsedRawBody });
+      }
+      const query = this.extractSubmitRequestQuery(event);
+      if (!this.isEmptyRequestEvidenceValue(query)) {
+        targets.push({ scope: `${baseScope}.query`, value: query });
+      }
+      if (!this.isEmptyRequestEvidenceValue(event.headers)) {
+        targets.push({ scope: `${baseScope}.headers`, value: event.headers });
+      }
+    });
+  }
+
+  private collectProbeRequestEvidencePaths(queueItem: FieldProbeQueueItem, matchingOutcome: unknown) {
+    const outcome = this.asRecord(matchingOutcome);
+    return Array.from(new Set([
+      String(queueItem.candidateHints.requestFieldName || '').trim(),
+      String(outcome.requestFieldName || '').trim(),
+      String(outcome.actualFieldName || '').trim(),
+      String(outcome.fieldName || '').trim(),
+      queueItem.fieldKey,
+      String(queueItem.label || '').trim(),
+    ].filter(Boolean)));
+  }
+
+  private resolveProbeRequestedValue(
+    queueItem: FieldProbeQueueItem,
+    matchingOutcome: unknown,
+    probeExecution: BootstrapRuntimeProbeExecutionResult,
+  ) {
+    const outcome = this.asRecord(matchingOutcome);
+    if (!this.isEmptyProbeComparableValue(outcome.requestedValue)) {
+      return outcome.requestedValue;
+    }
+    const metadata = this.asRecord(probeExecution.execution.submitResult?.metadata);
+    const preflight = this.asRecord(metadata.preflight);
+    const extractedValues = this.asRecord(preflight.extractedValues);
+    const fieldProbeAttempts = Array.isArray(extractedValues.fieldProbeAttempts)
+      ? extractedValues.fieldProbeAttempts
+      : [];
+    const matchingAttempt = fieldProbeAttempts
+      .map((item) => this.asRecord(item))
+      .reverse()
+      .find((item) =>
+        this.fieldMatchesQueueItem(String(item.fieldKey || '').trim(), queueItem)
+        || (item.label ? this.fieldMatchesQueueItem(String(item.label || '').trim(), queueItem) : false));
+    return matchingAttempt && !this.isEmptyProbeComparableValue(matchingAttempt.requestedValue)
+      ? matchingAttempt.requestedValue
+      : undefined;
+  }
+
+  private isDifferentialProbeValue(value: unknown, fieldKey: string) {
+    const normalized = this.normalizeProbeComparableValue(value);
+    if (!normalized) {
+      return false;
+    }
+    return normalized.includes(`__probe__${String(fieldKey || '').trim()}__`);
+  }
+
+  private parseSubmitRequestRawBody(rawBody: unknown, bodyMode: unknown) {
+    if (rawBody === undefined || rawBody === null) {
+      return null;
+    }
+    if (rawBody && typeof rawBody === 'object') {
+      return rawBody;
+    }
+    const text = String(rawBody || '').trim();
+    if (!text) {
+      return null;
+    }
+    const parsedJson = this.tryParseProbeJson(text);
+    if (parsedJson) {
+      return parsedJson;
+    }
+    const mode = String(bodyMode || '').trim().toLowerCase();
+    if (mode === 'form' || text.includes('=')) {
+      const params = new URLSearchParams(text);
+      const result: Record<string, unknown> = {};
+      for (const [key, value] of params.entries()) {
+        const parsedValue = this.tryParseProbeJson(value) ?? value;
+        if (result[key] === undefined) {
+          result[key] = parsedValue;
+        } else if (Array.isArray(result[key])) {
+          (result[key] as unknown[]).push(parsedValue);
+        } else {
+          result[key] = [result[key], parsedValue];
+        }
+      }
+      return Object.keys(result).length > 0 ? result : null;
+    }
+    return text;
+  }
+
+  private extractSubmitRequestQuery(event: Record<string, any>) {
+    const explicit = event.query;
+    if (!this.isEmptyRequestEvidenceValue(explicit)) {
+      return explicit;
+    }
+    const url = String(event.action || event.url || '').trim();
+    if (!url) {
+      return null;
+    }
+    try {
+      const parsed = new URL(url);
+      const result: Record<string, unknown> = {};
+      parsed.searchParams.forEach((value, key) => {
+        if (result[key] === undefined) {
+          result[key] = value;
+        } else if (Array.isArray(result[key])) {
+          (result[key] as unknown[]).push(value);
+        } else {
+          result[key] = [result[key], value];
+        }
+      });
+      return Object.keys(result).length > 0 ? result : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private restoreMaskedBodyShape(value: unknown) {
+    if (typeof value === 'string') {
+      const parsed = this.tryParseProbeJson(value);
+      return parsed ?? value;
+    }
+    return value;
+  }
+
+  private readProbePath(value: unknown, path: string) {
+    const normalizedPath = String(path || '').trim();
+    if (!normalizedPath) {
+      return value;
+    }
+    const segments = normalizedPath.split('.').filter(Boolean);
+    let current: any = value;
+    for (const segment of segments) {
+      if (typeof current === 'string') {
+        const parsed = this.tryParseProbeJson(current);
+        if (parsed === null) {
+          return undefined;
+        }
+        current = parsed;
+      }
+      if (current === null || current === undefined || typeof current !== 'object') {
+        return undefined;
+      }
+      current = Array.isArray(current) && /^\d+$/.test(segment)
+        ? current[Number(segment)]
+        : current[segment];
+    }
+    return current;
+  }
+
+  private findProbeValuePath(
+    value: unknown,
+    expected: unknown,
+    prefix = '',
+    depth = 0,
+  ): { path: string; value: unknown } | null {
+    if (this.isEmptyProbeComparableValue(expected) || depth > 12) {
+      return null;
+    }
+    const current = typeof value === 'string'
+      ? this.tryParseProbeJson(value) ?? value
+      : value;
+    if (!current || typeof current !== 'object') {
+      return this.probeValuesMatch(current, expected)
+        ? { path: prefix || '$', value: current }
+        : null;
+    }
+    if (Array.isArray(current)) {
+      for (let index = 0; index < current.length; index += 1) {
+        const result = this.findProbeValuePath(
+          current[index],
+          expected,
+          prefix ? `${prefix}.${index}` : String(index),
+          depth + 1,
+        );
+        if (result) {
+          return result;
+        }
+      }
+      return this.probeValuesMatch(current, expected)
+        ? { path: prefix || '$', value: current }
+        : null;
+    }
+    for (const [key, child] of Object.entries(current)) {
+      const result = this.findProbeValuePath(
+        child,
+        expected,
+        prefix ? `${prefix}.${key}` : key,
+        depth + 1,
+      );
+      if (result) {
+        return result;
+      }
+    }
+    return typeof value === 'string' && this.probeValuesMatch(value, expected)
+      ? { path: prefix || '$', value }
+      : null;
+  }
+
+  private probeValuesMatch(actual: unknown, expected: unknown) {
+    if (this.isEmptyProbeComparableValue(actual) || this.isEmptyProbeComparableValue(expected)) {
+      return false;
+    }
+    const expectedValues = Array.isArray(expected) ? expected : [expected];
+    const actualText = this.normalizeProbeComparableValue(actual);
+    const actualCompact = this.compactProbeComparableValue(actualText);
+    return expectedValues.some((item) => {
+      const expectedText = this.normalizeProbeComparableValue(item);
+      if (!expectedText) {
+        return false;
+      }
+      const expectedCompact = this.compactProbeComparableValue(expectedText);
+      return actualText === expectedText
+        || (actualCompact && expectedCompact && actualCompact === expectedCompact)
+        || (
+          actualCompact.length >= Math.max(expectedCompact.length, 4)
+          && expectedCompact.length >= 4
+          && actualCompact.includes(expectedCompact)
+        );
+    });
+  }
+
+  private normalizeProbeComparableValue(value: unknown) {
+    if (Array.isArray(value)) {
+      return value.map((item) => this.normalizeProbeComparableValue(item)).filter(Boolean).join('、');
+    }
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      const preferred = record.filename ?? record.name ?? record.label ?? record.value ?? record.text;
+      if (preferred !== undefined && preferred !== null) {
+        return this.normalizeProbeComparableValue(preferred);
+      }
+      try {
+        return JSON.stringify(value);
+      } catch {
+        return String(value);
+      }
+    }
+    return String(value ?? '').replace(/\s+/g, ' ').trim();
+  }
+
+  private compactProbeComparableValue(value: unknown) {
+    return this.normalizeProbeComparableValue(value)
+      .replace(/\s+/g, '')
+      .toLowerCase();
+  }
+
+  private isEmptyProbeComparableValue(value: unknown) {
+    if (value === undefined || value === null) {
+      return true;
+    }
+    if (Array.isArray(value)) {
+      return value.length === 0 || value.every((item) => this.isEmptyProbeComparableValue(item));
+    }
+    if (typeof value === 'object') {
+      return Object.keys(value as Record<string, unknown>).length === 0;
+    }
+    return String(value).trim() === '';
+  }
+
+  private tryParseProbeJson(value: string) {
+    const normalized = String(value || '').trim();
+    if (!normalized || !((normalized.startsWith('{') && normalized.endsWith('}')) || (normalized.startsWith('[') && normalized.endsWith(']')))) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(normalized);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private isEmptyRequestEvidenceValue(value: unknown) {
+    if (value === undefined || value === null) {
+      return true;
+    }
+    if (typeof value === 'string') {
+      return value.trim() === '';
+    }
+    if (Array.isArray(value)) {
+      return value.length === 0;
+    }
+    if (typeof value === 'object') {
+      return Object.keys(value as Record<string, unknown>).length === 0;
+    }
+    return false;
   }
 
   private fieldMatchesQueueItem(identity: string, queueItem: FieldProbeQueueItem) {
     return runtimeFieldIdentitiesMatch(identity, queueItem.fieldKey)
       || (queueItem.label ? runtimeFieldIdentitiesMatch(identity, queueItem.label) : false);
+  }
+
+  private extractChoiceGroupDiagnostics(
+    probeExecution: BootstrapRuntimeProbeExecutionResult | null | undefined,
+  ) {
+    const extractedValues = extractPreflightValuesFromExecutionPayload(probeExecution?.execution?.submitResult)
+      || extractPreflightValuesFromExecutionPayload(probeExecution?.execution?.packet)
+      || {};
+    const artifacts = this.asRecord(extractedValues.artifacts);
+    const diagnostics = artifacts.lastChoiceGroupDiagnostics;
+    return Array.isArray(diagnostics) ? diagnostics : [];
+  }
+
+  private extractFieldOutcomeContract(
+    probeExecution: BootstrapRuntimeProbeExecutionResult | null | undefined,
+    queueItem: FieldProbeQueueItem,
+    kind: 'write' | 'readback',
+  ) {
+    const extractedValues = extractPreflightValuesFromExecutionPayload(probeExecution?.execution?.submitResult)
+      || extractPreflightValuesFromExecutionPayload(probeExecution?.execution?.packet)
+      || {};
+    const fieldOutcomes = this.asRecord(extractedValues.fieldOutcomes);
+    const matchingOutcome = Object.entries(fieldOutcomes)
+      .find(([identity]) => this.fieldMatchesQueueItem(identity, queueItem))?.[1];
+    if (!matchingOutcome || typeof matchingOutcome !== 'object' || Array.isArray(matchingOutcome)) {
+      return null;
+    }
+    const outcome = matchingOutcome as Record<string, any>;
+    return kind === 'write'
+      ? this.asRecord(outcome.writeContract)
+      : this.asRecord(outcome.readbackContract);
   }
 
   private mergeDefinitionIntoUiHints(uiHints: Record<string, any>, definition: Record<string, any>) {
@@ -1261,6 +2391,7 @@ export class BootstrapRuntimeFieldProbeExecutorService {
       candidateHints: {
         selector: null,
         requestFieldName: null,
+        elementRef: null,
         controlFamily: String(fieldProbe.controlFamily || '').trim() || null,
         declaredControlType: String(fieldProbe.declaredControlType || '').trim() || null,
         exhaustedProtocols: [],

@@ -60,6 +60,10 @@ function asStringArray(value: unknown) {
     .filter(Boolean);
 }
 
+function hasExternalRecordIdentity(values: unknown[]) {
+  return values.some((value) => Boolean(normalizeExternalSubmissionIdShared(value)));
+}
+
 export function resolveSubmissionQueryId(submitResult: unknown): string | undefined {
   const result = asRecord(submitResult);
   if (!result) {
@@ -108,9 +112,6 @@ export function inferSubmissionCompletionKind(
   if (explicitKind === 'draft') {
     return 'draft';
   }
-  if (explicitKind === 'submitted') {
-    return 'submitted';
-  }
 
   const draftSignals = [
     stringifySafely(response?.data),
@@ -128,7 +129,48 @@ export function inferSubmissionCompletionKind(
     return 'draft';
   }
 
+  if (explicitKind === 'submitted') {
+    return 'submitted';
+  }
+
   return null;
+}
+
+export function hasConfirmedSubmitNetworkBusinessTruth(submitResult: unknown) {
+  const result = asRecord(submitResult);
+  if (!result) {
+    return false;
+  }
+
+  const succeeded = result.success === true || result.success === 'true' || result.success === 1;
+  if (!succeeded) {
+    return false;
+  }
+
+  const metadata = asRecord(result.metadata) || {};
+  const businessTruth = asRecord(metadata.businessTruth) || {};
+  const truthStatus = String(businessTruth.status || '').trim().toLowerCase();
+  const transportSuccess = businessTruth.transportSuccess;
+  const negativeSignals = asStringArray(businessTruth.negativeSignals);
+  if (truthStatus !== 'positive' || transportSuccess === false || negativeSignals.length > 0) {
+    return false;
+  }
+
+  return hasExplicitBusinessRecordSignalInStatusResult({
+    exists: metadata.exists,
+    found: metadata.found,
+    recordExists: metadata.recordExists,
+    businessRecordExists: metadata.businessRecordExists,
+    businessRecordId: metadata.businessRecordId,
+    submissionId: metadata.querySubmissionId || result.submissionId,
+    statusDetail: {
+      businessRecordIds: metadata.businessRecordIds,
+      packetOutput: {
+        businessRecordId: metadata.businessRecordId,
+        businessRecordIds: metadata.businessRecordIds,
+      },
+    },
+  });
 }
 
 export function normalizeSubmissionStatus(
@@ -272,7 +314,7 @@ export function hasExplicitBusinessRecordSignalInStatusResult(
   ]
     .map((value) => (value === null || value === undefined ? '' : String(value).trim()))
     .filter(Boolean);
-  if (explicitValues.length > 0) {
+  if (hasExternalRecordIdentity(explicitValues)) {
     return true;
   }
 
@@ -305,10 +347,22 @@ export function hasConfirmedStatusQueryBusinessTruth(
     | null
     | undefined,
 ) {
+  const explicitRecordIds = [
+    execution?.statusResult?.businessRecordId,
+    execution?.statusResult?.submissionId,
+    ...(asStringArray((execution?.statusResult as any)?.businessRecordIds)),
+    execution?.statusResult?.statusDetail?.businessRecordId,
+    execution?.statusResult?.statusDetail?.submissionId,
+    ...(asStringArray(execution?.statusResult?.statusDetail?.businessRecordIds)),
+    execution?.packet?.output?.businessRecordId,
+    execution?.packet?.output?.submissionId,
+    ...(asStringArray(execution?.packet?.output?.businessRecordIds)),
+  ];
   return Boolean(
     execution?.packet?.success
     && execution.statusResult
     && execution.statusResult.status !== 'error'
+    && hasExternalRecordIdentity(explicitRecordIds)
     && hasExplicitBusinessRecordSignalInStatusResult({
       ...execution.statusResult,
       statusDetail: {

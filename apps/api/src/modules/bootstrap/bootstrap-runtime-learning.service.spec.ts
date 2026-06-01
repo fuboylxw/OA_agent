@@ -181,6 +181,14 @@ describe('BootstrapRuntimeLearningService', () => {
                     requestedValue: '用印附件.pdf',
                     readbackValue: '用印附件.pdf',
                     readbackVerified: true,
+                    writeContract: {
+                      interactionDiagnostics: {
+                        kind: 'upload',
+                        inputFiles: ['用印附件.pdf'],
+                        requestFieldName: 'attachmentFile',
+                        postSetInputFiles: true,
+                      },
+                    },
                   },
                 },
                 filledFields: {
@@ -356,7 +364,27 @@ describe('BootstrapRuntimeLearningService', () => {
             fieldKey: 'seal_attachment',
             requestFieldName: 'attachmentFile',
           }),
+          interactionDigest: expect.objectContaining({
+            kind: 'upload',
+            inputFiles: ['用印附件.pdf'],
+            requestFieldName: 'attachmentFile',
+            postSetInputFiles: true,
+          }),
         }),
+      }),
+    ]));
+    expect(runtimePatchCall.data.content.runtimePatches).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        patchType: 'system_submit_probe',
+        interactionDigests: expect.arrayContaining([
+          expect.objectContaining({
+            fieldKey: 'seal_attachment',
+            digest: expect.objectContaining({
+              kind: 'upload',
+              inputFiles: ['用印附件.pdf'],
+            }),
+          }),
+        ]),
       }),
     ]));
 
@@ -372,6 +400,10 @@ describe('BootstrapRuntimeLearningService', () => {
         expect.objectContaining({
           fieldKey: 'seal_attachment',
           contractStatus: 'runtime_verified',
+          interactionDigest: expect.objectContaining({
+            kind: 'upload',
+            inputFiles: ['用印附件.pdf'],
+          }),
         }),
       ]),
       verificationState: expect.objectContaining({

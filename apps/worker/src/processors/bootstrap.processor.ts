@@ -32,7 +32,6 @@ import {
   runtimeFieldIdentitiesMatch,
   shouldExposePageFieldToApplicant,
   toExecutionModesFromRuntimeManifest,
-  withDirectLinkRuntimeCompletionKind,
   type PageActionDefinition,
   type PageFieldBinding,
   type PageFlowDefinition,
@@ -72,6 +71,7 @@ type ValidationFailureType =
   | 'missing_submit'
   | 'no_base_url'
   | 'truth_missing'
+  | 'field_verification_incomplete'
   | 'probe_timeout'
   | 'locator_missing'
   | 'unknown';
@@ -116,6 +116,8 @@ interface ProcessValidationResult {
   query?: any;
   cancel?: any;
   runtimeFieldContracts?: any[];
+  fieldContracts?: any[];
+  flowBlueprint?: Record<string, any> | null;
   declaredFieldCoverage?: any[];
   businessRecordEvidence?: any;
   fieldProbeResults?: any[];
@@ -171,6 +173,7 @@ const REPAIRABLE_FAILURE_TYPES = new Set<ValidationFailureType>([
   'mapping_error',
   'missing_submit',
   'purpose_mismatch',
+  'field_verification_incomplete',
   'locator_missing',
   'probe_timeout',
 ]);
@@ -337,6 +340,8 @@ export class BootstrapProcessor {
         decision: BootstrapValidationDecision;
         runtimeContract: BootstrapRuntimeContract;
         publishableFlowCodes: string[];
+        runtimeReachableFlowCodes: string[];
+        contractIncompleteFlowCodes: string[];
         blockedFlowCodes: string[];
       } | null = null;
       if (!bootstrapValidationSkipped && this.bootstrapOrchestrator) {
@@ -358,11 +363,24 @@ export class BootstrapProcessor {
       const publishableFlowCodes = prePublishRound
         ? [...new Set(prePublishRound.publishableFlowCodes)]
         : validationSummary.passedProcesses.map((process) => process.processCode);
+      const runtimeReachableFlowCodes = prePublishRound
+        ? [...new Set(prePublishRound.runtimeReachableFlowCodes)]
+        : publishableFlowCodes;
+      const runtimePassedFlowCodes = prePublishRound?.decision?.criticReports?.length
+        ? [
+            ...new Set(
+              prePublishRound.decision.criticReports
+                .filter((report) => report.publishable === true)
+                .map((report) => String(report.processCode || '').trim())
+                .filter(Boolean),
+            ),
+          ]
+        : publishableFlowCodes;
       if (prePublishRound) {
         validationSummary = this.applyRuntimeDecisionToValidationSummary(
           workingProcesses,
           validationSummary,
-          prePublishRound.publishableFlowCodes,
+          runtimePassedFlowCodes,
           prePublishRound.blockedFlowCodes,
           prePublishRound.runtimeEvidence,
         );
@@ -371,7 +389,10 @@ export class BootstrapProcessor {
         ? [...new Set([
             ...prePublishRound.blockedFlowCodes,
             ...validationSummary.validationResults
-              .filter((result) => result.overall !== 'passed')
+              .filter((result) =>
+                result.overall !== 'passed'
+                && !runtimeReachableFlowCodes.includes(result.processCode),
+              )
               .map((result) => result.processCode),
           ])]
         : validationSummary.validationResults
@@ -402,7 +423,13 @@ export class BootstrapProcessor {
       const gatedPassedProcesses = gatedPublishableFlowCodes
         ? workingProcesses.filter((process) => gatedPublishableFlowCodes.has(process.processCode))
         : validationSummary.passedProcesses;
-      const combinedFailedProcessCodes = blockedFlowCodes;
+      const combinedFailedProcessCodes = validationSummary.validationResults
+        .filter((result) =>
+          result.overall === 'failed'
+          || (result.overall !== 'passed' && !runtimeReachableFlowCodes.includes(result.processCode)),
+        )
+        .map((result) => String(result.processCode || '').trim())
+        .filter(Boolean);
 
       if (finalStatus === 'VALIDATION_FAILED') {
         const authPendingConnectorId = await this.provisionAuthPendingConnectorIfNeeded({
@@ -438,6 +465,10 @@ export class BootstrapProcessor {
               reason: failureReason,
               failedProcessCodes: combinedFailedProcessCodes,
               publishedCount: 0,
+              publishableFlowCodes: [],
+              runtimeReachableFlowCodes,
+              contractIncompleteFlowCodes: prePublishRound?.contractIncompleteFlowCodes || [],
+              blockedFlowCodes: combinedFailedProcessCodes,
             }).catch(() => undefined);
           }
           return { success: false, reason: 'auth_pending' };
@@ -466,6 +497,10 @@ export class BootstrapProcessor {
             reason: failureReason,
             failedProcessCodes: combinedFailedProcessCodes,
             publishedCount: 0,
+            publishableFlowCodes: [],
+            runtimeReachableFlowCodes,
+            contractIncompleteFlowCodes: prePublishRound?.contractIncompleteFlowCodes || [],
+            blockedFlowCodes: combinedFailedProcessCodes,
           }).catch(() => undefined);
         }
         return { success: false, reason: 'validation_failed' };
@@ -492,6 +527,10 @@ export class BootstrapProcessor {
             : 'Bootstrap runtime pipeline partially published validated flows and left failed flows blocked.',
           failedProcessCodes: combinedFailedProcessCodes,
           publishedCount: gatedPassedProcesses.length,
+          publishableFlowCodes,
+          runtimeReachableFlowCodes,
+          contractIncompleteFlowCodes: prePublishRound?.contractIncompleteFlowCodes || [],
+          blockedFlowCodes,
         }).catch(() => undefined);
       }
 
@@ -785,6 +824,12 @@ ${JSON.stringify(forms, null, 2)}
           query: probe.queryResult?.statusResult,
           runtimeFieldContracts: Array.isArray(probe.runtimeFieldContracts)
             ? probe.runtimeFieldContracts
+            : undefined,
+          fieldContracts: Array.isArray(probe.fieldContracts)
+            ? probe.fieldContracts
+            : undefined,
+          flowBlueprint: probe.flowBlueprint && typeof probe.flowBlueprint === 'object'
+            ? probe.flowBlueprint
             : undefined,
           declaredFieldCoverage: Array.isArray(probe.declaredFieldCoverage)
             ? probe.declaredFieldCoverage
@@ -1114,16 +1159,31 @@ ${JSON.stringify(forms, null, 2)}
         .map((result: any) => [String(result?.fieldKey || '').trim(), result] as const)
         .filter(([fieldKey]) => Boolean(fieldKey)),
     );
+    const fieldContractByFieldKey = new Map(
+      (Array.isArray(input.probe?.fieldContracts) ? input.probe.fieldContracts : [])
+        .map((contract: any) => [String(contract?.fieldKey || '').trim(), contract] as const)
+        .filter(([fieldKey]) => Boolean(fieldKey)),
+    );
     const fieldKeys = new Set([
       ...coverageByFieldKey.keys(),
       ...contractByFieldKey.keys(),
       ...fieldProbeByFieldKey.keys(),
     ]);
+    const allProbeAttempts = Array.isArray(input.probe?.probeAttempts)
+      ? input.probe.probeAttempts
+      : [];
 
     for (const fieldKey of fieldKeys) {
       const coverage = coverageByFieldKey.get(fieldKey);
       const contract = contractByFieldKey.get(fieldKey);
-      const fieldProbe = fieldProbeByFieldKey.get(fieldKey);
+      const fieldProbe = this.mergeRuntimeFieldProbeArtifactFieldProbe({
+        fieldProbe: fieldProbeByFieldKey.get(fieldKey),
+        fieldContract: fieldContractByFieldKey.get(fieldKey),
+        runtimeContract: contract,
+        coverage,
+        probeAttempts: allProbeAttempts,
+        fieldKey,
+      });
       const artifactStatus = this.resolveRuntimeFieldProbeArtifactStatus(fieldProbe, coverage, contract);
       await this.bootstrapArtifactService.createArtifact({
         bootstrapJobId: input.bootstrapJobId,
@@ -1141,17 +1201,156 @@ ${JSON.stringify(forms, null, 2)}
           fieldProbe: fieldProbe || null,
           coverage: coverage || null,
           contract: contract || null,
+          fieldContracts: Array.isArray(input.probe?.fieldContracts)
+            ? input.probe.fieldContracts
+            : [],
+          flowBlueprint: input.probe?.flowBlueprint && typeof input.probe.flowBlueprint === 'object'
+            ? input.probe.flowBlueprint
+            : null,
           runtimeOverall: input.probe?.overall || null,
           runtimeFailureType: input.probe?.failureType || null,
           runtimeReason: input.probe?.reason || null,
           fieldProbeSummary: input.probe?.fieldProbeSummary || null,
           probeSummary: input.probe?.probeSummary || null,
-          probeAttempts: Array.isArray(input.probe?.probeAttempts)
-            ? input.probe.probeAttempts
-            : [],
+          probeAttempts: this.filterFieldScopedProbeAttempts(allProbeAttempts, {
+            fieldKey,
+            label: String(fieldProbe?.label || coverage?.label || contract?.label || '').trim() || null,
+          }),
         },
       }).catch(() => undefined);
     }
+  }
+
+  private mergeRuntimeFieldProbeArtifactFieldProbe(input: {
+    fieldProbe: any;
+    fieldContract: any;
+    runtimeContract: any;
+    coverage: any;
+    probeAttempts: any[];
+    fieldKey: string;
+  }) {
+    const base = input.fieldProbe && typeof input.fieldProbe === 'object' ? { ...input.fieldProbe } : {
+      fieldKey: input.fieldKey,
+      label: input.coverage?.label || input.fieldContract?.label || null,
+    };
+    const fieldContract = input.fieldContract && typeof input.fieldContract === 'object'
+      ? input.fieldContract
+      : null;
+    const runtimeContract = input.runtimeContract && typeof input.runtimeContract === 'object'
+      ? input.runtimeContract
+      : null;
+    const scopedAttempts = this.filterFieldScopedProbeAttempts(input.probeAttempts, {
+      fieldKey: input.fieldKey,
+      label: String(base.label || input.coverage?.label || fieldContract?.label || runtimeContract?.label || '').trim() || null,
+    });
+    const latestFieldAttempt = [...scopedAttempts]
+      .reverse()
+      .find((attempt) => String(attempt?.phase || '').trim() === 'field_probe');
+    const latestDetails = latestFieldAttempt && typeof latestFieldAttempt.details === 'object' && latestFieldAttempt.details && !Array.isArray(latestFieldAttempt.details)
+      ? latestFieldAttempt.details as Record<string, any>
+      : {};
+
+    const runtimeVerificationStatus = String(
+      runtimeContract?.verificationStatus || runtimeContract?.truthLevel || '',
+    ).trim();
+    const runtimeEvidence = Array.isArray(runtimeContract?.evidence)
+      ? runtimeContract.evidence.map((item: unknown) => String(item || '').trim()).filter(Boolean)
+      : [];
+    const runtimeBusinessVerified = runtimeVerificationStatus === 'business_verified';
+    const runtimeReadbackVerified = runtimeContract?.readbackVerified === true
+      || runtimeBusinessVerified
+      || runtimeVerificationStatus === 'readback_verified'
+      || runtimeEvidence.includes('readback_verified');
+    const runtimeRequestVerified = runtimeVerificationStatus === 'request_verified';
+    const runtimeRequestBound = runtimeRequestVerified
+      || runtimeEvidence.includes('request_binding')
+      || Boolean(runtimeContract?.writeContract?.target?.requestFieldName)
+      || Boolean(runtimeContract?.requestFieldName);
+    const runtimeSystemResolved = runtimeVerificationStatus === 'system_resolved'
+      || runtimeEvidence.includes('system_derived');
+    const runtimeReadonlyResolved = runtimeEvidence.includes('readonly')
+      || String(runtimeContract?.controlFamily || '').trim() === 'readonly';
+
+    const businessVerified = runtimeBusinessVerified || fieldContract?.businessVerified === true || base.businessVerified === true;
+    const readbackVerified = runtimeReadbackVerified || fieldContract?.readbackVerified === true || base.readbackVerified === true;
+    const requestVerified = runtimeRequestVerified || fieldContract?.requestVerified === true || base.requestVerified === true;
+    const requestBound = runtimeRequestBound || fieldContract?.requestBound === true || base.requestBound === true;
+    const systemResolved = runtimeSystemResolved || fieldContract?.systemResolved === true || base.systemResolved === true;
+    const readonlyResolved = runtimeReadonlyResolved || fieldContract?.readonlyResolved === true || base.readonlyResolved === true;
+    const probeStatus = businessVerified || readbackVerified || systemResolved || readonlyResolved
+      ? 'verified'
+      : (fieldContract?.verificationStatus === 'blocked' || base.probeStatus === 'blocked')
+        ? 'blocked'
+        : 'needs_probe';
+
+    return {
+      ...base,
+      label: base.label || input.coverage?.label || fieldContract?.label || runtimeContract?.label || null,
+      probeStatus,
+      businessVerified,
+      readbackVerified,
+      requestVerified,
+      requestBound,
+      systemResolved,
+      readonlyResolved,
+      requestPath: fieldContract?.requestPath || base.requestPath || latestDetails.requestPath || null,
+      readbackPath: fieldContract?.readbackPath
+        || runtimeContract?.readbackPath
+        || runtimeContract?.readbackContract?.target?.readbackPath
+        || base.readbackPath
+        || latestDetails.readbackPath
+        || null,
+      blockingReason: probeStatus === 'verified'
+        ? null
+        : (base.blockingReason || fieldContract?.blockingReason || latestDetails.blockingReason || null),
+      runtimeAttemptCount: Array.isArray(scopedAttempts)
+        ? scopedAttempts.filter((attempt) => String(attempt?.phase || '').trim() === 'field_probe').length
+        : 0,
+      runtimeFailedAttemptCount: Array.isArray(scopedAttempts)
+        ? scopedAttempts.filter((attempt) => String(attempt?.phase || '').trim() === 'field_probe' && attempt?.success !== true).length
+        : 0,
+      runtimeLastAttempt: latestFieldAttempt || null,
+      runtimeFailureKinds: Array.from(new Set(
+        (Array.isArray(scopedAttempts) ? scopedAttempts : [])
+          .filter((attempt) => String(attempt?.phase || '').trim() === 'field_probe' && attempt?.success !== true)
+          .map((attempt) => String((attempt?.details as any)?.failureKind || attempt?.error || '').trim())
+          .filter(Boolean),
+      )),
+    };
+  }
+
+  private filterFieldScopedProbeAttempts(
+    probeAttempts: any[],
+    declared: {
+      fieldKey: string;
+      label?: string | null;
+    },
+  ) {
+    const attempts = Array.isArray(probeAttempts) ? probeAttempts : [];
+    return attempts.filter((attempt) => {
+      if (!attempt || typeof attempt !== 'object') {
+        return false;
+      }
+      if (String(attempt.phase || '').trim() !== 'field_probe') {
+        return true;
+      }
+      const details = typeof attempt.details === 'object' && attempt.details && !Array.isArray(attempt.details)
+        ? attempt.details as Record<string, any>
+        : {};
+      const attemptFieldKey = String(details.fieldKey || '').trim();
+      const attemptLabel = String(details.label || '').trim();
+      if (attemptFieldKey && attemptFieldKey === declared.fieldKey) {
+        return true;
+      }
+      if (
+        declared.label
+        && attemptLabel
+        && String(declared.label).trim() === attemptLabel
+      ) {
+        return true;
+      }
+      return false;
+    });
   }
 
   private resolveRuntimeFieldProbeArtifactStatus(
@@ -2202,6 +2401,10 @@ ${JSON.stringify(forms, null, 2)}
       result.endpointChecks?.map((check) => check.reason).filter(Boolean).join(' '),
     ].filter(Boolean).join(' ');
 
+    if (/字段未被真实覆盖|字段未真实覆盖|field verification incomplete|runtime_field_lacks_strong_verification|request_binding_without_readback/i.test(text)) {
+      return false;
+    }
+
     return /参数|字段|样例|模板|流程定义|提交接口|提交动作|网络提交定义|系统网址|接口地址|格式|JSON|未识别|无法识别|缺少|必填|required|missing submit|No submit endpoint|Parameter structure|Response structure|body|payload/i.test(text);
   }
 
@@ -2222,6 +2425,9 @@ ${JSON.stringify(forms, null, 2)}
     if (/^Response structure mismatch$/i.test(normalized)) {
       return '响应结构映射不正确';
     }
+    if (/字段未被真实覆盖|字段未真实覆盖|field verification incomplete|runtime_field_lacks_strong_verification|request_binding_without_readback/i.test(normalized)) {
+      return '系统已完成试跑，但仍有字段未完成真实写入验证';
+    }
     return normalized;
   }
 
@@ -2235,6 +2441,8 @@ ${JSON.stringify(forms, null, 2)}
       decision: BootstrapValidationDecision;
       runtimeContract: BootstrapRuntimeContract;
       publishableFlowCodes: string[];
+      runtimeReachableFlowCodes: string[];
+      contractIncompleteFlowCodes: string[];
       blockedFlowCodes: string[];
     },
   ) {
@@ -2261,6 +2469,8 @@ ${JSON.stringify(forms, null, 2)}
       finalStatus,
       details: validationSummary.validationResults as any,
       publishableFlowCodes: prePublishRound.publishableFlowCodes,
+      runtimeReachableFlowCodes: prePublishRound.runtimeReachableFlowCodes,
+      contractIncompleteFlowCodes: prePublishRound.contractIncompleteFlowCodes,
       blockedFlowCodes: prePublishRound.blockedFlowCodes,
     }], {
       oclLevel,
@@ -2501,6 +2711,7 @@ ${JSON.stringify(forms, null, 2)}
       case 'missing_submit':
       case 'no_base_url':
       case 'truth_missing':
+      case 'field_verification_incomplete':
       case 'probe_timeout':
       case 'locator_missing':
       case 'unknown':
@@ -3088,6 +3299,8 @@ ${JSON.stringify(forms, null, 2)}
         return 'No base URL';
       case 'truth_missing':
         return 'Business record evidence missing';
+      case 'field_verification_incomplete':
+        return 'Field verification incomplete';
       case 'probe_timeout':
         return 'Runtime probe timed out';
       case 'locator_missing':
@@ -4576,12 +4789,7 @@ ${JSON.stringify(forms, null, 2)}
           })
           : null;
 
-        const publishedPageFlowDefinition = isDirectLinkPageFlowDefinition(pageFlowDefinition)
-          ? withDirectLinkRuntimeCompletionKind({
-            definition: pageFlowDefinition as any,
-            completionKind: 'submitted',
-          })
-          : pageFlowDefinition;
+        const publishedPageFlowDefinition = pageFlowDefinition;
         const runtimeManifest = buildProcessRuntimeManifest({
           submitPaths: proc.endpoints.some((endpoint) => endpoint.category === 'submit' && endpoint.method.toUpperCase() !== 'RPA')
             ? [
@@ -5843,6 +6051,21 @@ ${JSON.stringify(forms, null, 2)}
       : {};
     const interactionProtocol = String(runtimeContract.interactionProtocol || '').trim();
     const readbackProtocol = String(runtimeContract.readbackProtocol || '').trim();
+    const interactionDigest = runtimeContract.writeContract
+      && typeof runtimeContract.writeContract === 'object'
+      && !Array.isArray(runtimeContract.writeContract)
+      && runtimeContract.writeContract.interactionDiagnostics
+      && typeof runtimeContract.writeContract.interactionDiagnostics === 'object'
+      && !Array.isArray(runtimeContract.writeContract.interactionDiagnostics)
+      ? runtimeContract.writeContract.interactionDiagnostics as Record<string, any>
+      : runtimeContract.readbackContract
+        && typeof runtimeContract.readbackContract === 'object'
+        && !Array.isArray(runtimeContract.readbackContract)
+        && runtimeContract.readbackContract.interactionDiagnostics
+        && typeof runtimeContract.readbackContract.interactionDiagnostics === 'object'
+        && !Array.isArray(runtimeContract.readbackContract.interactionDiagnostics)
+        ? runtimeContract.readbackContract.interactionDiagnostics as Record<string, any>
+        : null;
     const options = step.options && typeof step.options === 'object' && !Array.isArray(step.options)
       ? step.options as Record<string, any>
       : {};
@@ -5850,6 +6073,7 @@ ${JSON.stringify(forms, null, 2)}
       ...(((options.__runtime || {}) as Record<string, any>)),
       ...(interactionProtocol ? { interactionProtocol } : {}),
       ...(readbackProtocol ? { readbackProtocol } : {}),
+      ...(interactionDigest ? { interactionDigest } : {}),
     };
     if (!selector) {
       return Object.keys(runtimeOptions).length > 0

@@ -1976,7 +1976,7 @@ describe('BootstrapProcessor RPA publishing', () => {
     }));
   });
 
-  it('publishes direct-link bootstrap flows with url execution modes instead of rpa', async () => {
+  it('publishes direct-link bootstrap flows with url execution modes without forcing a completion kind', async () => {
     const { prisma, processTemplateCreate } = createTxMocks();
     const processor = new BootstrapProcessor(prisma as any);
 
@@ -2044,13 +2044,6 @@ describe('BootstrapProcessor RPA publishing', () => {
               submit: ['url'],
               queryStatus: [],
             },
-            definition: expect.objectContaining({
-              runtime: expect.objectContaining({
-                networkSubmit: expect.objectContaining({
-                  completionKind: 'submitted',
-                }),
-              }),
-            }),
           }),
           executionModes: {
             submit: ['url'],
@@ -2060,28 +2053,18 @@ describe('BootstrapProcessor RPA publishing', () => {
             status: 'passed',
             checkedMode: 'bootstrap_validation',
           }),
-          pageFlowDefinition: expect.objectContaining({
-            processCode: 'leave_request',
-            runtime: expect.objectContaining({
-              preflight: expect.objectContaining({
-                steps: expect.arrayContaining([
-                  expect.objectContaining({
-                    builtin: 'capture_form_submit',
-                    options: expect.objectContaining({
-                      completionKind: 'submitted',
-                    }),
-                  }),
-                ]),
-              }),
-              networkSubmit: expect.objectContaining({
-                url: '{{preflight.submitCapture.action}}',
-                completionKind: 'submitted',
-              }),
-            }),
-          }),
+          pageFlowDefinition: expect.objectContaining({ processCode: 'leave_request' }),
         }),
       }),
     }));
+
+    const uiHints = processTemplateCreate.mock.calls[0][0].data.uiHints;
+    expect(uiHints.runtimeManifest.definition.runtime.networkSubmit.completionKind).toBeUndefined();
+    expect(uiHints.pageFlowDefinition.runtime.networkSubmit.completionKind).toBeUndefined();
+    const captureStep = uiHints.pageFlowDefinition.runtime.preflight.steps.find(
+      (step: any) => step.builtin === 'capture_form_submit',
+    );
+    expect(captureStep?.options?.completionKind).toBeUndefined();
   });
 
   it('preserves direct-link source field type and options when publishing schema fields', async () => {
@@ -2767,6 +2750,160 @@ describe('BootstrapProcessor RPA publishing', () => {
     }));
   });
 
+  it('records only actually blocked flows in runtime outcome when batch publishing is globally blocked', async () => {
+    const bootstrapOrchestrator = {
+      initializeContext: jest.fn().mockResolvedValue(undefined),
+      runRuntimeValidationRound: jest.fn().mockResolvedValue({
+        runtimeEvidence: {
+          processFindings: [],
+        },
+        decision: {
+          decision: 'retry',
+          publishable: false,
+          reason: 'mixed batch blocked',
+          missingEvidence: [],
+          nextAction: 'continue_runtime_validation',
+          publishableFlowCodes: [],
+          runtimeReachableFlowCodes: ['flow_passed'],
+          contractIncompleteFlowCodes: [],
+          blockedFlowCodes: ['flow_blocked'],
+          criticReports: [
+            {
+              processCode: 'flow_passed',
+              processName: '已通过流程',
+              publishable: true,
+              publishRisk: 'medium',
+              blockedReasons: [],
+              missingEvidence: [],
+              unresolvedItems: [],
+              completenessScore: 0.95,
+              recommendedNextAction: 'publish',
+            },
+            {
+              processCode: 'flow_blocked',
+              processName: '阻断流程',
+              publishable: false,
+              publishRisk: 'high',
+              blockedReasons: ['still blocked'],
+              missingEvidence: [],
+              unresolvedItems: [],
+              completenessScore: 0.4,
+              recommendedNextAction: 'continue_runtime_validation',
+            },
+          ],
+        },
+        runtimeContract: {
+          contractVersion: 'runtime_execution_contract.v1',
+          contractSource: 'runtime_compile_contract',
+          publishableFlowCodes: [],
+          runtimeReachableFlowCodes: ['flow_passed'],
+          contractIncompleteFlowCodes: [],
+          blockedFlowCodes: ['flow_blocked'],
+          flowContracts: [],
+          flowExecutionContracts: [],
+        },
+        publishableFlowCodes: [],
+        runtimeReachableFlowCodes: ['flow_passed'],
+        contractIncompleteFlowCodes: [],
+        blockedFlowCodes: ['flow_blocked'],
+      }),
+      recordRuntimeOutcome: jest.fn().mockResolvedValue(undefined),
+    };
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        create: jest.fn().mockResolvedValue({ id: 'report-mixed-batch' }),
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      adapterBuild: {
+        create: jest.fn().mockResolvedValue({}),
+      },
+    };
+    const processor = new BootstrapProcessor(prisma as any, bootstrapOrchestrator as any);
+    const parsedProcesses = [
+      {
+        ...createApiProcess(),
+        processCode: 'flow_passed',
+        processName: '已通过流程',
+      },
+      {
+        ...createApiProcess(),
+        processCode: 'flow_blocked',
+        processName: '阻断流程',
+      },
+    ];
+    const jobRecord = {
+      id: 'job-mixed-batch',
+      tenantId: 'tenant-1',
+      status: 'CREATED',
+      queueJobId: null,
+      sources: [],
+      authConfig: {
+        accessMode: 'direct_link',
+        bootstrapMode: 'page_flow_only',
+      },
+    };
+
+    (processor as any).loadBootstrapJob = jest.fn().mockResolvedValue(jobRecord);
+    (processor as any).shouldSkipQueuedExecution = jest.fn().mockReturnValue({ skip: false });
+    (processor as any).startJobHeartbeat = jest.fn().mockReturnValue(() => undefined);
+    (processor as any).touchJobHeartbeat = jest.fn().mockResolvedValue(undefined);
+    (processor as any).transitionState = jest.fn().mockResolvedValue(undefined);
+    (processor as any).runDiscovery = jest.fn().mockResolvedValue(null);
+    (processor as any).runParsing = jest.fn().mockResolvedValue(parsedProcesses);
+    (processor as any).isPageFlowOnlyBootstrap = jest.fn().mockReturnValue(true);
+    (processor as any).buildPageFlowValidationSummary = jest.fn().mockResolvedValue({
+      validationResults: [
+        {
+          processCode: 'flow_passed',
+          overall: 'passed',
+          repairable: false,
+          reason: 'ok',
+        },
+        {
+          processCode: 'flow_blocked',
+          overall: 'partial',
+          repairable: false,
+          reason: 'still blocked',
+        },
+      ],
+      passedProcesses: [parsedProcesses[0]],
+      passedCount: 1,
+      partialCount: 1,
+      failedCount: 0,
+    });
+    (processor as any).runNormalization = jest.fn().mockResolvedValue(undefined);
+    (processor as any).runCompiling = jest.fn().mockResolvedValue(undefined);
+    (processor as any).appendReportEvidence = jest.fn().mockResolvedValue(undefined);
+    (processor as any).appendRuntimeGateReportEvidence = jest.fn().mockResolvedValue(undefined);
+    (processor as any).buildBootstrapFlowModels = jest.fn().mockReturnValue([]);
+    (processor as any).shouldSkipBootstrapValidation = jest.fn().mockReturnValue(false);
+    (processor as any).disableArtifactsForFailedProcesses = jest.fn().mockResolvedValue(undefined);
+
+    await expect(processor.handleBootstrap({
+      data: {
+        jobId: 'job-mixed-batch',
+      },
+    } as any)).resolves.toEqual({
+      success: false,
+      reason: 'validation_failed',
+    });
+
+    expect(bootstrapOrchestrator.recordRuntimeOutcome).toHaveBeenCalledWith(expect.objectContaining({
+      bootstrapJobId: 'job-mixed-batch',
+      finalStatus: 'VALIDATION_FAILED',
+      failedProcessCodes: ['flow_blocked'],
+      publishedCount: 0,
+      publishableFlowCodes: [],
+      runtimeReachableFlowCodes: ['flow_passed'],
+      contractIncompleteFlowCodes: [],
+      blockedFlowCodes: ['flow_blocked'],
+    }));
+  });
+
   it('persists incremental page-flow validation progress while validating flows', async () => {
     const prisma = {
       bootstrapJob: {
@@ -2839,6 +2976,26 @@ describe('BootstrapProcessor RPA publishing', () => {
           source: 'request_capture',
         },
       ],
+      fieldContracts: [
+        {
+          fieldKey: 'mainText',
+          label: '主文本',
+          verificationStatus: 'verified',
+        },
+      ],
+      flowBlueprint: {
+        processCode: 'field_submit',
+        processName: '字段提交',
+        accessMode: 'page_flow',
+        orderedFieldKeys: ['mainText'],
+        verifiedFieldKeys: ['mainText'],
+        unresolvedFieldKeys: [],
+        definition: {
+          processCode: 'field_submit',
+          processName: '字段提交',
+        },
+        uiHints: {},
+      },
       declaredFieldCoverage: [
         {
           fieldKey: 'mainText',
@@ -2925,6 +3082,14 @@ describe('BootstrapProcessor RPA publishing', () => {
         fieldProbe: expect.objectContaining({
           probeStatus: 'verified',
           readbackVerified: true,
+        }),
+        fieldContracts: expect.arrayContaining([
+          expect.objectContaining({
+            fieldKey: 'mainText',
+          }),
+        ]),
+        flowBlueprint: expect.objectContaining({
+          processCode: 'field_submit',
         }),
         fieldProbeSummary: expect.objectContaining({
           verifiedFields: 1,
@@ -3085,6 +3250,287 @@ describe('BootstrapProcessor RPA publishing', () => {
         }),
         contract: expect.objectContaining({
           evidence: ['dom_binding', 'request_binding'],
+        }),
+      }),
+    }));
+  });
+
+  it('persists only field-scoped field_probe attempts in field runtime artifacts', async () => {
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    } as any;
+    const artifactService = {
+      createArtifact: jest.fn().mockResolvedValue({}),
+    } as any;
+    const processor = new BootstrapProcessor(prisma as any);
+    (processor as any).bootstrapArtifactService = artifactService;
+
+    await (processor as any).persistRuntimeFieldProbeResults({
+      bootstrapJobId: 'job-field-scope',
+      reportId: 'report-field-scope',
+      process: {
+        processCode: 'generic_flow',
+        processName: '通用流程',
+      },
+      runtimeFieldContracts: [],
+      declaredFieldCoverage: [
+        {
+          fieldKey: 'field_1',
+          label: '字段一',
+          filled: false,
+        },
+      ],
+      probe: {
+        overall: 'partial',
+        failureType: 'field_verification_incomplete',
+        reason: 'still probing',
+        fieldProbeSummary: {
+          totalFields: 1,
+          hardFields: 1,
+          verifiedFields: 0,
+          needsProbeFields: 1,
+          blockedFields: 0,
+          skippedFields: 0,
+        },
+        fieldProbeResults: [
+          {
+            fieldKey: 'field_1',
+            label: '字段一',
+            probeStatus: 'needs_probe',
+          },
+        ],
+        probeAttempts: [
+          {
+            phase: 'submit',
+            strategy: 'delivery_submit',
+            success: true,
+          },
+          {
+            phase: 'field_probe',
+            strategy: 'field_evidence_evaluation',
+            success: false,
+            details: {
+              fieldKey: 'field_1',
+              label: '字段一',
+            },
+          },
+          {
+            phase: 'field_probe',
+            strategy: 'field_evidence_evaluation',
+            success: false,
+            details: {
+              fieldKey: 'field_2',
+              label: '字段二',
+            },
+          },
+        ],
+      },
+    });
+
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      artifactKey: 'field_probe:generic_flow:field_1:runtime_result',
+      content: expect.objectContaining({
+        probeAttempts: [
+          expect.objectContaining({
+            phase: 'submit',
+            strategy: 'delivery_submit',
+          }),
+          expect.objectContaining({
+            phase: 'field_probe',
+            details: expect.objectContaining({
+              fieldKey: 'field_1',
+            }),
+          }),
+        ],
+      }),
+    }));
+    const runtimeArtifactCall = artifactService.createArtifact.mock.calls.find(
+      ([arg]: any[]) => arg?.artifactKey === 'field_probe:generic_flow:field_1:runtime_result',
+    );
+    expect(runtimeArtifactCall?.[0]?.content?.probeAttempts).toHaveLength(2);
+  });
+
+  it('prefers final field contract truth when persisting field runtime artifacts', async () => {
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    } as any;
+    const artifactService = {
+      createArtifact: jest.fn().mockResolvedValue({}),
+    } as any;
+    const processor = new BootstrapProcessor(prisma as any);
+    (processor as any).bootstrapArtifactService = artifactService;
+
+    await (processor as any).persistRuntimeFieldProbeResults({
+      bootstrapJobId: 'job-field-final-truth',
+      reportId: 'report-field-final-truth',
+      process: {
+        processCode: 'generic_flow',
+        processName: '通用流程',
+      },
+      runtimeFieldContracts: [],
+      declaredFieldCoverage: [
+        {
+          fieldKey: 'field_1',
+          label: '字段一',
+          filled: false,
+        },
+      ],
+      probe: {
+        fieldProbeResults: [
+          {
+            fieldKey: 'field_1',
+            label: '字段一',
+            probeStatus: 'needs_probe',
+            businessVerified: false,
+            readbackVerified: false,
+            blockingReason: 'runtime_field_not_observed',
+            runtimeAttemptCount: 0,
+          },
+        ],
+        fieldContracts: [
+          {
+            fieldKey: 'field_1',
+            label: '字段一',
+            verificationStatus: 'verified',
+            businessVerified: true,
+            readbackVerified: true,
+            readbackPath: 'statusResult.statusDetail.fieldReadbackEvidence.0.value',
+          },
+        ],
+        probeAttempts: [
+          {
+            phase: 'field_probe',
+            success: true,
+            confirmed: true,
+            details: {
+              fieldKey: 'field_1',
+              label: '字段一',
+              readbackVerified: true,
+              blockingReason: null,
+            },
+          },
+        ],
+      },
+    });
+
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      artifactKey: 'field_probe:generic_flow:field_1:runtime_result',
+      content: expect.objectContaining({
+        fieldProbe: expect.objectContaining({
+          probeStatus: 'verified',
+          businessVerified: true,
+          readbackVerified: true,
+          readbackPath: 'statusResult.statusDetail.fieldReadbackEvidence.0.value',
+          runtimeAttemptCount: 1,
+        }),
+      }),
+    }));
+  });
+
+  it('prefers runtime field contract truth over stale probe field contracts when persisting artifacts', async () => {
+    const prisma = {
+      bootstrapJob: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      bootstrapReport: {
+        findUnique: jest.fn().mockResolvedValue({ evidence: [] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+    } as any;
+    const artifactService = {
+      createArtifact: jest.fn().mockResolvedValue({}),
+    } as any;
+    const processor = new BootstrapProcessor(prisma as any);
+    (processor as any).bootstrapArtifactService = artifactService;
+
+    await (processor as any).persistRuntimeFieldProbeResults({
+      bootstrapJobId: 'job-runtime-contract-truth',
+      reportId: 'report-runtime-contract-truth',
+      process: {
+        processCode: 'generic_flow',
+        processName: '通用流程',
+      },
+      runtimeFieldContracts: [
+        {
+          fieldKey: 'field_1',
+          label: '字段一',
+          verificationStatus: 'readback_verified',
+          readbackVerified: true,
+          readbackPath: 'statusResult.detail.fieldReadbackEvidence.0.value',
+          evidence: ['dom_binding', 'readback_verified'],
+          writeContract: {
+            target: {
+              requestFieldName: 'field0001',
+            },
+          },
+        },
+      ],
+      declaredFieldCoverage: [
+        {
+          fieldKey: 'field_1',
+          label: '字段一',
+          filled: true,
+        },
+      ],
+      probe: {
+        fieldProbeResults: [
+          {
+            fieldKey: 'field_1',
+            label: '字段一',
+            probeStatus: 'needs_probe',
+            readbackVerified: false,
+            businessVerified: false,
+            requestVerified: false,
+            requestBound: false,
+            blockingReason: 'runtime_field_lacks_strong_verification',
+          },
+        ],
+        fieldContracts: [
+          {
+            fieldKey: 'field_1',
+            label: '字段一',
+            verificationStatus: 'needs_probe',
+            readbackVerified: false,
+            businessVerified: false,
+            requestBound: false,
+          },
+        ],
+        probeAttempts: [
+          {
+            phase: 'field_probe',
+            success: true,
+            confirmed: true,
+            details: {
+              fieldKey: 'field_1',
+              label: '字段一',
+            },
+          },
+        ],
+      },
+    });
+
+    expect(artifactService.createArtifact).toHaveBeenCalledWith(expect.objectContaining({
+      artifactKey: 'field_probe:generic_flow:field_1:runtime_result',
+      status: 'verified',
+      content: expect.objectContaining({
+        fieldProbe: expect.objectContaining({
+          probeStatus: 'verified',
+          readbackVerified: true,
+          requestBound: true,
+          blockingReason: null,
+          readbackPath: 'statusResult.detail.fieldReadbackEvidence.0.value',
         }),
       }),
     }));
@@ -3473,6 +3919,13 @@ describe('BootstrapProcessor RPA publishing', () => {
               truthLevel: 'readback_verified',
               requestFieldName: 'field0001',
               requestPatches: [{ path: 'body.field0001', source: 'start_date' }],
+              writeContract: {
+                interactionDiagnostics: {
+                  kind: 'date_with_format',
+                  strategy: 'dom_value',
+                  requestFieldName: 'field0001',
+                },
+              },
               evidence: ['dom_binding', 'request_binding', 'readback_verified'],
               source: 'runtime_field_contracts',
               readbackVerified: true,
@@ -3515,7 +3968,45 @@ describe('BootstrapProcessor RPA publishing', () => {
       key: 'start_date',
       verification: expect.objectContaining({
         status: 'runtime_verified',
+        runtimeContract: expect.objectContaining({
+          writeContract: expect.objectContaining({
+            interactionDiagnostics: expect.objectContaining({
+              kind: 'date_with_format',
+              requestFieldName: 'field0001',
+            }),
+          }),
+        }),
       }),
     }));
+  });
+
+  it('does not classify field verification incomplete as user input material error', () => {
+    const { prisma } = createTxMocks();
+    const processor = new BootstrapProcessor(prisma as any);
+    const processes = [
+      {
+        processCode: 'seal_apply',
+        processName: '用印申请',
+      },
+    ] as any;
+    const summary = {
+      validationResults: [
+        {
+          processCode: 'seal_apply',
+          overall: 'partial',
+          failureType: 'field_verification_incomplete',
+          reason: '系统已自动试跑，但仍有声明字段未被真实覆盖。',
+        },
+      ],
+    } as any;
+
+    expect((processor as any).isUserInputValidationFailure(summary.validationResults[0])).toBe(false);
+    expect((processor as any).toUserFacingValidationReason(summary.validationResults[0].reason))
+      .toBe('系统已完成试跑，但仍有字段未完成真实写入验证');
+    expect((processor as any).buildUserFacingBootstrapFailureReason(
+      processes,
+      summary,
+      '初始化运行时校验未通过，请查看详情报告。',
+    )).toBe('初始化运行时校验未通过，请查看详情报告。');
   });
 });

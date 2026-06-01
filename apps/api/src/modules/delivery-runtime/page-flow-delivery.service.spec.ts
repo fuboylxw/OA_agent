@@ -79,6 +79,19 @@ describe('PageFlowDeliveryService', () => {
         submissionId: 'REQ-BROWSER-1',
         message: 'browser ok',
         snapshots: [],
+        finalSnapshot: {
+          snapshotId: 'snapshot-browser-1',
+          interactiveElements: [{
+            ref: 'choice-a',
+            role: 'checkbox',
+            selector: '#choice-a',
+            targetHints: [{
+              kind: 'url',
+              label: 'scope:frame',
+              value: 'https://oa.example.com/frame/form',
+            }],
+          }],
+        },
       }),
     };
     (service as any).browserExecutor = browserExecutor;
@@ -127,6 +140,21 @@ describe('PageFlowDeliveryService', () => {
     expect(browserExecutor.execute).toHaveBeenCalledTimes(1);
     expect(result.submitResult.success).toBe(true);
     expect(result.submitResult.submissionId).toBe('REQ-BROWSER-1');
+    expect(result.submitResult.metadata).toEqual(expect.objectContaining({
+      finalSnapshot: expect.objectContaining({
+        interactiveElements: expect.arrayContaining([
+          expect.objectContaining({
+            targetHints: expect.arrayContaining([
+              expect.objectContaining({
+                kind: 'url',
+                label: 'scope:frame',
+                value: 'https://oa.example.com/frame/form',
+              }),
+            ]),
+          }),
+        ]),
+      }),
+    }));
   });
 
   it('keeps URL preflight diagnostics on failed internal network execution', async () => {
