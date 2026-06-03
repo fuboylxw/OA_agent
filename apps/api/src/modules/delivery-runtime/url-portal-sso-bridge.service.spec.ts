@@ -1,9 +1,46 @@
 import { UrlPortalSsoBridgeService } from './url-portal-sso-bridge.service';
 
 describe('UrlPortalSsoBridgeService', () => {
+  const originalDisplay = process.env.DISPLAY;
+  const originalWaylandDisplay = process.env.WAYLAND_DISPLAY;
+  const originalMirSocket = process.env.MIR_SOCKET;
+  const originalForceHeadless = process.env.BROWSER_RUNTIME_FORCE_HEADLESS;
+  const originalAllowHeaded = process.env.BROWSER_RUNTIME_ALLOW_HEADED;
+
   afterEach(() => {
     jest.resetModules();
     jest.clearAllMocks();
+    restoreEnv('DISPLAY', originalDisplay);
+    restoreEnv('WAYLAND_DISPLAY', originalWaylandDisplay);
+    restoreEnv('MIR_SOCKET', originalMirSocket);
+    restoreEnv('BROWSER_RUNTIME_FORCE_HEADLESS', originalForceHeadless);
+    restoreEnv('BROWSER_RUNTIME_ALLOW_HEADED', originalAllowHeaded);
+  });
+
+  it('forces portal bridge headless when headed execution is not explicitly enabled', () => {
+    process.env.DISPLAY = 'localhost:11.0';
+    delete process.env.BROWSER_RUNTIME_ALLOW_HEADED;
+
+    const warnings: Array<{ code: string; message: string }> = [];
+    const service = new UrlPortalSsoBridgeService();
+
+    expect((service as any).resolveHeadlessMode({ runtime: { headless: false } }, warnings)).toBe(true);
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        code: 'browser_runtime_headed_not_enabled',
+      }),
+    ]);
+  });
+
+  it('allows portal bridge headed mode only when explicitly enabled', () => {
+    process.env.DISPLAY = ':99';
+    process.env.BROWSER_RUNTIME_ALLOW_HEADED = 'true';
+
+    const warnings: Array<{ code: string; message: string }> = [];
+    const service = new UrlPortalSsoBridgeService();
+
+    expect((service as any).resolveHeadlessMode({ runtime: { headless: false } }, warnings)).toBe(false);
+    expect(warnings).toEqual([]);
   });
 
   it('resolves the OA SSO bridge URL and merges OA cookies into auth config', async () => {
@@ -628,8 +665,17 @@ describe('UrlPortalSsoBridgeService', () => {
     expect(result.ticket.metadata).toMatchObject({
       portalSsoBridge: expect.objectContaining({
         activated: false,
-        error: 'playwright unavailable',
+        error: expect.stringContaining('playwright unavailable'),
       }),
     });
   });
 });
+
+function restoreEnv(key: string, value: string | undefined) {
+  if (value === undefined) {
+    delete process.env[key];
+    return;
+  }
+
+  process.env[key] = value;
+}

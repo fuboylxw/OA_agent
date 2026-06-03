@@ -6,16 +6,19 @@ describe('BrowserSessionManager', () => {
   const originalWaylandDisplay = process.env.WAYLAND_DISPLAY;
   const originalMirSocket = process.env.MIR_SOCKET;
   const originalForceHeadless = process.env.BROWSER_RUNTIME_FORCE_HEADLESS;
+  const originalAllowHeaded = process.env.BROWSER_RUNTIME_ALLOW_HEADED;
 
   afterEach(() => {
     restoreEnv('DISPLAY', originalDisplay);
     restoreEnv('WAYLAND_DISPLAY', originalWaylandDisplay);
     restoreEnv('MIR_SOCKET', originalMirSocket);
     restoreEnv('BROWSER_RUNTIME_FORCE_HEADLESS', originalForceHeadless);
+    restoreEnv('BROWSER_RUNTIME_ALLOW_HEADED', originalAllowHeaded);
   });
 
-  it('keeps headed mode when a display server is available', () => {
+  it('keeps headed mode only when explicitly enabled and a display server is available', () => {
     process.env.DISPLAY = ':99';
+    process.env.BROWSER_RUNTIME_ALLOW_HEADED = 'true';
     const manager = new BrowserSessionManager();
 
     const session = manager.createSession(
@@ -26,6 +29,25 @@ describe('BrowserSessionManager', () => {
 
     expect(session.headless).toBe(false);
     expect(session.warnings).toEqual([]);
+  });
+
+  it('falls back to headless mode when headed execution is not explicitly enabled', () => {
+    process.env.DISPLAY = ':99';
+    delete process.env.BROWSER_RUNTIME_ALLOW_HEADED;
+    const manager = new BrowserSessionManager();
+
+    const session = manager.createSession(
+      buildRequest(false),
+      'playwright',
+      'playwright',
+    );
+
+    expect(session.headless).toBe(true);
+    expect(session.warnings).toEqual([
+      expect.objectContaining({
+        code: 'browser_runtime_headed_not_enabled',
+      }),
+    ]);
   });
 
   it('falls back to headless mode when headed execution has no display server', () => {

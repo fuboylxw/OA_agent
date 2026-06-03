@@ -31,6 +31,7 @@ export interface VisionTaskRunResult {
   sessionId: string;
   provider: string;
   requestedProvider: string;
+  headless: boolean;
   snapshots: BrowserPageSnapshot[];
   finalSnapshot?: BrowserPageSnapshot;
   executedSteps: PageFlowExecutedStep[];
@@ -173,6 +174,7 @@ export class VisionTaskRuntime {
       sessionId: session.sessionId,
       provider: session.provider,
       requestedProvider: session.requestedProvider,
+      headless: session.headless,
       snapshots,
       finalSnapshot: this.cloneSnapshot(snapshots[snapshots.length - 1]),
       executedSteps,

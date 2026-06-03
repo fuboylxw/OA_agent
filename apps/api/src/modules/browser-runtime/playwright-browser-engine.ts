@@ -11,6 +11,7 @@ import type {
 } from './browser-runtime.types';
 import type { BrowserEngineAdapter } from './browser-engine-adapter';
 import { PngImageTemplateMatcher } from './png-image-template-matcher';
+import { playwrightLaunchManager } from './playwright-launch-manager';
 
 interface PlaywrightSessionState {
   browser: any;
@@ -1593,10 +1594,13 @@ export class PlaywrightBrowserEngineAdapter implements BrowserEngineAdapter {
       return existing;
     }
 
-    const playwright = require('playwright');
-    const browser = await playwright.chromium.launch({
+    const browser = await playwrightLaunchManager.launchChromium({
+      label: 'browser_runtime',
+      observer: session.runtimeObserver,
+      options: {
       headless: session.headless,
       executablePath: session.browserExecutablePath || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+      },
     });
     const contextOptions: Record<string, any> = {};
     const storageState = this.parseStorageState(session.storageState);

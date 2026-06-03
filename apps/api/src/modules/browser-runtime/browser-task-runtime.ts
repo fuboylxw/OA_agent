@@ -420,6 +420,7 @@ export class BrowserTaskRuntime {
       sessionId: session.sessionId,
       provider: session.provider,
       requestedProvider: session.requestedProvider,
+      headless: session.headless,
       snapshots,
       finalSnapshot: this.cloneSnapshot(snapshots[snapshots.length - 1]),
       executedSteps,

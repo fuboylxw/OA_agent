@@ -36,6 +36,7 @@ export class UrlDeliveryAgent implements DeliveryAgent {
       tenantId: input.tenantId,
       userId: input.userId,
       uiHints: input.uiHints,
+      runtimeObserver: input.runtimeObserver,
     });
     const pageFlow = prepared.pageFlow;
 
@@ -96,6 +97,7 @@ export class UrlDeliveryAgent implements DeliveryAgent {
       tenantId: input.tenantId,
       userId: input.userId,
       uiHints: input.uiHints,
+      runtimeObserver: input.runtimeObserver,
     });
     const pageFlow = prepared.pageFlow;
 

@@ -15,6 +15,31 @@
   - `risk = medium`
   - `recommendation = Runtime gate verified 1 flows and published them. 2 flows remain blocked and need further runtime learning or repair.`
 
+## 2026-05-29 失败原因与结构缺陷分析
+- 对最近一次真实初始化任务 `e491713c-5e1a-4eb0-9631-357604371502` 做了源码和 artifact 对位。
+- 已确认当前失败不是全局服务故障，而是两条流程在 runtime contract / field probe 层未收敛：
+  - `西安工程大学用印申请单` 卡在 `用印类型`
+  - `信访登记` 卡在 3 个未验证字段 + 9 个 DOM 绑定不唯一
+- 已确认一个结构性误判：
+  - submit 成功但字段覆盖不足时，API 层把失败类型落成 `param_error`
+  - worker 层再把 `param_error` 翻译成“用户初始化材料有问题”
+- 已确认一个批量状态模型问题：
+  - 单流程通过与整批禁止发布混写，导致最终 `VALIDATION_FAILED` 覆盖了已通过流程的真实状态
+- 本轮未改代码，仅记录现状和后续优化方向。
+
+## 2026-05-29 根因进一步下钻
+- `用印类型` 已确认是多选真实回读不完整，不是模板字段缺失。
+- `信访登记` 的 `登记人/信访日期` 已确认命中 `_format` / 标签镜像节点，读回拿到的是字段名，不是用户值。
+- `材料附件` 已确认上传后读回抓到的是整页杂讯文本，不是附件列表展示区。
+- 已确认更深结构问题：
+  - `buildFieldProbeResults(...)` 的 `verified` 依赖 `merged.filled`
+  - `merged.filled` 又不会在后续 `businessVerified/readbackVerified` 提升后重新计算
+  - 导致同一字段出现“field probe 已验证但 coverage 仍未填充”的双真值分裂
+- 已确认这会直接造成：
+  - 字段 artifact 中 `readbackVerified=true`
+  - 但 `probeStatus` 仍为 `needs_probe`
+  - 最终 critic 继续输出“声明字段未被真实覆盖”
+
 ## 2026-05-27 21:51 CST 运行时修复收敛
 - 先完成源码与最新日志对位，确认真实阻断点已从“认证/同步失败”转移到 runtime repair / candidate / readback 质量。
 - 已修改：
@@ -185,6 +210,127 @@
 - 页面流汇总：
   - `page_flow_validation: 1 passed, 2 partial, 0 failed`
 
+## 2026-05-30 差分字段探针与强弱证据拆分
+- 本轮目标不是补某个流程，而是修初始化阶段剩余的通用字段探测缺陷：
+  - 共享文本输入框/文本域下，页面 DOM 能写入但不能稳定证明真实请求字段归因；
+  - `UI 读回成功` 与 `真实业务字段验证成功` 混在一起，导致日志和发布门禁语义混乱；
+  - 字段复探队列只消费初次 `needs_probe/blocked` 字段，会漏掉“初次看似通过、但本质只有 UI 读回”的泛 selector 字段。
+- 已修改：
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.ts`
+    - 字段复探执行时新增单字段差分探针：对 `text / textarea / number` 且 `direct_input/table_cell` 协议的字段，把目标字段值改写为唯一探针值，其余字段保持基线值不变。
+
+## 2026-05-31 API runtime 真值收敛修复
+- 已确认两处结构性问题并完成定点修复：
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`
+    - `mergeFieldProbeRefinedExecution(...)` 现在会保留“初次已确认 business truth 的 queryResult”，避免字段复探后的未确认 query 结果把已确认真值冲掉。
+    - 这一步只影响 runtime 结果合并，不放宽成功标准，也不把弱 query 信号升级为业务真值。
+  - `apps/worker/src/processors/bootstrap.processor.ts`
+    - `field_probe:*:runtime_result` artifact 不再把整轮全量 `probeAttempts` 原样复制到每个字段中。
+    - 现在字段级 artifact 仅保留当前字段相关的 `field_probe` attempts，`submit/status_query` 这类全局 attempts 作为上下文保留。
+- 已新增回归测试：
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts`
+    - 覆盖“初次 query 已确认，但字段复探后的 query 结果未确认”时仍保留初次 business truth。
+  - `apps/worker/src/processors/bootstrap.processor.spec.ts`
+    - 覆盖字段级 artifact 只保留当前字段相关的 `field_probe` attempts。
+- 已验证通过：
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/worker exec jest src/processors/bootstrap.processor.spec.ts --runInBand`
+- 下一步：
+  - 重新 build/start `api,web,worker`
+  - 用 `url_example.txt` 再跑真实初始化
+  - 重点验证 `flow_e7744a57` 是否不再出现：
+    - `probeSummary.confirmedBy = dynamic_query_status` 但 `businessRecordEvidence.hasBusinessRecord = false`
+    - 每个 `field_probe:*:runtime_result` 都挂整轮其它字段 attempts 的污染
+    - 字段证据拆分为三层：
+      - `uiReadbackVerified`：页面/结构化读回看到了值；
+      - `requestVerified`：提交请求中唯一命中探针值；
+      - `businessVerified`：状态/结果读回中唯一命中探针值。
+    - `field_probe` attempt 详情现在会携带 `uiReadbackVerified / businessVerified / probeRequestedValue / usedDifferentialProbe / readbackPath`。
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-prober.types.ts`
+    - `BootstrapRuntimeFieldProbeResult` 新增 `uiReadbackVerified`。
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`
+    - `readbackVerified` 不再等于“页面读回成功”；只有 `businessVerified` 或“非泛 selector 且无共享冲突的强读回”才算强验证。
+    - 新增弱 UI selector 判定：`nth-of-type` 等泛定位即使页面读回成功，也不会直接升级为强验证。
+    - 字段复探队列新增补漏逻辑：即使当前字段不是 `needs_probe/blocked`，只要是“泛 selector + 只有 UI 读回 + 没有 request/business 强证据”，也会继续进入队列复探。
+- 新增/更新回归测试：
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.spec.ts`
+    - 文本字段会注入差分探针值；
+    - DOM-only 读回不再直接确认字段；
+    - 字段累积与最终 consolidation 行为按新强证据语义更新。
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts`
+    - “泛 selector + 只有 UI 读回”字段保持 `needs_probe`，不会误升级为 `verified`。
+- 已验证通过：
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.spec.ts --runInBand`
+
+## 2026-05-31 worker 侧 runtime contract 真值拆分完成
+- 目标：把 worker 侧“真实可达”和“契约完整可发布”从一个 `publishable/blocked` 二值模型中拆开，避免整批 `retry` 时把已真实可达 flow 混成失败或 blocked。
+- 已修改：
+  - `apps/worker/src/bootstrap-runtime/contracts/bootstrap-runtime.types.ts`
+    - 新增顶层/单流程状态：
+      - `runtimeReachableFlowCodes`
+      - `contractIncompleteFlowCodes`
+      - `flowContracts[].runtimeReachable`
+      - `flowContracts[].contractComplete`
+      - `flowExecutionContracts[].runtimeReachable`
+      - `flowExecutionContracts[].contractComplete`
+      - `criticReports[].runtimeReachable`
+      - `criticReports[].contractComplete`
+  - `apps/worker/src/bootstrap-runtime/agents/runtime.agent.ts`
+    - `buildRuntimeValidationEvidence(...)` 现在显式输出：
+      - `runtimeReachable = observedRuntime.overall === passed`
+      - `contractComplete = effectiveOverall === passed`
+    - 收紧 worker 侧强证据判定，使其与 API 侧已修规则一致：
+      - 不再把 `request_binding`、`filled`、`requestBound` 单独视为“字段已强验证”
+      - 只认 `readback_verified`、`business_verified`、`system_resolved`、`readonly`
+  - `apps/worker/src/bootstrap-runtime/agents/critic.agent.ts`
+    - 现在在 `retry` 决策里保留：
+      - 哪些流程 `runtimeReachable`
+      - 哪些流程 `contractComplete=false`
+      - 哪些流程才是真正 `blocked`
+    - `blockedFlowCodes` 改为只表示“当前仍缺少真实可达证据”的流程，不再等于“所有未发布流程”
+  - `apps/worker/src/bootstrap-runtime/bootstrap-publisher.service.ts`
+    - runtime contract 现在会把 per-flow 的 `runtimeReachable/contractComplete` 写入 artifact
+    - 顶层 notes 也区分：
+      - 已确认真实可达
+      - 已可达但契约未完整
+      - 仍未可达
+  - `apps/worker/src/bootstrap-runtime/bootstrap-orchestrator.service.ts`
+    - `runRuntimeValidationRound(...)` 返回值同步增加：
+      - `runtimeReachableFlowCodes`
+      - `contractIncompleteFlowCodes`
+  - `apps/worker/src/processors/bootstrap.processor.ts`
+    - `combinedFailedProcessCodes` 现在只保留真正失败/未可达流程
+    - 不再把“已可达但整批未发布”的流程混进最终失败列表
+    - runtime gate 报告补充：
+      - `runtimeReachableFlowCodes`
+      - `contractIncompleteFlowCodes`
+- 已更新测试：
+  - `apps/worker/src/bootstrap-runtime/bootstrap-publisher.service.spec.ts`
+  - `apps/worker/src/bootstrap-runtime/bootstrap-runtime-gate.spec.ts`
+- 已验证通过：
+  - `corepack pnpm -C /root/BPM_Agent/apps/worker exec jest src/bootstrap-runtime/bootstrap-publisher.service.spec.ts src/bootstrap-runtime/bootstrap-runtime-gate.spec.ts --runInBand`
+  - `corepack pnpm -C /root/BPM_Agent/apps/worker exec tsc --noEmit`
+- 当前意义：
+  - API 侧已经切断“字段复探污染整单真值”；
+  - worker 侧现在不再把“整批不发布”误写成“已通过 flow 本身失败/blocked”；
+  - 下一步可以在这个更干净的 contract 上继续做真实初始化复测，而不是继续被批次级状态噪声干扰。
+
+## 2026-05-31 下游消费链回归通过
+- 继续验证 worker contract 真值拆分后的消费链是否完整。
+- 已验证通过：
+  - `corepack pnpm -C /root/BPM_Agent/apps/worker exec jest src/processors/bootstrap.processor.spec.ts --runInBand`
+  - `corepack pnpm -C /root/BPM_Agent/apps/api exec jest src/modules/process-library/process-library.service.spec.ts src/modules/process-library/process-tool-registry.service.spec.ts --runInBand`
+  - `corepack pnpm -C /root/BPM_Agent/apps/api exec tsc --noEmit`
+- 额外收口：
+  - `process-library.service.spec.ts` 中有两条 direct-link 断言仍把 `保存待发` 语义当成 `submitted`。
+  - 已将测试对齐到当前源码真实语义：direct-link 文本模板里如果终态是 `保存待发`，发布定义本身保持 `completionKind='draft'`；自动校验时也是在 `draft` 模式下做安全试跑。
+  - 这不是功能回退，也不是本轮 worker 改动导致的问题，而是旧测试预期未同步。
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+- 当前状态：
+  - API 层本地回归已收敛；
+  - 下一步应重启服务并重新执行 `url_example.txt` 的真实初始化，重点观察 `信访人诉求 / 问题发生地` 是否拿到字段级 request/business 强证据。
+
 ## 2026-05-25 12:33 CST 真实初始化测试记录
 - 本轮使用 `node .tmp/run-local-url-bootstrap.js` 创建真实初始化任务：
   - `jobId = 7a4f14b2-d5a8-4a2b-8ec1-382999e131a8`
@@ -218,6 +364,80 @@
 - 本轮验证通过：
   - `corepack pnpm --dir apps/worker exec jest src/bootstrap-runtime/tools/modeling-tools.service.spec.ts --runInBand`
   - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+
+## 2026-05-29 11:10 CST runtime interactionDigest 发布链打通
+- 目标：
+  - 把前面已经落到 `interactionDiagnostics / interactionDigest` 的真实控件交互证据，真正接入 worker 侧的 runtime patch、critic、publisher 和发布后执行定义。
+  - 修复“runtime gate 看到了新证据，但 publisher/发布定义没吃到”和“同字段多来源合并时空 write/read contract 覆盖掉已有 diagnostics”这两个结构性问题。
+- 已修改：
+  - `apps/worker/src/bootstrap-runtime/contracts/bootstrap-runtime.types.ts`
+    - `BootstrapFieldSemanticArtifact` 增加 `interactionDigest`
+    - `BootstrapFlowExecutionContract` 增加 `interactionDigests`
+  - `apps/worker/src/bootstrap-runtime/agents/runtime.agent.ts`
+    - 字段 patch 回写 `interactionDigest`
+    - `validation_summary` runtime patch 增加 `interactionDigests`
+    - `applyRuntimePatches(...)` 把 `interactionDigest` 写回 flow model
+  - `apps/worker/src/bootstrap-runtime/bootstrap-orchestrator.service.ts`
+    - `evaluateRuntimeValidationGate(...)` 返回 `updatedFlowModels`
+    - `buildPublishBridgeContract(...)` 优先消费 runtime 回写后的 flow model
+  - `apps/worker/src/bootstrap-runtime/bootstrap-publisher.service.ts`
+    - runtime contract 编译时产出 `interactionDigests`
+    - evidence ledger 新增 `interaction:*` 证据项
+  - `apps/worker/src/bootstrap-runtime/agents/critic.agent.ts`
+    - 复杂控件如果缺少真实 `interactionDigest`，即使 submit/query passed 也不再可发布
+  - `apps/worker/src/processors/bootstrap.processor.ts`
+    - 发布后的 page-flow step `options.__runtime` 现在可透传 `interactionDigest`
+  - `packages/shared-types/src/runtime-field-contracts.ts`
+    - preflight -> runtime contract 构造时保留 `resolvedFieldBindings/resolvedFieldMappings` 里的 `writeContract/readbackContract`
+    - 修复空 contract 覆盖已有 contract 的合并规则，避免 diagnostics 在多来源归并时被清空
+- 这次修掉的根因：
+  - `resolved_field_mappings` 在 register 阶段会用空对象覆盖前一条 `resolved_field_bindings` 的 `writeContract/readbackContract`，导致 `choice_group` 这类字段虽然前序真实捕获了 diagnostics，但 worker 最终看到的是空 diagnostics。
+  - `runtime_agent` 回写后的新 flow model 没有进入 `publisher`，导致 gate 和发布契约使用的不是同一份运行时证据。
+- 新增/更新验证：
+  - `apps/worker/src/bootstrap-runtime/bootstrap-runtime-gate.spec.ts`
+  - `apps/worker/src/bootstrap-runtime/bootstrap-publisher.service.spec.ts`
+  - `apps/worker/src/processors/bootstrap.processor.spec.ts`
+- 本轮验证通过：
+  - `corepack pnpm --dir packages/shared-types exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/worker exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/worker exec jest src/bootstrap-runtime/bootstrap-runtime-gate.spec.ts src/bootstrap-runtime/bootstrap-publisher.service.spec.ts src/processors/bootstrap.processor.spec.ts --runInBand`
+
+## 2026-05-29 11:30 CST API 执行器开始真实消费 interactionDigest
+- 目标：
+  - 不再只把 `interactionDigest` 存在 runtime contract / step `__runtime` 里，而是让正式执行阶段直接使用这份已验证交互摘要。
+- 已修改：
+  - `apps/api/src/modules/browser-runtime/browser-action-executor.ts`
+    - `buildAdHocElement(...)` 现在会把 `interactionDigest.requestedChoices / inputFiles / requestFieldName` 转成更强的 `targetHints`
+    - `resolveEffectiveAction(...)` 在缺少显式 `interactionProtocol` 时，会根据 `interactionDigest.kind` 把动作纠正为 `select / upload`
+    - 新增 `readRuntimeRecord(...)` 读取 `__runtime` 中的结构化 digest
+  - `apps/api/src/modules/browser-runtime/browser-action-executor.spec.ts`
+    - 新增 digest 驱动的 hint 注入测试
+    - 新增 digest 驱动的动作族纠正测试
+- 当前边界：
+  - 这一步只接入了“定位 hint + 动作选择”
+  - 还没有继续把 `interactionDigest` 接入“读回判定/回读比对”层
+- 本轮验证通过：
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/browser-action-executor.spec.ts --runInBand`
+
+## 2026-05-29 11:45 CST interactionDigest 接入执行期读回判定
+- 目标：
+  - 让正式执行时的字段回读，不只依赖运行时 payload/字符串比对，还能利用初始化阶段已经学到的真实交互摘要。
+- 已修改：
+  - `apps/api/src/modules/browser-runtime/browser-action-executor.ts`
+    - upload 回读：`interactionDigest.inputFiles` 现在可作为预期文件名来源
+    - choice 回读：`interactionDigest.requestedChoices` 现在可作为预期选项来源
+    - readback element hints：`interactionDigest.requestFieldName` 现在会加入 readback target hints
+    - 增加 `resolveDigestAwareRequestedValue(...)`，把 digest 中的真实交互值接入通用回读比对逻辑
+  - `apps/api/src/modules/browser-runtime/browser-action-executor.spec.ts`
+    - 新增 digest 驱动的 upload readback 测试
+    - 新增 digest 驱动的 choice readback 测试
+- 当前效果：
+  - 同一个流程在正式执行时，如果 payload 已被压缩/替换成内部值，执行器仍可回到初始化时学到的真实 choice/file 语义去验证是否填写成功
+  - 这对复杂控件的“写入成功但回读误判失败”问题有直接帮助
+- 本轮验证通过：
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/browser-action-executor.spec.ts --runInBand`
   - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
   - `corepack pnpm --dir apps/worker exec tsc -p tsconfig.json --noEmit`
 - 本轮未执行真实 OA 复测；当前仍停留在“继续收紧字段真值与字段身份模型”，下一步才适合再跑真实初始化验证。
@@ -824,3 +1044,556 @@
   - `信访登记`
   - `访件来源`、`信访人员类别`、`事件类别`、`重要程度` 仍只停留在语义识别结果
   - 同时仍有 10 个字段 DOM 绑定不唯一，需要继续稳定化字段定位
+
+## 2026-05-28 网络层业务语义确认调整
+- 用户确认：不能要求所有业务系统都提供可靠的提交后查询/回读路径；允许以网络层确认作为真实成功标准。
+- 已明确新标准：HTTP 200 不等于成功；必须是终态业务请求，且响应中有正向业务语义证据、无负向信号、并能提取业务记录标识。
+- 已修复运行时提交状态：
+  - `saveDraft` / `endSaveDraft` 等强草稿信号优先级高于错误的 `submitted` 标记。
+  - `queryStatus` 失败或缺失时，如果 submit 网络响应具备业务真值和记录 ID，可确认 `draft_saved` 或 `submitted`。
+  - URL 网络提交元数据不再在缺少明确终态证据时默认写入 `completionKind: submitted`。
+- 已修复初始化/流程库发布：
+  - 不再把 direct-link URL 流程强制标记为 `submitted`。
+  - `normalizeDirectLinkPageFlowDefinition` 不再在没有明确证据时默认写入 `completionKind: submitted`。
+- 已验证：
+  - `corepack pnpm --dir apps/api exec jest src/modules/common/submission-status.util.spec.ts src/modules/submission/submission.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest src/modules/delivery-runtime/url-network-submit.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/worker exec jest src/processors/bootstrap.processor.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/worker exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir packages/shared-types build`
+
+## 2026-05-28 16:50 CST runtime probe 二次收敛
+- 这轮先基于任务 `02dafc77-d0ce-447e-9cd5-ae48dc262ec9` 的真实证据继续收敛，不先跑真实 OA 复测。
+- 已确认两个结构性问题：
+  - 字段探针队列在没有 final consolidation 的情况下，会把最近一次真实探测结果丢掉，导致“探过但结果没进入主评估”。
+  - 复杂控件字段即使在浏览器 outcome 中已经表现为 `checkbox/upload/picker/date`，也可能被旧的 `direct_input/structured_value` 显式协议锁死，下一轮继续按错误方式探测。
+- 已完成代码修改：
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.ts`
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`
+  - 对应 spec 文件
+- 本轮通用改动：
+  - `field_probe_queue` 现在增加 `latestProbeExecution`，即使没有 final consolidation，也能把最近一次真实探测执行结果回流到主验证层继续评估。
+  - `retryFieldProbeQueueIfNeeded(...)` 现在优先取 `finalProbeExecution`，缺失时回退到 `latestProbeExecution`。
+  - 复杂控件协议推断改成“真实控件家族优先于陈旧显式协议”，避免 checkbox/upload/picker/date 被旧 `direct_input/structured_value` 锁死。
+  - 默认 `DEFAULT_RUNTIME_PROBE_TIMEOUT_MS` 从 `120000` 提升到 `240000`，原因是最新真实证据表明 SSO 登录和双跳转就可能耗掉接近 120 秒，导致字段探测尚未展开就被统一 timeout 切断。
+- 已通过本地验证：
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+- 下一步：
+  - 重启 `api/web/worker`
+  - 用 `url_example.txt` 再跑一次真实初始化
+  - 对比关注：
+    - `科员请假申请` 是否不再在登录/双跳转后被 120 秒统一超时切断
+    - `西安工程大学用印申请单` 的复选字段探测结果是否真正回流主评估
+    - `信访登记` 的附件与选填字段是否仍被整轮 runtime timeout 吞没
+
+## 2026-05-29 真实初始化阻塞继续收敛
+- 已确认任务 `2688a1ea-206a-46ec-aa5e-17fa89ed51f0` 最终状态不是卡住，而是 `VALIDATION_FAILED`。
+- 当前真实阻塞已收敛为两个通用问题：
+  - `西安工程大学用印申请单`：多选 `用印类型` 存在“部分勾选后提前成功”的风险。
+  - `信访登记`：失败字段会继续复用弱读回 selector，例如读回值只是字段标签本身的 `_format` 输入，导致在错误入口上反复重试。
+- 本轮已完成的通用修正：
+  - `apps/api/src/modules/browser-runtime/playwright-browser-engine.ts`
+    - `choice_group` 的前置多策略写入现在统一要求“整组真实读回验证通过”后才能返回成功。
+    - 若只勾选到部分值，会继续换后续策略，不再把部分命中当完成。
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`
+    - `nextProbePlan` 不再继续沿用“读回值仅等于字段标签、且与请求值不一致”的弱 selector。
+    - 对非日期类文本字段，`_format` selector 在弱读回失败时会被降级，不再默认复用。
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.ts`
+    - 当字段没有任何确定性候选时，即使 `needsLlm=false`，也允许进入受限 ReAct fallback 重新从页面真相中选入口。
+- 本轮已通过本地验证：
+  - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/playwright-browser-engine.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+- 下一步：
+  - 重启服务。
+  - 用 `url_example.txt` 重新发起真实初始化。
+  - 重点观察：
+    - 用印流程 `field_3=用印类型` 是否从 `needs_probe` 进入 `readback_verified`
+    - 信访流程 `field_1/field_8` 是否不再复用 `#field0003_format/#field0007_format`
+## 2026-05-29 15:xx CST API 真值链路修正
+- 修改 `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`：
+  - `buildExecutionResult(...)` 改为先构建首轮 `fieldProbeResults`，再把 probe 真值回写到 `runtimeFieldContracts`，随后用增强后的 contracts 重新计算 `declaredFieldCoverage` 与最终 `fieldProbeResults`。
+  - 新增 `mergeProbeVerifiedFieldContracts(...)`，不再只接纳 `requestVerified + requestPath` 的字段；只要 probe 已 `verified`，且具备 readback/business/system/readonly 证据，就可回写成 publishable runtime contract。
+  - `findFieldValueEvidenceInStatusReadback(...)` 现在通过 `buildStatusReadbackCandidates(...)` 过滤状态结果，递归剔除 `learnedQueryRuntime / expectedFields / executedSteps / stepResults` 等系统自生成字段，避免字段回查自证成功。
+- 修改 `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts`：
+  - 新增用例，验证 `learnedQueryRuntime.expectedFields` 不会被当作真实字段回查证据。
+  - 新增用例，验证无 request patch 但有 probe/readback 真值的字段仍可升级到 runtime contract。
+- 修改 `url_example.txt`：把 `信访登记` 样例中的 `登记耽误` 修正为 `登记单位`，避免测试样例自身漏传字段。
+- 验证通过：
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+
+## 2026-05-29 复杂控件字段级读回增强启动
+- 当前剩余问题不是 submit/query 主链路，而是复杂控件字段值回读证据弱：
+  - `verify_business_record_readback` 只用 `expectedFields` 做整页文本包含判断；
+  - 没有优先按字段 selector/id/name/label/readback 协议定位控件或附近容器；
+  - 多选字段和附件字段容易出现“整页有部分文本/文件名，但无法证明属于该字段”的问题。
+- 本轮计划先改通用读回层：
+  - `mergeDynamicReadbackExpectedFields(...)` 给 verifier 传入控件类型、协议、selector/id/name/readbackPath 等上下文；
+  - `VERIFY_BUSINESS_RECORD_READBACK_SCRIPT` 先按字段目标 DOM/控件/语义容器采样，再保留 document.text 弱兜底；
+  - API 验证层继续只接受字段值全量命中，避免部分多选或整页杂讯变成伪成功。
+
+## 2026-05-29 复杂控件字段级读回增强完成
+- 已完成通用读回增强，不写任何流程/系统/字段名特判：
+  - 动态 queryStatus 回读步骤现在会携带字段 `controlType/multiple/selector/id/name/readbackPath/interactionProtocol/readbackProtocol`；
+  - `verify_business_record_readback` 会先按字段目标控件、控件附近语义容器读取值；
+  - 若没有目标控件命中，会尝试“字段标签附近文本”作为字段级证据；
+  - 对 `choice/file/upload/select/checkbox/radio/picker` 等复杂字段，不再使用无标签上下文的整页文本作为字段证据，避免附件名或选项文本出现在页面别处时伪成功；
+  - 多值字段仍要求所有期望值同时命中，避免多选只读回一项却被当完成。
+- 已通过本地验证：
+  - `corepack pnpm --dir apps/api exec jest --config jest.config.js src/modules/browser-runtime/browser-evaluate-builtin-registry.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest --config jest.config.js src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+- 尚未执行真实初始化复测；下一步可在用户确认后重启服务并跑 `url_example.txt`，观察用印多选、信访附件/选项字段是否从 `field_verification_incomplete` 收敛。
+
+## 2026-05-29 22:51 CST 真实初始化复测记录
+- 启动方式：`node scripts/dev.js --mode=start --apps=api,web,worker`。
+- 健康检查：
+  - API `/api/v1/health` 返回 `ok`，database/redis/worker 均为 `ok`。
+  - nginx `http://127.0.0.1/` 返回登录页 307，不再是 502。
+- 测试入口：`node .tmp/run-local-url-bootstrap.js /root/BPM_Agent/url_example.txt`。
+- 本次 job：
+  - `bootstrapJobId = b4c4900a-bcac-4546-a546-180b17d7a3d8`
+  - `queueJobId = d7480b76-b1f2-407f-905d-d92864f8b21d`
+- 终态：
+  - `status = VALIDATION_FAILED`
+  - `currentStage = VALIDATION_FAILED`
+  - `lastError = 当前批次仅部分流程通过真实运行验证。为避免部分发布造成伪可用，全部流程保持阻断并继续补齐验证。`
+- 流程级结果：
+  - `科员请假申请 / flow_5773afc6`：passed，5/5 字段 verified，query evidence 成立。
+  - `西安工程大学用印申请单 / flow_fe0e50d9`：passed，3/3 字段 verified；`用印类型` 已从阻断项收敛，业务回查补足多选字段证据。
+  - `信访登记 / flow_e7744a57`：partial，17 个字段中 14 个 verified，3 个仍需 probe：`field_1 登记人`、`field_3 材料附件`、`field_8 信访日期`。
+- 关键失败证据：
+  - `登记人` 命中 `#field0003_format`，读回值是字段标签“登记人”，不是请求值“刘兴伟”。
+  - `信访日期` 命中 `#field0007_format`，读回值是字段标签“信访日期”，不是请求值 `2026-04-25`。
+  - `材料附件` 有 upload binding，但 uploaded listing 读回为页面配置/杂讯文本，未读到 `材料附件.pdf`。
+- 本次测试结论：
+  - 复杂字段读回增强没有造成伪成功，整批次仍因未全量验证而阻断发布。
+  - 相比上轮，`西安工程大学用印申请单` 多选字段已不再阻断。
+  - 剩余问题集中在 `信访登记` 的格式化展示节点误绑定和附件上传后列表读回定位。
+
+## 2026-05-30 通用字段验证修复启动
+- 本轮接手后确认当前目标不是降低初始化标准，而是修复验证层遗漏真实业务证据和误采弱 DOM 证据的问题。
+- 待修复的通用问题：
+  - 终态 submit 由多请求组成时，字段值可能出现在 `submitCaptureEvents` 的中间业务请求中，当前只检查最终 selected request 会漏判。
+  - `_format` / 标签展示节点可能被当成真实输入/读回节点，导致读回值等于字段标签却参与后续探测。
+  - 多个声明字段共用同一个弱 selector 时，不能仅凭该 selector 发布字段契约，必须有独立强网络或读回证据。
+  - 字段探测队列如果没有 final/latest execution，当前可能丢失尝试记录，诊断看起来像没有探测过。
+- 本轮约束：不写流程、字段、学校系统或测试样例定制逻辑；真实初始化测试等用户明确要求后再跑。
+
+## 2026-05-30 通用字段验证修复完成
+- 已修改 `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`：
+  - 字段 request evidence 现在会同时检查最终请求和 `submitCaptureEvents/submitCaptureCandidates` 中的捕获请求。
+  - 捕获请求支持 `fields/rawBody/query/headers` 取证，`rawBody` 支持 JSON 和表单编码解析。
+  - 从捕获请求得到的 evidence 只用于验证字段确实进入网络链路，不会生成不可执行的 `requestPatch`。
+  - 标签回显型读回（读回值等于字段标签且不等于请求值）不再算强读回；覆盖率合并层和字段探针层都已套用该规则。
+  - 多个声明字段共享同一 selector 时，不能再仅靠该 selector 的 DOM readback 放行，必须有业务网络/回读等更强证据。
+  - 字段探针队列即使没有 `finalProbeExecution/latestProbeExecution`，也会把尝试记录回灌到 `probeAttempts`，避免诊断显示“没有探过”。
+- 已新增回归测试：
+  - 捕获到的中间提交请求可验证字段值。
+  - 捕获请求体中的附件文件名可作为字段网络证据。
+  - 标签回显不能作为强读回。
+  - 共享 selector 不能作为多个字段的独立 DOM 验证。
+  - 无最终执行结果的字段探针队列仍保留尝试记录。
+- 已通过验证：
+  - `corepack pnpm --dir apps/api exec jest --config jest.config.js src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+- 本轮未执行真实业务初始化复测。
+
+## 2026-05-30 真实初始化复测结果
+- 已按正式 `start` 模式重新 build 并启动 `api/web/worker`，避免用旧 `dist` 产物复测。
+- 复测入口：`node .tmp/run-local-url-bootstrap.js /root/BPM_Agent/url_example.txt`。
+- 本次 job：`54a06711-3167-43df-8b7b-e3648190c386`，queue job：`73dc82d0-92f4-4852-b2b1-15c57802169e`。
+- 终态：`VALIDATION_FAILED`，原因仍是“仅部分流程通过真实运行验证，为避免部分发布造成伪可用，全部流程保持阻断”。
+- 结果：
+  - `flow_5773afc6 / 科员请假申请`：通过。
+  - `flow_fe0e50d9 / 西安工程大学用印申请单`：通过。
+  - `flow_e7744a57 / 信访登记`：部分通过，17 个字段中 11 个 verified，6 个 needs_probe。
+- 与上次相比：
+  - `材料附件` 已 verified，网络/业务证据成立。
+  - `信访日期` 已 verified，网络/业务证据成立。
+  - `信访登记` 剩余阻断从上次 3 个旧问题变成 6 个字段契约稳定性问题，主要来自 selector 不唯一和标签/结构化读回不能形成可发布契约。
+- 当前剩余未验证字段：
+  - `登记人`：读回值仍为字段标签“登记人”，不是样例值“刘兴伟”。
+  - `登记部门`：写入/读回值匹配，但 selector 为 `#field0003`，与其他字段存在共享绑定，不能作为稳定独立契约。
+  - `登记单位`：写入/读回值匹配，但 selector 同为 `#field0003`，且 LLM repair 日志显示没有安全候选能直接定位“登记单位”。
+  - `信访标题`、`信访人诉求`：读回值匹配，但 selector 是泛化 `input:nth-of-type(1)` 路径，缺少稳定字段身份。
+  - `问题发生地`：读回值匹配，但 selector 是泛化 `textarea:nth-of-type(1)` 路径，缺少稳定字段身份。
+- 复测中还观察到 API stderr 有 Tesseract OCR 语言包加载失败提示；该问题未直接导致本次 job fail，但会影响 OCR 兜底稳定性。
+
+## 2026-05-30 02:48 CST 删除默认字段后的真实初始化复查
+- 用户已从 `url_example.txt` 的信访登记样例中删除 `登记人 / 登记部门 / 登记单位`。
+- 重新真实初始化 job：`d18a4db5-d2d6-41a5-a893-406e06ce8c47`。
+- 终态：`VALIDATION_FAILED`，原因仍是同批次只有部分流程通过，为避免伪可用阻断发布。
+- 结果：
+  - `flow_5773afc6 / 科员请假申请`：passed，5/5 字段 verified。
+  - `flow_fe0e50d9 / 西安工程大学用印申请单`：passed，3/3 字段 verified。
+  - `flow_e7744a57 / 信访登记`：partial，14 个字段中 11 个 verified，3 个 needs_probe。
+- 删除字段效果：
+  - `登记人 / 登记部门 / 登记单位` 不再出现在字段、步骤、测试样例和阻断项中。
+- 当前剩余阻断字段：
+  - `信访标题`
+  - `信访人诉求`
+  - `问题发生地`
+- 关键证据：
+  - 终态请求包含真实 `saveOrUpdate` 和 `saveDraft`，不是按钮未点击。
+  - `saveOrUpdate.rawBody` 中不包含 `信访标题示例 / 信访人诉求示例 / 问题发生地示例`，但包含 `张三 / 谈合作 / 材料附件.pdf`。
+  - `fieldProbeResults` 中这 3 个字段 `requestVerified=false`、`businessVerified=false`、`readbackVerified=false`，阻断原因为 `runtime_field_lacks_strong_verification`。
+  - 浏览器 `fieldOutcomes` 显示这 3 个字段 DOM 读回匹配，但 selector 与其他字段共享：普通文本字段共用同一个 `input:nth-of-type(1)` 路径，文本域字段共用同一个 `textarea:nth-of-type(1)` 路径。
+  - `runtime_patch:flow_e7744a57` 只生成 11 个可发布字段补丁，未生成这 3 个字段的补丁。
+- 结论：
+  - 本次失败不是模板中三个默认字段导致。
+  - 剩余失败根因是字段探针只能证明页面 DOM 被写入，不能证明这些字段写入了业务系统真实 `formmain_0650` 数据模型；因此 gate 正确阻断，没有伪发布。
+
+## 2026-05-30 字段探针真实请求证据修复
+- 本轮按通用方案修复，未写流程名、字段名、学校系统 URL 或具体 `field00xx` 特判。
+- 修改 `BootstrapRuntimeFieldProbeExecutorService`：
+  - 字段探针如果捕获到最终提交请求，不再因为 DOM readback 成功就确认字段。
+  - 只有字段值真实出现在捕获到的提交请求目标中，才把该 probe candidate 视为 confirmed。
+  - probe attempt 详情新增 `requestVerified / requestPath / submitRequestObserved`，便于后续诊断“页面填了但请求没带上”的场景。
+  - 下一轮探针候选支持携带 `elementRef`，优先用元素引用避免重复命中泛化 selector。
+- 修改 `BootstrapRuntimeProbeValidationService`：
+  - `nextProbePlan.candidateHints` 透传上一次真实执行的 `elementRef`。
+  - 请求值匹配收紧，不再允许 `expected.includes(actual)` 这类短值误判；例如请求里只有 `1` 不能证明手机号 `13800000000` 已进入请求。
+- 新增回归测试：
+  - DOM 读回成功但最终业务请求缺少字段值时，字段探针不能确认。
+  - 短值包含关系不能作为 request evidence。
+- 已通过验证：
+  - `corepack pnpm --dir apps/api exec jest --config jest.config.js src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest --config jest.config.js src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+  - `git diff --check -- apps/api/src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.ts apps/api/src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.spec.ts apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts`
+- 尚未重新跑真实初始化；下一步如果用户同意，可重启服务后用 `url_example.txt` 复测，观察 `信访标题 / 信访人诉求 / 问题发生地` 是否能进入最终 `saveOrUpdate` 请求。
+
+## 2026-05-30 04:26 CST 字段复探证据回流与批次失败列表修复
+- 已修改 `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`：
+  - `buildFieldProbeResults(...)` 新增消费整轮 `probeAttempts`，把字段队列复探成功后的 `requestVerified / readbackVerified / queryPacketSuccess` 归一化为字段级强证据。
+  - shared-selector 冲突判断从“仅 selector”升级为“selector + elementRef/fieldId/fieldName 更强身份优先”，避免多个字段共用通用 selector 时把已唯一命中的字段继续误判为 `needs_probe`。
+- 已修改 `apps/worker/src/processors/bootstrap.processor.ts`：
+  - `failedProcessCodes` 不再通过“批次 publish gate 的 allow list”反推，而是直接基于最终 `validationSummary.validationResults.overall !== passed` 生成。
+  - 解决 mixed batch 下 `validation_decision:runtime_outcome` 把已通过流程也记成失败的问题。
+- 新增回归测试：
+  - `bootstrap-runtime-probe-validation.service.spec.ts`
+    - shared selector 但具备更强唯一字段身份时允许通过
+    - queue field-probe 确认成功后必须升级字段为 `verified`
+  - `bootstrap.processor.spec.ts`
+    - 整批阻断时 `failedProcessCodes` 只记录真实阻断流程
+- 已验证通过：
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/worker exec jest src/processors/bootstrap.processor.spec.ts --runInBand`
+- 下一步：
+  - 重启 `api/web/worker`
+  - 重新执行 `node .tmp/run-local-url-bootstrap.js /root/BPM_Agent/url_example.txt`
+  - 检查 `validation_decision:pre_publish`、`validation_decision:runtime_outcome`、`field_probe:*:runtime_result` 是否真正收敛到只剩真实阻断。
+
+## 2026-05-30 检修与结果落地链补齐
+- 已完成检修：确认 `fieldContracts / flowBlueprint` 已在 API probe result 中生成，但原先只停留在结果层，没有完整进入 worker 发布契约和流程库 runtimeValidation 读入链。
+- 已修改：
+  - `apps/worker/src/bootstrap-runtime/contracts/bootstrap-runtime.types.ts`
+  - `apps/worker/src/bootstrap-runtime/bootstrap-orchestrator.service.ts`
+  - `apps/worker/src/bootstrap-runtime/bootstrap-publisher.service.ts`
+  - `apps/api/src/modules/process-library/process-library.service.ts`
+  - `apps/worker/src/bootstrap-runtime/bootstrap-publisher.service.spec.ts`
+- 已补齐：
+  - `runtime_contract` 顶层现在携带 `fieldContracts` 和 `flowBlueprint`
+  - `process-library` 的 `runtimeValidation.runtimeContract` 现在也携带 `fieldContracts` 和 `flowBlueprint`
+- 已验证：
+  - `corepack pnpm -C /root/BPM_Agent/apps/worker exec jest --runInBand src/bootstrap-runtime/bootstrap-publisher.service.spec.ts`
+  - `corepack pnpm -C /root/BPM_Agent/apps/api exec tsc --noEmit`
+
+## 2026-05-30 字段复探结果收敛与 worker 透传修复
+- 本轮先查清了真实任务 `d0404746-57a6-46bd-871c-3647f6f4aeeb` 的最终状态和产物，不再盲改：
+  - `bootstrap_jobs` 实际已从 `VALIDATING` 正常收尾到 `VALIDATION_FAILED`，不是主任务卡死。
+  - `runtime_contract:pre_publish` 已生成，但顶层 `fieldContracts` 仍为空。
+  - `runtime_evidence:runtime_validation` 中 `flow_e7744a57 / 信访登记` 被判为 `14/14 needs_probe`，与前面多轮 `field_probe:*:runtime_result` artifact 不一致。
+- 已确认两个具体断链：
+  - API 侧字段复探后，如果最后一次单字段探针触发新的 `submit:initialize` 超时，会把初始整单真实成功结果整体覆盖掉，导致前面真实 submit/query 证据丢失。
+  - worker 侧 `ProcessValidationResult` 没有承接 `fieldContracts / flowBlueprint`，所以即便 API result 已生成，发布桥接与字段级 artifact 也拿不到。
+- 已修改：
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`
+    - 在 `validatePageFlowRuntime(...)` 中新增“初始整单执行 + 字段复探执行”合并逻辑。
+    - 当满足“初始整单 submit 成功、字段复探存在 confirmed 字段、最后一次 refined submit 失败”时，保留初始整单真值，不再让单字段探针失败覆盖整单真实结果。
+    - 同时把字段复探阶段新增的 `fieldOutcomes / filledFields / fieldProbeAttempts / submitCaptureEvents / submitCaptureCandidates / definition` 合并回初始整单 metadata，用于后续统一建模与 gate 判定。
+  - `apps/worker/src/processors/bootstrap.processor.ts`
+    - `ProcessValidationResult` 新增 `fieldContracts / flowBlueprint`。
+    - 页流 runtime probe 结果写入 `validationResults` 时，正式透传 `fieldContracts / flowBlueprint`。
+    - `persistRuntimeFieldProbeResults(...)` 写字段级 `runtime_result` artifact 时，也把整轮 `fieldContracts / flowBlueprint` 一并带入，避免字段 artifact 与运行时合同断裂。
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts`
+    - 新增回归：`preserves successful initial submit truth when confirmed field probe later times out`
+  - `apps/worker/src/processors/bootstrap.processor.spec.ts`
+    - 补充 `fieldContracts / flowBlueprint` 透传到字段级 artifact 的断言。
+- 已通过本地验证：
+  - `corepack pnpm -C /root/BPM_Agent/apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm -C /root/BPM_Agent/apps/worker exec jest src/processors/bootstrap.processor.spec.ts --runInBand`
+  - `corepack pnpm -C /root/BPM_Agent/apps/api exec tsc --noEmit`
+  - `corepack pnpm -C /root/BPM_Agent/apps/worker exec tsc --noEmit`
+- 下一步：
+  - 重启当前 `api/web/worker`
+  - 用 `url_example.txt` 再跑一次真实初始化
+  - 对比 `flow_e7744a57` 是否仍被最后一次单字段探针失败整体冲回 `14/14 needs_probe`
+
+## 2026-05-31
+- 深挖真实初始化任务 `b2fd54d2-acb7-4880-a867-f4355c5bf2cf`，未改代码，仅做源码与数据库/artifact 对位。
+- 读取并核对了以下关键链路：
+  - `apps/worker/src/processors/bootstrap.processor.ts`
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.ts`
+  - `apps/api/src/modules/browser-runtime/browser-task-runtime.ts`
+  - `apps/api/src/modules/browser-runtime/browser-evaluate-builtin-registry.ts`
+- 当前已确认三条核心事实：
+  - `信访登记` 真实 runtime 已执行，不是伪运行；问题在字段契约闭环
+  - 字段复探事件没有稳定回流到字段级 artifact，导致 13 个字段统一落成 `runtime_field_not_observed`
+  - 动态回查 `expectedFields.label` 发生业务语义漂移，进一步污染字段读回对账
+- 当前未改动业务代码，下一步可直接根据这三条链路给出修复方案，而不是继续泛泛测试。
+- 继续下钻后，又确认一个更直接的失败机制：
+  - 字段复探队列实际只探了 `field_4/6/7/13`
+  - `mergeFieldProbeRefinedExecution(...)` 在 `hasConfirmedFieldProbe=false` 时会直接采用 `refinedExecution.execution`
+  - 导致初始整单 execution 中的大量字段证据被最后一次单字段复探 execution 覆盖
+  - 这解释了为什么最终会出现“只有少数字段留痕，其余字段全部退化为 runtime_field_not_observed”
+- 已完成第一轮通用修复并通过局部回归：
+  - `mergeDynamicReadbackExpectedFields(...)` 现在优先使用定义中的声明字段名，不再让动态回查候选覆盖用户初始化字段名。
+  - `mergeFieldProbeRefinedExecution(...)` 现在无论 refined submit 是否成功，都会先把 refined extractedValues 合并回 initial execution，再决定 queryResult 的取舍；不再让失败或部分成功的单字段复探覆盖掉整单证据。
+  - 新增两条单测：
+    - 动态回查 expectedFields 保留声明字段名
+    - refined field probe execution 不再冲掉 initial execution 的 fieldOutcomes / submitCaptureEvents
+  - 已验证：
+    - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+    - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+- 对初始化 runtime 做了反证式结构审查，目标是确认“当前方案是否真能避免继续反复踩回同类问题”。
+- 已确认最大结构性问题不是某个字段或某个页面，而是字段复探默认重复执行完整终态提交。
+- 已形成正式重构方向：
+  - 整单层只验证真实业务可达。
+  - 字段层默认只做局部交互/中间请求/读回验证。
+  - 聚合层统一单一字段状态机。
+  - 批次层拆分 `runtime_reachable` 与 `contract_complete`。
+- 已把这一轮反证结论和反例边界追加进 `findings.md`，作为后续真正动代码时的设计基线。
+
+## 2026-05-31 start 模式运行产物排查
+- 已对比 `apps/worker/src` 与 `apps/worker/dist`，确认当前正在运行的 `start` 模式 worker 仍在吃旧的 `dist/main.js` 产物。
+- 直接证据：
+  - `apps/worker/src/bootstrap-runtime/bootstrap-publisher.service.ts` 已包含 `runtimeReachableFlowCodes / contractIncompleteFlowCodes / runtimeReachable / contractComplete`。
+  - 但 `apps/worker/dist/bootstrap-runtime/bootstrap-publisher.service.js` 仍是旧逻辑：`blockedFlowCodes = 所有未 publishable 流程`，且没有新真值字段。
+  - `apps/worker/dist/bootstrap-runtime/agents/critic.agent.js` 也仍是旧逻辑：只按 `publishable / blocked` 二分，没有 `runtimeReachable / contractComplete`。
+  - 当前真实初始化任务 `3eca2d4d-4dfe-4af9-a0ff-c9d89058eae9` 产物中出现 `runtimeReachable=null`、`contractComplete=null`，并且 `runtime_contract:pre_publish.blockedFlowCodes` 重新包含已通过流程，与旧 `dist` 行为一致。
+- 结论：
+  - 这次真实任务里“新状态模型没有落到产物”不是源码逻辑回退，而是运行进程未吃到新构建产物。
+- 下一步：
+  - 重建 shared/apps 的 `dist`
+  - 重启 `api/web/worker`
+  - 用 `url_example.txt` 重新发起真实初始化复测
+
+## 2026-05-31 真实真值链与字段 artifact 收口
+- 针对最近真实初始化任务 `f9e090ff-415c-41a2-bddc-ec5dbaac3a6a` 继续做源码与 artifact 对位，已确认本轮剩余阻断至少有 3 个结构点：
+  - `collectBusinessRecordEvidence(...)` 会把 `submitResult.submissionId / candidateCorrelationRecordIds` 等再次并回 `recordIds`，即使这些值是内部派生的 `RPA-*` 编号，也可能污染“真实业务记录已确认”链路。
+  - `field_probe:*:runtime_result` artifact 里很多字段仍停留在初始 `fieldProbeResults`，没有吸收字段复探后的最终 `fieldContracts / probeAttempts` 真相，导致 artifact 看起来像“没探过”。
+  - `CriticAgent` 在“部分流程可发布、部分流程仅 runtimeReachable 但 completeness 不完整”时，`decision=pass` 却仍输出“所有候选流程均已通过运行验证与 completeness gate”，文案与终态语义矛盾。
+- 已完成源码修正：
+  - `apps/api/src/modules/common/submission-status.util.ts`
+    - `hasConfirmedStatusQueryBusinessTruth(...)` 现在要求状态查询结果里出现的是“外部业务记录标识”，内部派生的 `RPA-* / RPA-BROWSER-* / VISION-*` 编号不再被当作业务真值。
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts`
+    - `collectBusinessRecordEvidence(...)` 只汇总外部业务记录标识，不再把内部派生 `submissionId` 或 `candidateCorrelationRecordIds` 并进最终 `recordIds`。
+  - `apps/worker/src/processors/bootstrap.processor.ts`
+    - `persistRuntimeFieldProbeResults(...)` 现在会用 `fieldContracts + scoped probeAttempts` 重新校正字段级 `fieldProbe`，避免字段 artifact 停留在初始旧状态。
+  - `apps/worker/src/bootstrap-runtime/agents/critic.agent.ts`
+    - “部分可发布”场景下的 `reason` 改为准确描述“多少流程已通过 gate、多少流程仍 runtimeReachable 但 completeness 未补齐”，不再误报“全部通过”。
+- 已补充并通过回归：
+  - `apps/api/src/modules/common/submission-status.util.spec.ts`
+    - 新增：内部 `RPA-*` 编号不会被当作状态查询 business truth。
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts`
+    - 新增：`collectBusinessRecordEvidence(...)` 忽略内部派生业务编号。
+  - `apps/worker/src/bootstrap-runtime/bootstrap-runtime-gate.spec.ts`
+    - 新增：部分可发布时 `CriticAgent.reason` 不再声称“所有流程均通过”。
+  - `apps/worker/src/processors/bootstrap.processor.spec.ts`
+    - 新增：字段 runtime artifact 优先反映最终 `fieldContracts` 真相，而不是旧 `fieldProbeResults`。
+- 本地验证已通过：
+  - `corepack pnpm --dir apps/api exec jest src/modules/common/submission-status.util.spec.ts src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/worker exec jest src/bootstrap-runtime/bootstrap-runtime-gate.spec.ts src/processors/bootstrap.processor.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/worker exec tsc -p tsconfig.json --noEmit`
+- 当前还没做新的真实 OA 初始化复测。
+- 下一步：
+  - 重启实际运行中的 `api/web/worker`
+  - 用 `url_example.txt` 重新跑真实初始化
+  - 核对 `flow_e7744a57` 是否从“伪业务真值 + 旧字段 artifact”切回真实状态
+
+## 2026-06-03 提交执行慢/失败启动点定位
+- 针对提交 `1dd9b5df-fcfc-43b5-8de5-049b51d77031`，查询 DB 确认状态为 `failed`，`oaSubmissionId` 为空，事件只有 `created` 和 `submit_failed`。
+- 失败错误为 Playwright `browserType.launch` 180 秒超时，说明慢点发生在浏览器启动握手，不是业务系统提交或字段填写返回失败。
+- 新增临时诊断脚本 `.tmp/trace-submit-launch-points.ts`，只执行启动点和安全 `goto`，不执行 `capture_form_submit`，避免触发“保存待发”。
+- 诊断复测结果：
+  - portal SSO bridge launch 成功，约 1599ms。
+  - URL preflight BrowserTaskRuntime launch 成功，约 211ms。
+  - 3 个安全 `goto` 均成功，到达 OA 新建页。
+- 当前判断：原提交的 3 分半耗时来自实际服务当时浏览器启动握手超时；隔离复测未复现，需后续补生产级 launch 阶段日志、短超时与浏览器启动健康检查，避免一次 launch 卡满 180 秒。
+
+## 2026-05-31 用印类型选择组回归初判
+- 针对用户问题“之前架构不是解决了为什么又遇到”，已对比当前工作区与 `13d8b46` 旧快照。
+- 结论不是旧选择组代码被完整删除，而是旧路径被新强校验包住后暴露出上下文断链：
+  - 旧 `select(...)` 在 `trySelectChoiceOptionsFromCapturedElements / NearAnchor / ByValue / WithinResolvedContainer` 任一路径点击成功后直接返回 `choice_selected`。
+  - 当前 `select(...)` 点击后新增 `verifyChoiceGroupSelection(...)`，只有验证通过才返回；该改动是为了避免伪成功，但要求 frame scope / targetHints / observedState 必须完整。
+  - 最新失败 artifact 中 `field_3/用印类型` 的 `targetHints` 被压成 `[depth_limited]`，导致 `preferredFrameUrl=null`，而候选实际在 `frame-1`，说明新链路把旧路径依赖的 frame 上下文弄丢了。
+  - 当前 page-truth 候选还只像单个 checkbox option 节点，而不是完整选择组模型，验证阶段很容易只看到一个选项或读不全多选状态。
+- 因此回归本质是“旧能点中的选择能力还在，但新架构要求真实验证；验证所需运行时快照/选择组上下文被 sanitize/字段探针收敛链路损坏”，不是应该退回旧的无验证成功标准。
+- 下一步修复应保持严格标准，通用修复两点：保留 runtime 消费用 `finalSnapshot` 完整结构；选择组从 frame scope + 字段标签发现同组 sibling options，并验证所有目标值，而不是依赖单个 option 节点。
+
+## 2026-05-31 选择组回归通用修复
+- 已完成通用修复，不回退到旧的“点到即成功”标准：
+  - `UrlNetworkSubmitService.buildFailureDiagnostics(...)` 中 `preflight.finalSnapshot` 改为完整克隆保留，不再被 `sanitizeStructuredData` 深度压缩成 `[depth_limited]`。
+  - `PageFlowDeliveryService` 的浏览器执行 metadata 保留完整 `finalSnapshot`，避免非 url-network 路径同样丢失 frame scope / targetHints。
+  - `PlaywrightBrowserEngineAdapter.verifyChoiceGroupSelection(...)` 新增两级验证兜底：先从字段标签附近的 DOM 锚点读取目标选项选中状态，再从同一字段组的 captured sibling candidates 合并读回。
+  - captured choice 候选筛选升级为 `fieldKey/label/text/targetHints/frame` 同组过滤，避免把其他 checkbox 混入，也避免只依赖单个选项节点。
+- 已确认生产代码没有新增具体流程/学校/字段硬编码；具体中文业务名只存在既有或新增测试样例里。
+- 已通过聚焦回归：
+  - `corepack pnpm --dir apps/api exec jest src/modules/delivery-runtime/url-network-submit.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest src/modules/delivery-runtime/page-flow-delivery.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/playwright-browser-engine.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+- 当前未执行真实 OA 初始化复测；下一步如需确认业务效果，应重启服务后跑一次真实初始化任务。
+
+## 2026-06-01 去除截图/OCR成功链路
+- 用户明确要求不要用截图/OCR判断字段成功，因为视觉链路不稳定且接近 RPA。
+- 当前代码证据：
+  - `browser-action-executor.ts` 在结构化字段读回失败时会调用元素截图和 OCR，并可将 OCR 匹配结果升级为 `readbackVerified=true`。
+  - 这会让初始化字段成功链路混入视觉证据，与“网络层/结构化验证”目标冲突。
+- 本轮目标：
+  - 去除 OCR 作为字段成功依据。
+  - 不降低校验标准；结构化 DOM 读回失败就暴露失败，由字段协议学习、表单序列化或网络请求差异来补强。
+  - 不写流程/字段/系统硬编码。
+- 已完成：
+  - `BrowserActionExecutor` 不再在结构化读回失败后调用元素截图/OCR，也不再产生 `ocr_visual` 成功证据。
+  - bootstrap 字段证据门禁不再接受 `ocr_visual` 作为 readback protocol。
+  - Runtime agent 协议白名单移除 `ocr_visual`。
+  - shared runtime field readback protocol 类型移除 `ocr_visual`。
+  - 删除未引用的 `browser-ocr-readback.service.ts`，避免后续误接回字段成功链路。
+- 已验证：
+  - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/browser-action-executor.spec.ts src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/worker exec tsc -p tsconfig.json --noEmit`
+- 当前结论：
+  - 后续字段成功只能靠结构化 DOM 状态、表单序列化、网络请求差异和业务响应证据。
+  - 多选/复选框剩余问题应继续走“选项文本 -> DOM 控件 -> 请求字段路径 -> 选中值”的通用映射探测，不再用截图证明选中。
+
+## 2026-06-01 最新失败原因调查
+- 查询最新 bootstrap job：`cd090fe3-792d-41d7-9f32-7255c02bafc3`，状态 `VALIDATION_FAILED`。
+- 导出/读取报告 `.tmp/job-cd090fe3-report.json`，确认 3 个流程中 2 个 passed，`flow_fe0e50d9 / 西安工程大学用印申请单` partial。
+- 定位唯一阻断字段：`field_3 / 用印类型`，原因是 `runtime_field_lacks_strong_verification`。
+- 检查提交捕获事件：业务 `saveOrUpdate` 请求包含 `field0053=1`、`field0054=1` 和附件记录，但当前系统没有证明这两个请求字段对应 `党委公章`、`学校公章`。
+- 检查诊断日志：PlanAgent / ModelingAgent / flow batch LLM 请求均因 402 失败，本轮智能体推理退化为 deterministic fallback。
+- 检查运行进程与构建时间：当前服务跑的是旧 `dist`，报告里的 OCR 回读证据来自旧构建产物；最新源码变更未被本轮真实测试覆盖。
+
+## 2026-06-01 选项级网络绑定修复
+- 已完成通用修复：多选/复选字段的字段探针现在可以把“选项标签/值 -> 请求作用域 -> 请求字段路径 -> 选中值/未选值”保存为 `optionBindings`。
+- 已打通证据链：
+  - shared runtime contract 支持 `requestScope` 与 `optionBindings` 执行。
+  - 字段探针执行器从捕获请求中提取可执行 payload 路径，而不是把诊断路径当成 payload 路径。
+  - API runtime validation 将 option-level bindings 作为 request/business verified 证据回流到 fieldProbeResults、fieldContracts、runtimeFieldContracts。
+  - worker runtime agent 从 fieldProbeResult 恢复 runtimeBinding 时保留 `optionBindings`，避免 API 到 worker 的另一条路径丢证据。
+- 已加启动防护：api/worker 的 `start` 脚本会先检查 `src` 是否比 `dist` 新，防止直接 `pnpm start` 跑旧构建；统一 `scripts/dev.js --mode=start` 仍会先 build。
+- 已验证通过：
+  - `corepack pnpm --dir packages/shared-types build`
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/worker exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-probe-validation.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/worker exec jest src/bootstrap-runtime/bootstrap-runtime-gate.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest src/modules/bootstrap/bootstrap-runtime-field-probe-executor.service.spec.ts --runInBand`
+  - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/browser-action-executor.spec.ts --runInBand`
+  - `node scripts/assert-dist-fresh.js apps/api`
+  - `node scripts/assert-dist-fresh.js apps/worker`
+- 已检查生产代码未新增具体流程、学校、字段名、选项名硬编码；具体中文业务名和 `field0053/field0054` 只出现在测试样例中。
+- 本轮未执行真实 OA 初始化复测，避免未确认时消耗外部系统资源；下一步需要重启/正式启动最新构建后再跑真实初始化确认。
+- 2026-06-03 11:50 CST
+  - 继续处理用户明确的新目标：不是缩短 180000ms，而是修复 Playwright 启动握手卡死后系统无自愈的问题。
+  - 核对当前源码，确认此前新增的 `playwright-launch-manager.ts` 还未真正接入两个生产启动点。
+  - 已完成生产代码接线：
+    - `apps/api/src/modules/browser-runtime/playwright-browser-engine.ts`
+    - `apps/api/src/modules/delivery-runtime/url-portal-sso-bridge.service.ts`
+    - `apps/api/src/modules/delivery-runtime/url-delivery-bootstrap.service.ts`
+    - `apps/api/src/modules/delivery-runtime/url-delivery.agent.ts`
+  - 启动管理器当前行为：
+    - 启动时加唯一 marker。
+    - watchdog 超时后清理该 marker 对应 Chromium 进程树。
+    - retry 后继续尝试启动。
+  - 新增单测 `apps/api/src/modules/browser-runtime/playwright-launch-manager.spec.ts`，覆盖“首次卡死 -> 清理 -> 第二次成功”。
+  - 修复了两处回归：
+    - TypeScript 将 guard options 收窄成仅 `timeout/args`，已显式声明返回 `Record<string, any>`。
+    - `url-portal-sso-bridge.service.spec.ts` 的错误断言已改为包含原始错误文本，而不是要求完全等值，因为现在外层会附带“重试后失败”的上下文。
+  - 已验证通过：
+    - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+    - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/playwright-launch-manager.spec.ts src/modules/browser-runtime/playwright-browser-engine.spec.ts src/modules/delivery-runtime/url-portal-sso-bridge.service.spec.ts --runInBand`
+  - 当前状态：
+    - 启动卡死问题已在通用启动层完成修复和本地验证。
+    - 尚未执行新的真实业务提交复测；如继续，需要重启到最新构建后观察 runtime 日志中 `playwright_browser_launch_*` 事件。
+- 2026-06-03 13:40 CST
+  - 查询用户最新提交慢/失败问题。
+  - 最新失败 submission: `97d3058b-1567-40a3-b2f6-217c63f23463`，流程 `信访登记`。
+  - DB 时间线：
+    - `created`: `2026-06-03 05:14:53.477 UTC`
+    - `submit_failed`: `2026-06-03 05:16:06.590 UTC`
+    - 总耗时约 73 秒。
+  - 失败错误：
+    - `Playwright chromium launch failed after 2 attempt(s) for portal_sso_bridge: playwright_launch_watchdog_timeout:portal_sso_bridge:35000ms`
+  - 业务侧证据：
+    - `oaSubmissionId` 为空。
+    - `submitResult` 为空。
+    - `submission_statuses` 为空。
+    - 说明没有进入真实业务系统提交阶段。
+  - 环境/契约核对：
+    - 模板 runtime 中 `headless:false`。
+    - API 进程环境存在 `DISPLAY=localhost:11.0`。
+    - portal SSO bridge 当前会因此尝试启动有头浏览器。
+    - headless 最小启动探测成功，耗时约 1.986 秒。
+    - headed 最小启动探测失败，Playwright 提示没有可用 XServer。
+  - 当前结论：
+    - 慢是两次 portal SSO bridge 有头 Chromium 启动 watchdog 超时叠加导致。
+    - 失败是提交前 SSO 浏览器没启动成功，不是业务表单字段或保存待发失败。
+  - 后续修复方向：
+    - portal SSO bridge 的 headless 判定需要与 BrowserSessionManager 对齐，正式服务端默认/强制 headless。
+    - 初始化产出的 `headless:false` 不能在没有 XServer 的正式服务端直接生效。
+
+- 2026-06-03 14:26 CST
+  - 按用户要求复查“为什么还是失败，反复验证”，本轮未改生产代码。
+  - 最新失败 submission `9947cf7f-a59e-4cbe-a04d-25a2716a8b1e` 与上一条失败 `97d3058b-1567-40a3-b2f6-217c63f23463` 一致：
+    - 均为 `portal_sso_bridge` Chromium 启动两次 watchdog 超时。
+    - 均只产生 `created -> submit_failed`，`oaSubmissionId` 为空，`submission_statuses` 为空。
+  - 已核对发布模板 `28e70ecf-8282-4050-a679-92c6caf8a813 / 信访登记`：
+    - runtime 中 `headless=false`。
+    - API/worker 进程环境存在 `DISPLAY=localhost:11.0`。
+  - 已核对源码与 dist：
+    - 普通 browser runtime 会尊重 `BROWSER_RUNTIME_FORCE_HEADLESS=true`。
+    - `portal_sso_bridge` 当前不会尊重该变量，只因存在 DISPLAY 就允许 headed。
+  - 已做最小 Playwright 探针：
+    - `headless:true` 成功，约 1.7 秒。
+    - `headless:false` 失败，错误明确为缺少 XServer。
+  - 当前结论：
+    - 失败点在提交前 SSO bridge 浏览器启动，不在字段填写、附件上传、保存待发或业务系统落库。
+    - 之前的启动 watchdog 修复已生效，将 180 秒卡死缩短为两次 35 秒后失败，但没有修复 portal bridge 错选 headed 模式。
+  - 下一步修复建议：
+    - 让 `UrlPortalSsoBridgeService.resolveHeadlessMode(...)` 与 `BrowserSessionManager.resolveHeadlessMode(...)` 对齐，服务端可通过 `BROWSER_RUNTIME_FORCE_HEADLESS=true` 强制 headless，并在无可靠图形环境时回退 headless。
+
+- 2026-06-03 14:55 CST
+  - 已按“解决浏览器启动失败本身，不回避问题”的方向完成源码修复。
+  - 本轮改动目的：
+    - 不再让 `portal_sso_bridge` 因初始化产物里的 `headless:false` 和伪 DISPLAY 进入不可用的 headed Chromium 启动分支。
+    - 收敛 browser runtime 与 portal bridge 两套分叉的 headless 决策，避免同类问题反复出现。
+  - 已实施：
+    - 新增通用 `browser-headless-mode.ts`。
+    - `BrowserSessionManager` 与 `UrlPortalSsoBridgeService` 共用同一 headless 解析规则。
+    - 新规则：只有 `BROWSER_RUNTIME_ALLOW_HEADED=true` 且存在显示环境提示时才允许 headed；否则即使流程请求 `headless:false` 也回退为 headless。
+    - 保留 `BROWSER_RUNTIME_FORCE_HEADLESS=true` 最高优先级。
+    - portal bridge 新增 `portal_sso_bridge_headless_mode_resolved` 运行时事件。
+    - browser/vision 结果 metadata 中 `headless` 改为实际 session 运行值。
+  - 已验证：
+    - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/browser-session-manager.spec.ts src/modules/delivery-runtime/url-portal-sso-bridge.service.spec.ts src/modules/browser-runtime/playwright-launch-manager.spec.ts --runInBand`
+    - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+    - `corepack pnpm --dir apps/worker exec tsc -p tsconfig.json --noEmit`
+    - `corepack pnpm --dir apps/api build`
+    - `node scripts/dev.js --mode=start --apps=api,web,worker`
+    - 健康检查 `http://127.0.0.1:3001/api/v1/health/ready` 通过。
+    - 最小复验：模拟 `DISPLAY=localhost:11.0` 且 `requestedHeadless=false`、未配置 `BROWSER_RUNTIME_ALLOW_HEADED`，resolver 返回 `headless=true`，Chromium 启动成功，耗时约 1.678 秒。
+  - 当前状态：
+    - 新服务已运行在 `.logs/runs/2026-06-03-064949_start_api-web-worker`。
+    - 本轮已解决“服务端错误选择 headed Chromium 导致 portal SSO bridge 启动失败”的结构性问题。
+    - 尚未在本轮执行真实业务提交流程复测；如继续，需要提交一次真实 `信访登记`，确认失败点是否已推进到浏览器启动之后。

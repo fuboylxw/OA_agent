@@ -94,7 +94,7 @@ export class VisionDeliveryService {
         sessionId: result.sessionId,
         entryUrl: pageFlow!.definition.platform?.entryUrl,
         jumpUrl: ticket.jumpUrl,
-        headless: input.context.runtime.headless !== false,
+        headless: result.headless,
       },
       message,
     });
@@ -193,7 +193,7 @@ export class VisionDeliveryService {
         sessionId: result.sessionId,
         entryUrl: pageFlow!.definition.platform?.entryUrl,
         jumpUrl: ticket.jumpUrl,
-        headless: input.context.runtime.headless !== false,
+        headless: result.headless,
       },
       message,
     });

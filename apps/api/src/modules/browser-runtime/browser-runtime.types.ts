@@ -195,6 +195,7 @@ export interface BrowserSessionRecord {
   provider: string;
   requestedProvider: string;
   browserExecutablePath?: string;
+  runtimeObserver?: RuntimeExecutionObserver;
   storageState?: Record<string, any> | string;
   cookies?: Array<Record<string, any>>;
   cookieHeader?: string;
@@ -212,6 +213,7 @@ export interface BrowserTaskRunResult {
   sessionId: string;
   provider: string;
   requestedProvider: string;
+  headless: boolean;
   snapshots: BrowserPageSnapshot[];
   finalSnapshot?: BrowserPageSnapshot;
   executedSteps: PageFlowExecutedStep[];

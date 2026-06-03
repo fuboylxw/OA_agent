@@ -1,6 +1,247 @@
 # Findings: 数据库表结构审计
 
-# Findings: 数据库表结构审计
+## 2026-05-29 最新复测结论（22:51 CST）
+- 真实初始化任务 `b4c4900a-bcac-4546-a546-180b17d7a3d8` 最终状态为 `VALIDATION_FAILED`，不是服务故障，发布门禁因“仅部分流程通过”阻断，0 个流程发布。
+- 当前已通过真实运行验证的流程：
+  - `科员请假申请 / flow_5773afc6`：5/5 字段 verified，query evidence 成立。
+  - `西安工程大学用印申请单 / flow_fe0e50d9`：3/3 字段 verified；之前阻断的 `用印类型` 已不再阻断，业务回查补足多选字段证据。
+- 当前唯一阻断流程是 `信访登记 / flow_e7744a57`：
+  - 字段总数 17，verified 14，needs_probe 3。
+  - 未验证字段：`field_1 登记人`、`field_3 材料附件`、`field_8 信访日期`。
+- 本次失败的直接证据：
+  - `登记人` 命中 `#field0003_format`，读回值为字段标签“登记人”，不是请求值“刘兴伟”。
+  - `信访日期` 命中 `#field0007_format`，读回值为字段标签“信访日期”，不是请求值 `2026-04-25`。
+  - `材料附件` 有 upload binding，但 uploaded listing 读回是页面配置/杂讯文本，没有读到 `材料附件.pdf`。
+- 结论：
+  - 多选字段问题已有改善，但仍需警惕“DOM 初次读回不完整、业务回查补足”的判定路径。
+  - 剩余核心问题是通用字段定位和字段级读回绑定：格式化展示节点不能当真实值节点，附件上传入口和上传后文件列表必须绑定为同一字段契约。
+- 进一步交叉验证：
+  - `信访登记` 中多个已通过字段共享同一个 selector，说明不是单字段偶发问题，而是字段绑定模型仍不干净。
+  - `field_2 登记部门`、`field_4 登记日期`、`field_5 登记单位` 都绑定到 `#field0003`。
+  - `field_7 信访标题`、`field_9 信访人姓名`、`field_10 联系电话`、`field_11 信访人诉求` 共享同一条 `input:nth-of-type(1)` 长 selector。
+  - `field_16 上访内容`、`field_17 问题发生地` 共享同一条 `textarea:nth-of-type(1)` 长 selector。
+  - 本次 `fieldProbeSummary.needsProbeFields = 3`，但 `probeSummary.fieldProbeAttempts = 0`，数据库中也未出现 `field_probe_queue` artifact；说明未验证字段没有进入二次逐字段重探，问题停在首轮 runtime 结果与 critic gate。
+- 新的核心判断：
+  - 当前失败不是认证、启动、LLM 解析流程数量、业务保存主请求的问题。
+  - 当前失败主要是“字段真实 DOM 绑定 / 读回证据 / 二次字段探测调度”三者之间没有形成闭环。
+- 对 `信访登记` 的网络层进一步核对：
+  - 捕获到 4 个提交相关事件：两个 `ajaxAction`、一个 `rest/cap4/form/saveOrUpdate`、一个最终 `collaboration.do?method=saveDraft`。
+  - 真正承载表单字段值的是 `rest/cap4/form/saveOrUpdate` 的 JSON 体，例如 `formmain_0650.field0007 = 2026-04-25`。
+  - 最终终态请求 `saveDraft` 的候选里主要是 `_json_params`、工作流/附件/协同元数据，不完整承载所有业务字段。
+  - 当前 `findFieldValueEvidenceInSubmitRequest(...)` 只检查被选中的 `metadata.request.body/query/headers`，没有把 `preflight.extractedValues.submitCaptureEvents` 中的字段保存请求纳入字段级 request evidence。
+  - 直接结果是：即使网络层已经真实出现 `信访日期=2026-04-25`、`attachment_filename=材料附件.pdf`，字段级验证仍认为 `requestVerified=false`，只能退回 DOM/OCR 读回；DOM 读回失败后字段被判 `needs_probe`。
+- 2026-05-30 修复结论：
+  - 字段 request evidence 已扩展到捕获请求链，能从多请求提交中的中间业务请求验证字段值和附件文件名。
+  - 捕获请求 evidence 不会生成运行时 request patch，避免把不可执行的 `captureEvents.*` 路径发布成写入契约。
+  - 标签回显和共享 selector 被统一视为弱 DOM 证据，不能单独支撑字段发布。
+  - 该结论已由单元测试覆盖，但尚未执行真实初始化复测。
+
+## 2026-05-29 最新真实初始化失败结论
+- 真实初始化任务 `e491713c-5e1a-4eb0-9631-357604371502` 最终状态为 `VALIDATION_FAILED`，`bootstrap_jobs.lastError` 明确指向两条流程：
+  - `西安工程大学用印申请单`
+  - `信访登记`
+- 当前不是服务崩溃或任务未执行，而是 runtime 已执行到 `VALIDATING -> NORMALIZING` 后，被发布前决策层阻断。
+- `科员请假申请` 当前已通过真实运行验证，且业务记录查询回读成功；这说明本轮失败不是全局认证或全局运行时故障。
+- `西安工程大学用印申请单` 的当前真实阻断点已收敛到单字段：
+  - `field_3 / 用印类型`
+  - 证据显示写入协议已识别为 `choice_group`，请求值是 `党委公章, 学校公章`
+  - 但读回只确认到 `党委公章`
+  - 因而 `readbackVerified=false`，`probeStatus=needs_probe`
+- `信访登记` 的当前真实阻断点不是单个 submit 失败，而是字段契约和定位稳定性不足：
+  - `field_1 / 登记人`、`field_3 / 材料附件`、`field_8 / 信访日期` 仍为 `unverified`
+  - critic 明确记录 `仍有 9 个字段的 DOM 绑定不唯一`
+  - 复杂控件真实交互摘要为 `0/6`，说明不是纯文案问题，而是初始化阶段没有稳定拿到真实字段协议
+- 当前结构还有一个明确的错误归因问题：
+  - `apps/api/src/modules/bootstrap/bootstrap-runtime-probe-validation.service.ts` 中，submit 成功但字段覆盖不完整时会返回 `failureType='param_error'`
+  - `apps/worker/src/processors/bootstrap.processor.ts` 又把 `param_error` 当成“用户输入材料问题”
+  - 所以 runtime 探测失败会被错误翻译成“用户传入的初始化材料存在问题”
+- 当前结构还有一个批量决策问题：
+  - `validation_decision:pre_publish` 已明确 `科员请假申请` 可发布、另两条阻断
+  - 但 job 终态仍统一打成 `VALIDATION_FAILED`
+  - `validation_decision:runtime_outcome.failedProcessCodes` 甚至包含已通过的 `flow_5773afc6`
+  - 说明“单流程通过/阻断”和“整批次是否允许发布”在状态模型里被混写了
+
+## 2026-05-29 更深一层根因收敛
+- `西安工程大学用印申请单` 的直接失败原因已经非常明确：
+  - `用印类型` 的写入协议识别为 `choice_group`
+  - 写入动作执行后，读回值只有 `党委公章`
+  - 请求值却是 `党委公章 + 学校公章`
+  - 因此这是“多选字段真实交互/回读不完整”，不是用户模板少写了字段
+- `信访登记` 的 3 个未通过字段存在同一类结构问题：
+  - `登记人` 实际命中到了 `#field0003_format`
+  - `信访日期` 实际命中到了 `#field0007_format`
+  - 这两个 selector 读回出来的不是用户值，而是字段标签文字本身
+  - 说明系统命中了“格式化展示/标签镜像节点”，不是最终真实值节点
+- `材料附件` 的失败也不是“没上传”，而是上传后读回定位错了：
+  - 读回结果是一长串页面杂讯文本，而不是上传文件列表
+  - 说明上传控件真实入口和上传后文件列表展示区没有被稳定绑定成同一字段契约
+- 当前还有一个更深的状态不一致问题：
+  - `field_probe:flow_e7744a57:field_1:runtime_result`、`field_8:runtime_result` 中可以看到 `businessVerified=true` / `readbackVerified=true`
+  - 但这些字段的 `probeStatus` 仍然是 `needs_probe`
+  - 原因不是 artifact 写错，而是 `buildFieldProbeResults(...)` 判定 `verified` 时依赖 `merged.filled===true`
+  - 而 `merged.filled` 来自更早一层 `mergeDeclaredFieldCoverageWithRuntimeEvidence(...)`
+  - 那一层只在 `outcome.readbackVerified===true` 或 publishable contract 成立时才把字段视为 `filled`
+  - 后续 `businessVerified/readbackVerified` 在字段探针层被提升后，不会回流重新提升 `filled`
+  - 结果就是同一个字段会出现“字段探针层已验证，但 coverage 层仍未填充”的结构性分裂
+- 这说明当前不是单个流程特殊，而是初始化链路内部存在“两套真值模型不同步”：
+  - `declaredFieldCoverage.filled`
+  - `fieldProbeResults.probeStatus/readbackVerified/businessVerified`
+- 这也是为什么会出现：
+  - `readbackVerifiedFields = 16`
+  - 但同时 `needsProbeFields = 3`
+  - 并且 critic 仍认为“声明字段未被真实覆盖”
+- `DOM 绑定不唯一` 的来源也不是空泛告警，而是运行时 gate 的聚合结果：
+  - runtime agent 会根据 unresolved field contracts 和 runtime contracts 统计 `conflictingDomBindingFieldCount`
+  - 当前 `信访登记` 中大量字段仍靠弱 identity 或错误 selector 对齐，所以被聚合成 `9 个字段 DOM 绑定不唯一`
+- 归根到底，当前失败并非一个原因，而是三层原因叠加：
+  - 真实交互层：复杂控件或上传/格式化字段没有稳定命中真实值节点
+  - 字段验证层：读回与业务回读证据没有统一回流到 `filled`
+  - 批次决策层：把“系统探测失败”错误翻译成“用户材料错误”
+
+## 2026-05-31 worker 侧状态模型收敛结论
+- 已确认此前还有第二条结构性污染链，不在 API runtime，而在 worker 的 contract / critic / publisher / processor：
+  - `critic` 在“部分流程真实通过、部分流程未通过”的场景下会统一给出 `retry + publishableFlowCodes=[]`
+  - `publisher` 再用“非 publishable 即 blocked”的方式构造 `runtime_contract`
+  - `processor` 最后继续把“所有未 passed 流程”都混进 `failedProcessCodes`
+- 直接后果：
+  - 即使某条流程已经真实可达，也会在 artifact 中被写成：
+    - `publishable=false`
+    - `runtimeVerified=false`
+    - `blocked`
+  - 后续读取 runtime contract 或 runtime outcome 时，就无法区分：
+    - “这条流程本身未跑通”
+    - “这条流程其实已跑通，但整批次因为其它流程未通过而没发布”
+- 本轮已完成的结构修正：
+  - worker 侧 contract 和 critic 增加了两层显式真值：
+    - `runtimeReachable`
+    - `contractComplete`
+  - `blockedFlowCodes` 现在只表示“当前仍缺少真实可达证据”的流程，不再等于“所有未发布流程”
+  - `contractIncompleteFlowCodes` 单独表示“已真实可达，但字段契约/完整性仍未补齐”的流程
+  - `processor` 的 `failedProcessCodes` 现在只包含真正失败/未可达流程，不再误伤“已可达但整批未发布”的流程
+- 同时修正了 worker 侧另一处判定偏差：
+  - `RuntimeAgent` 的强证据判定之前仍会受 `request_binding / filled / requestBound` 等弱证据影响
+  - 现在已与 API 侧收紧规则对齐，只认：
+    - `readback_verified`
+    - `business_verified`
+    - `system_resolved`
+    - `readonly`
+- 这一步的结果不是让更多流程“通过”，而是让 artifact 的真值不再自相矛盾，为后续真实初始化复测提供可用诊断基线。
+
+## 2026-05-31 真实复测产物仍旧值的直接原因
+- 已确认最新真实初始化任务 `3eca2d4d-4dfe-4af9-a0ff-c9d89058eae9` 的异常产物，不是新源码逻辑失效，而是运行中的 `start` 进程仍在使用旧 `dist`。
+- 证据对位：
+  - `apps/worker/src/bootstrap-runtime/bootstrap-publisher.service.ts`
+    - 已实现 `runtimeReachableFlowCodes / contractIncompleteFlowCodes`
+    - `flowContracts[].runtimeReachable / contractComplete`
+    - `blockedFlowCodes` 只表示“仍未真实可达”
+  - 但 `apps/worker/dist/bootstrap-runtime/bootstrap-publisher.service.js`
+    - 仍是旧逻辑：`blockedFlowCodes = 所有未 publishable 流程`
+    - 没有 `runtimeReachableFlowCodes / contractIncompleteFlowCodes`
+    - `flowContracts` 也没有 `runtimeReachable / contractComplete`
+  - `apps/worker/src/bootstrap-runtime/agents/critic.agent.ts` 已实现 `runtimeReachable / contractComplete`
+  - 但 `apps/worker/dist/bootstrap-runtime/agents/critic.agent.js` 仍只按 `publishable / blocked` 二元判断
+- 与真实任务产物完全吻合：
+  - `runtime_evidence.processFindings[].runtimeReachable = null`
+  - `runtime_evidence.processFindings[].contractComplete = null`
+  - `validation_decision:pre_publish.runtimeReachableFlowCodes = []`
+  - `runtime_contract:pre_publish.blockedFlowCodes` 又重新包含 `flow_5773afc6`、`flow_fe0e50d9`
+- 结论：
+- 当前需要先修正运行产物，再继续判定真实初始化剩余的字段探测问题。
+- 否则任何基于当前任务产物的“状态模型是否还错”的分析都会混入旧 `dist` 噪音。
+
+## 2026-05-31 `b2fd54d2-acb7-4880-a867-f4355c5bf2cf` 真实初始化失败深挖结论
+- 本次真实初始化任务最终状态为 `VALIDATION_FAILED`，三条流程结果为：
+  - `flow_5773afc6` 科员请假申请：`passed`
+  - `flow_fe0e50d9` 西安工程大学用印申请单：`passed`
+  - `flow_e7744a57` 信访登记：`partial`
+- `信访登记` 当前不是“没跑真实 runtime”，而是“真实 submit/query 走了，但字段契约没有建立起来”：
+  - `runtime_contract:pre_publish` 中 `runtimeReachableFlowCodes` 已包含 `flow_e7744a57`
+  - 但 `contractIncompleteFlowCodes` 只有 `flow_e7744a57`
+  - `fieldProbeSummary` 为 `verifiedFields=1 / needsProbeFields=13`
+- 已确认 `信访登记` 的字段级问题不是局部 3 个字段，而是除 `field_3=是否匿名` 外其余 13 个字段都没有形成最终可发布字段契约：
+  - `field_3` 是唯一 `businessVerified=true`、`readbackVerified=true`、`matchedRuntimeFieldKey=field_3` 的字段
+  - `field_1/2/4/5/6/7/8/9/10/11/12/13/14` 全部停在 `probeStatus=needs_probe`
+  - 这些字段的统一阻断原因为 `runtime_field_not_observed`
+- 字段级 artifact 进一步证明了“字段复探结果回流不完整”：
+  - 大多数字段的 `field_probe:*:runtime_result` 中 `probeAttemptsLen=11`，只包含整单 `submit/status_query`
+  - `field_4/6/7/13` 的 artifact 里虽然出现了 `fieldProbePhasesInArtifact=2`
+  - 但 `runtimeAttemptCount` 仍然是 `0`
+  - 说明字段级 `field_probe` 事件并没有被 worker 侧 `filterFieldScopedProbeAttempts(...)` 正常归属回声明字段
+- 这次真实任务里 `field_probe` 事件不是完全没有，而是“主摘要和字段 artifact 看到的不是同一套 attempt”：
+  - `fieldProbeSummary` / `probeSummary` 显示 `fieldProbeAttempts=8`
+  - 但 `runtime_evidence:validation.processFindings[].probeAttempts` 中没有保留这些 `field_probe` 事件
+  - `field_probe:*:runtime_result.probeAttempts` 里也大多只剩 `submit/status_query`
+  - 结论：字段复探队列执行结果在 API -> worker artifact 归档链路中存在丢失或被替换
+- 动态业务回查还存在第二条独立问题：`expectedFields` 的 label 在生成时已经漂移
+  - 日志 `api.bootstrap.dynamic_status_discovery` 中，`flow_e7744a57` 的 browser 候选把：
+    - `field_9` 写成 `信访方式`
+    - `field_10` 写成 `身份`
+    - `field_11` 写成 `事项类别`
+    - `field_12` 写成 `事件级别`
+    - `field_13` 写成 `涉及单位`
+    - `field_3` 甚至写成 `是否紧急`
+  - `mergeDynamicReadbackExpectedFields(...)` 会优先保留 options 侧传入的 label，再拼上 `formData`
+  - 因此一旦 LLM 候选给错 label，后续 `verify_business_record_readback` 会按漂移后的 label 去 DOM/文本里找值
+  - 这会放大读回证据和声明字段之间的对账失败
+- 最终汇总状态仍有明确错误：
+  - `validation_decision:pre_publish` 中 `decision=pass`、`publishable=true`
+  - 但同一个 artifact 里 `criticReports` 又明确标出 `flow_e7744a57.publishable=false`、`contractComplete=false`
+  - `validation_decision:runtime_outcome` 则写成 `decision=block`、`finalStatus=VALIDATION_FAILED`
+  - 同时 `reason` 仍是“所有候选流程均已通过运行验证与 completeness gate。”
+  - 结论：最终状态汇总文案和布尔决策仍未按 `runtimeReachable / contractComplete / publishable` 三层语义正确分离
+- 当前根因已可分成三条清晰链路：
+  - 字段复探执行链：字段复探确实发生，但字段级 attempt 没有稳定回流到最终字段 artifact
+  - 动态回查映射链：LLM 生成的业务展示 label 漂移被保留下来，污染了读回验证
+  - 最终汇总链：pre_publish / runtime_outcome 的 reason 与 decision 仍存在自相矛盾
+
+## 2026-05-31 更进一步的直接失败机制
+- 已进一步确认，本次失败不是“用户初始化里字段名不精确”，而是系统没有把精确字段名持续作为强约束执行到最后。
+- 当前字段名在候选定位里的使用方式偏弱：
+  - `bootstrap-runtime-field-probe-executor.service.ts` 中 `buildCandidateIdentitySet(...)` 只把 `fieldKey / label / requestFieldName` 放入 identity 集合作为候选排序信号
+  - `rankSnapshotCandidates(...)` 虽会按这些 identity 给页面元素打分，但只要命中到共享输入框或泛 selector，也可能继续往下执行
+  - 也就是说，字段名目前更像“排序提示”，还不是“必须命中该字段真实入口”的硬约束
+- 本次 `信访登记` 的字段复探队列实际只探了 4 个字段：
+  - `field_4 信访标题`
+  - `field_6 信访人姓名`
+  - `field_7 联系电话`
+  - `field_13 上访内容`
+  - 每个字段各尝试 2 次，共 8 次 `field_probe`
+- 其余字段没有真实探针事件：
+  - `field_1 材料附件`
+  - `field_2 登记日期`
+  - `field_5 信访日期`
+  - `field_8 信访人诉求`
+  - `field_9 访件来源`
+  - `field_10 信访人员类别`
+  - `field_11 事件类别`
+  - `field_12 重要程度`
+  - `field_14 问题发生地`
+  - 这批字段在最终 `field_probe:*:runtime_result` 中 `fieldProbePhasesInArtifact=0`
+- 造成这一现象的直接结构问题已基本锁定在“复探结果合并策略”：
+  - `validatePageFlowRuntime(...)` 先跑一遍整单 probe，得到 `initialResult`
+  - 然后 `retryFieldProbeQueueIfNeeded(...)` 只对少数字段做单字段复探
+  - 再进入 `mergeFieldProbeRefinedExecution(...)`
+  - 这里的关键逻辑是：
+    - 只要 `hasConfirmedFieldProbe` 不成立，就直接返回 `refinedExecution`
+    - 不再保留 `initialExecution.execution`
+  - 结果：
+    - 最终 `buildExecutionResult(...)` 使用的是“最后一次单字段复探”的 execution
+    - 不是“初始整单 execution + 单字段复探补充”的合并 execution
+- 这会直接引发一个放大失败：
+  - 初始整单运行中已观测到的很多字段 evidence / fieldOutcomes / submitCaptureEvents
+  - 会在复探后被最后一次单字段 execution 覆盖
+  - 因而最终 14 个字段里只剩：
+    - `field_3` 还能靠业务回查留住
+    - 被单字段复探过的 4 个字段还能留下 `field_probe` 痕迹
+    - 其他字段则退化成 `runtime_field_not_observed`
+- 这也解释了为什么当前现象看起来会“越复探越差”：
+  - 不是字段名错了
+  - 不是用户给的初始化字段名不准
+  - 而是字段复探后的 execution 选择策略把前一轮整单证据冲掉了
+- 另外，4 个被实际复探的字段也都失败在同一个层面：
+  - 它们命中的都是共享 `input:nth-of-type(1)` / `textarea:nth-of-type(1)` 泛 selector
+  - `blockingReason=runtime_field_lacks_strong_verification`
+  - 说明就算字段名精确，当前系统也没有把“字段名 -> 真实专属控件入口”的绑定学稳，仍然退化成共享输入框的弱定位
 
 ## 2026-05-26 真实数据测试记录
 - 测试入口：
@@ -693,3 +934,256 @@
 - 新一轮真实初始化任务 `e94c3cab-7f54-4acc-8ce5-1cd7b87110c8` 最终仍为 `PARTIALLY_PUBLISHED`。
 - 结果与上一轮一致：`西安工程大学用印申请单` 可发布，`科员请假申请` 与 `信访登记` 仍被 `param_error` 阻断。
 - 清理残留后，报告里的进度条和摘要不再明显串味，但阻断类型没有变化，说明剩余问题仍在复杂字段真实写入/回读层，不在摘要层。
+
+## 2026-05-30 信访登记删除默认字段后失败原因
+- job `d18a4db5-d2d6-41a5-a893-406e06ce8c47` 表明删除 `登记人 / 登记部门 / 登记单位` 后，旧阻断消失。
+- 仍失败的 3 个字段是 `信访标题 / 信访人诉求 / 问题发生地`。
+- 这 3 个字段在浏览器 DOM 层显示 `filled/readback matched`，但最终 `saveOrUpdate.rawBody` 不包含对应测试值：
+  - `信访标题示例`: absent
+  - `信访人诉求示例`: absent
+  - `问题发生地示例`: absent
+- 同一请求体中能看到成功字段值：
+  - `张三`: present
+  - `谈合作`: present
+  - `材料附件.pdf`: present
+- 失败字段的 selector 不具备稳定字段身份：
+  - `信访标题 / 信访人诉求 / 信访人姓名 / 联系电话` 共享同一个泛化 `input:nth-of-type(1)` 路径。
+  - `问题发生地 / 上访内容` 共享同一个泛化 `textarea:nth-of-type(1)` 路径。
+- 因为缺少 `id/name/requestFieldName/requestPatch` 级稳定绑定，`sharedSelectorConflict` 会把这些 DOM readback 降级，最终 `readbackVerified=false`。
+- 额外发现：请求值匹配逻辑存在过宽风险，短值可能通过 `includes` 命中不相关字段路径，例如日期/电话字段出现了可疑的 request path；这不是本次 3 个字段失败的直接原因，但后续需要收紧，否则会造成假强证据。
+
+## 2026-05-30 字段探针修复后的设计结论
+- 初始化字段探针的确认标准已从“DOM 读回成功”收紧为“若存在终态提交请求，则字段值必须进入终态请求”。
+- 这会防止把“页面显示填了，但业务请求没带值”的字段累计进最终链路。
+- `elementRef` 透传后，后续探针对同类 input/textarea 不再只能依赖泛化 selector，可优先尝试上一次真实页面识别到的具体元素引用。
+- 请求值匹配改为非对称严格包含：只允许“较长实际业务响应/请求文本包含完整期望值”，不再允许“期望值包含很短实际值”。这能避免 `1`、`20` 这种短值误判。
+
+## 2026-05-30 本轮新增根因：字段复探结果被最后一次失败覆盖
+- 针对真实任务 `d0404746-57a6-46bd-871c-3647f6f4aeeb` 的深入排查，已确认当前又存在一条与字段定位无关的“结果收敛断链”：
+  - `flow_e7744a57 / 信访登记` 首轮整单 `submit` 是成功的，且 probeAttempts 中保留了 `delivery_submit confirmed=true` 的记录。
+  - 之后字段复探队列又触发了多次单字段 probe 和新的 submit。
+  - 最后一轮 refined submit 失败于 `Browser step timed out after 2007ms: index=-1, type=submit:initialize`。
+  - 旧逻辑直接用这次 refined execution 重建最终 `BootstrapRuntimeProbeResult`，导致首轮整单真实成功、query/readback 以及中间字段复探拿到的证据全部被冲掉。
+- 这解释了为什么同一任务中会同时出现两种互相矛盾的真值：
+  - `field_probe:*:runtime_result` artifact 之前出现过多轮字段 runtime result；
+  - 但最终 `runtime_evidence:runtime_validation` 仍然显示 `flow_e7744a57` 为 `probe_timeout`，且 `fieldProbeSummary = 0 verified / 14 needs_probe`。
+- 结论：
+  - 这不是“探针完全没跑”。
+  - 也不是“主任务没结束”。
+  - 真正问题是“字段复探是单字段证据补充链，但结果汇总却把它当成了新的整单主真值来源”。
+- 对应通用修复方向已经落地：
+  - 当满足“初始整单 submit 成功 + 字段复探确有 confirmed 字段 + refined submit 最后失败”时，保留初始整单主真值。
+  - 同时把字段复探阶段的 `fieldOutcomes / filledFields / fieldProbeAttempts / captureEvents / definition` 合并回初始 execution metadata，供后续 field contract / flow blueprint / runtime gate 统一消费。
+
+## 2026-05-30 worker 透传断链补充
+- API probe result 里虽然已经生成 `fieldContracts / flowBlueprint`，但 worker 的 `ProcessValidationResult` 原先没有这两个字段，导致：
+  - `runtime_contract:pre_publish` 顶层 `fieldContracts` 聚合为空。
+  - 字段级 `field_probe:*:runtime_result` artifact 里也拿不到整轮字段合同和 flow blueprint 上下文。
+- 该断链已在 `bootstrap.processor.ts` 修复，并已由本地回归测试验证。
+
+## 2026-05-31 初始化 runtime 架构重审与反证结论
+- 本轮不再围绕单个流程修补，而是验证“当前初始化 runtime 结构是否会反复制造同类失败”。
+- 已确认当前失败不是“流程整体不可达”，而是四条链混写：
+  - 执行链：首轮整单真实提交成功后，字段复探仍重复触发完整 `capture_form_submit`，最终超时把首轮成功结果拖坏。
+  - 字段真值链：`UI 读回`、`request_verified`、`readback_verified`、`business_verified`、`system_resolved`、`readonly_resolved` 没有统一到单一字段状态机。
+  - 聚合链：`coverage / fieldProbe / fieldContracts / runtimeFieldContracts` 分头判断，局部强证据不能稳定收敛到 flow 级通过。
+  - 批次决策链：`runtime_reachable` 与 `contract_complete` 没拆开，导致“整单真实可达但字段契约未完全收敛”的流程被整体看成失败。
+- 已明确当前最该重构的不是页面动作工具，而是“字段复探默认再走一次完整终态提交”这条设计：
+  - `信访登记` 首轮整单与状态查询均真实成功，说明主链路可达。
+  - 后续失败集中发生在字段复探再次执行 `capture_form_submit` 时。
+  - 这说明反复失败的核心不是“不会走流程”，而是“字段验证方式设计过重、职责错位”。
+- 已验证可行的新边界：
+  - 整单层只负责验证流程真实可达、终态请求成立、业务语义证据成立。
+  - 字段层默认只做“局部交互 + 中间业务请求 + 结构化读回”验证，不再默认依赖完整终态提交。
+  - 只有当某流程历史上完全没有可用的中间字段请求证据时，才允许最后执行一次整单补验，而不是每个字段都补验。
+- 已确认该方向具备现有代码支点，不是空方案：
+  - 已有 `submitCaptureEvents / submitCaptureCandidates / saveOrUpdate` 等中间请求观测能力。
+  - 已有差分探针、结构化读回、OCR 兜底、控件族协议矩阵、字段探针尝试账本。
+  - 因而当前缺的不是工具能力，而是初始化 runtime 的职责边界和真值收敛模型。
+- 经反证后，仍必须写死的三条设计约束：
+  - 首轮整单成功证据必须冻结，后续字段复探只能补充字段契约，不能反向覆盖整单成功真值。
+  - 字段复探默认不能再执行完整 `capture_form_submit`，需要独立的“轻量字段交互请求捕获”机制。
+  - 发布与批次门禁必须同时表达两种状态：`runtime_reachable` 与 `contract_complete`。
+- 对反例的验证结论：
+  - 若字段值只出现在最终提交、不出现在中间请求，则允许“所有未收敛字段准备完后执行一次整单补验”，但不能恢复成“每个字段一次终态提交”。
+  - 若字段存在默认值且允许修改，则必须引入“基线值 -> 探针值”的差分验证，不能把默认值误当字段已验证。
+  - 上传、日期、多选等复杂字段必须拆成“写入契约”和“读回契约”两个 target，不能再假设单一 selector 同时承担写和读。
+  - 共享 selector 场景下，字段身份必须升级为组合身份：`fieldKey + label adjacency + elementRef + request token + baseline value + readback target + 控件族`，否则仍会反复命中标签节点或镜像节点。
+
+## 2026-06-01 最新真实初始化失败原因复核
+- 最新任务 `cd090fe3-792d-41d7-9f32-7255c02bafc3` 最终为 `VALIDATION_FAILED`，阶段流转为 `DISCOVERING -> PARSING -> VALIDATING -> NORMALIZING -> VALIDATION_FAILED`。
+- 本次不是全量失败：`科员请假申请` 和 `信访登记` 通过；`西安工程大学用印申请单` 为 `partial`，失败类型是 `field_verification_incomplete`。
+- 阻断字段是 `field_3 / 用印类型`：
+  - `probeStatus=needs_probe`
+  - `blockingReason=runtime_field_lacks_strong_verification`
+  - `outcomeState=choice_selected`
+  - `requestedValue=党委公章, 学校公章`
+  - `readbackValue=党委公章`
+  - `readbackVerified=false`
+  - `requestVerified=false`
+  - `businessVerified=false`
+- 网络请求证据显示 `saveOrUpdate` 请求确实带了字段值：
+  - `field0050=劳务合同 2份`
+  - `field0052=附件 subReference`
+  - `field0053=1`
+  - `field0054=1`
+  - `field0055..field0060=0`
+  - 附件列表包含 `劳务合同.pdf`
+- 当前强校验没有通过的直接原因是：系统还没有证明 `field0053=1` 与 `field0054=1` 分别对应用户请求的 `党委公章`、`学校公章`。也就是说，网络层看到了两个 checkbox 位被置 1，但缺少“选项标签 -> DOM 控件 -> 请求字段路径 -> 选中值”的稳定映射。
+- 诊断日志显示本轮初始化的 LLM 主导环节失败：
+  - `worker.bootstrap.plan` 返回 402
+  - `worker.bootstrap.modeling` 返回 402
+  - 多个 `worker.bootstrap.modeling.flow_batch` 返回 402
+  - 结果是计划/建模智能体未能补充推理，只能走确定性 fallback。
+- 运行环境还存在构建产物不一致：
+  - `apps/api/src/modules/browser-runtime/browser-action-executor.ts` 修改时间晚于 `apps/api/dist/main.js`。
+  - 正在运行的是 `node dist/main` 和 `node dist/main.js`。
+  - 当前报告中仍出现 `readbackOcrText`、`OCR visual readback`、`field-readback-ocr`，这些来自旧 `dist` 运行结果，不能代表最新源码的 OCR 移除状态。
+- 结论：本次失败有两个层面。业务层阻断是多选字段缺少强映射证明；环境层问题是实际运行服务没有加载最新源码，同时 LLM 402 导致智能体规划/建模退化。
+
+## 2026-06-01 选项级绑定修复结论
+- 核心缺口已从“能否点击/勾选”收敛为“能否证明每个选项对应哪个真实请求字段”。本轮补的是后者。
+- 新通用真值链为：
+  - 字段探针按选项拆分执行。
+  - 捕获终态业务请求里的字段差异。
+  - 记录 `label/value/requestScope/requestPath/selectedValue/unselectedValue`。
+  - validation 层要求用户请求的每个选项都能命中一个已验证 request binding。
+  - runtime contract 发布后，正式使用时按 optionBindings 直接写入网络 payload。
+- 该设计不依赖具体流程名、字段名、学校系统、选项文本或固定请求编号；测试中的具体名称只用于回归样例。
+- 仍需真实复测验证外部效果，因为上次真实任务同时存在旧 dist 和 LLM 402 两个环境因素；本轮只完成源码层修复和本地回归。
+
+## 2026-06-03 提交执行慢/失败启动点复测
+- 失败提交 `1dd9b5df-fcfc-43b5-8de5-049b51d77031` 只产生 `created -> submit_failed`，`oaSubmissionId` 为空，说明没有进入真实业务提交成功链路。
+- 失败错误为 `browserType.launch: Timeout 180000ms exceeded`，Chrome 曾启动出 pid `240930`，但 Playwright 没完成 `remote-debugging-pipe` 握手。
+- 已用临时脚本 `.tmp/trace-submit-launch-points.ts` 只复测启动和安全 `goto`，不执行上传、填写、保存待发。
+- 复测结果：
+  - `UrlPortalSsoBridgeService.resolveViaOaInfo` 的 `chromium.launch` 成功，耗时约 1.6 秒。
+  - `PlaywrightBrowserEngineAdapter.ensureSession` 的 `chromium.launch` 成功，耗时约 0.2 秒。
+  - 截断 preflight 的 3 个 `goto` 均成功，最终到达 OA 新建页，标题为“新建页面”。
+- 当前未发现残留 Chrome/Chromium 进程；旧超时 pid `240930` 已不存在。
+- 结论：本次慢和失败的直接原因是实际提交时浏览器启动握手 180 秒超时，不是业务系统返回失败，也不是字段填写阶段失败；该超时在隔离复测中不可复现，更像运行服务当时的浏览器进程/资源/会话状态瞬时异常。
+
+## 2026-06-03 启动卡死修复落地
+- 用户已明确目标不是“把 3 分钟改短”，而是“浏览器启动卡死时系统能自动脱困并继续”，因此本轮只改 Playwright 启动基础层，不改字段填写、业务提交、成功判定。
+- 已新增通用 `PlaywrightLaunchManager`，能力为：
+  - 每次 `chromium.launch` 注入唯一 launch marker。
+  - watchdog 监控启动握手。
+  - 启动超时/浏览器异常关闭时，扫描并清理本次 launch marker 对应的 Chromium 根进程及其子进程。
+  - 清理后自动重试，避免一次卡死拖满整条提交链。
+- 已把两个真实生产启动点统一接入该 manager：
+  - `PlaywrightBrowserEngineAdapter.ensureSession`
+  - `UrlPortalSsoBridgeService.resolveViaOaInfo`
+- `UrlDeliveryBootstrapService` / `UrlDeliveryAgent` 已补传 `runtimeObserver` 到 portal bridge，因此后续日志可以精确区分：
+  - `portal_sso_bridge` 启动卡死
+  - `browser_runtime` 启动卡死
+- 已确认生产代码里不再存在未接管的 `chromium.launch` 业务启动点；剩余 `require('playwright')` 仅用于：
+  - launch manager 自身
+  - provider 可用性检查
+  - integration/unit test
+- 已完成验证：
+  - `corepack pnpm --dir apps/api exec tsc -p tsconfig.json --noEmit`
+  - `corepack pnpm --dir apps/api exec jest src/modules/browser-runtime/playwright-launch-manager.spec.ts src/modules/browser-runtime/playwright-browser-engine.spec.ts src/modules/delivery-runtime/url-portal-sso-bridge.service.spec.ts --runInBand`
+- 新增单测覆盖：
+  - 第一次 Chromium 启动 promise 卡住不返回。
+  - watchdog 触发后能清理带 marker 的进程树。
+  - 第二次启动可继续成功。
+- 结论：
+  - 这次修复解决的是“启动层卡住无法自愈”的结构问题。
+  - 它不会把真实业务失败伪装成成功，也不会替代后续对真实提交链的验证。
+
+## 2026-06-03 最新提交 `97d3058b-1567-40a3-b2f6-217c63f23463` 慢和失败原因
+- 用户反馈“提交执行慢，最后失败”后，查询最新提交记录：
+  - submissionId: `97d3058b-1567-40a3-b2f6-217c63f23463`
+  - process: `flow_e7744a57 / 信访登记`
+  - createdAt: `2026-06-03 05:14:53.464 UTC`
+  - updatedAt: `2026-06-03 05:16:06.576 UTC`
+  - elapsed: 约 73 秒
+  - status: `failed`
+  - `oaSubmissionId` 为空
+  - `submitResult` 为空
+- submission_events 只有两条：
+  - `created / pending`
+  - `submit_failed / failed`
+- submission_statuses 为空，说明没有进入业务系统状态查询或真实提交成功后的回查阶段。
+- 失败错误：
+  - `Playwright chromium launch failed after 2 attempt(s) for portal_sso_bridge: playwright_launch_watchdog_timeout:portal_sso_bridge:35000ms`
+- 结论：
+  - 这次慢不是字段填写慢，也不是业务系统保存待发慢。
+  - 失败发生在 `portal_sso_bridge` 阶段，也就是提交前为了拿 OA SSO 会话而启动浏览器时。
+  - 新的 launch watchdog 已生效：不再等旧的 180 秒，而是每次 35 秒，两次失败后终止，总耗时约 73 秒。
+- 进一步核对模板 runtime：
+  - `process_templates.uiHints.runtimeManifest.definition.runtime.headless = false`
+  - API 进程环境存在 `DISPLAY=localhost:11.0`
+  - `UrlPortalSsoBridgeService.resolveHeadlessMode(...)` 当前逻辑：当流程 runtime 明确 `headless:false` 且进程存在 DISPLAY 时，会启动有头 Chromium。
+- 最小探测结果：
+  - `headless:true` 启动成功，耗时约 1.986 秒。
+  - `headless:false` 启动失败，Playwright 明确提示没有可用 XServer，应使用 `headless:true` 或 `xvfb-run`。
+- 根因判断：
+  - 本次正式提交走了有头浏览器启动路径。
+  - 服务器环境没有稳定可用的 XServer。
+  - 因此 portal SSO bridge 阶段浏览器启动卡住/失败，导致没有进入真实业务系统，自然也没有业务记录。
+- 直接修复方向：
+  - 服务端正式运行应强制 portal SSO bridge 使用 headless。
+  - `UrlPortalSsoBridgeService.resolveHeadlessMode(...)` 应与 `BrowserSessionManager.resolveHeadlessMode(...)` 对齐，尊重 `BROWSER_RUNTIME_FORCE_HEADLESS=true` 或在无可靠图形环境时强制 headless。
+  - 初始化产物中的 `runtime.headless:false` 不能直接污染服务端正式执行，除非明确配置了 `xvfb-run` 或稳定图形环境。
+
+## 2026-06-03 最新提交 `9947cf7f-a59e-4cbe-a04d-25a2716a8b1e` 失败复验
+- 最新失败 submission：
+  - `9947cf7f-a59e-4cbe-a04d-25a2716a8b1e`
+  - 流程：`flow_e7744a57 / 信访登记`
+  - 状态：`failed`
+  - `oaSubmissionId` 为空
+  - 耗时：约 73 秒
+  - 错误：`Playwright chromium launch failed after 2 attempt(s) for portal_sso_bridge: playwright_launch_watchdog_timeout:portal_sso_bridge:35000ms`
+- 事件表只有：
+  - `created / pending`
+  - `submit_failed / failed`
+- `submission_statuses` 为空，说明没有进入真实业务系统状态回查，也没有到达保存待发后的业务结果阶段。
+- 同类失败已连续复现：
+  - `97d3058b-1567-40a3-b2f6-217c63f23463` 同样为 `portal_sso_bridge` 两次 35 秒 watchdog 超时。
+  - `1dd9b5df-fcfc-43b5-8de5-049b51d77031` 是旧启动路径的原始 `browserType.launch: Timeout 180000ms exceeded`。
+- 当前运行的是新构建：
+  - `node scripts/assert-dist-fresh.js apps/api` 通过。
+  - 运行进程为 `node dist/main` 和 `node dist/main.js`。
+- 发布 runtime：
+  - `process_templates.id = 28e70ecf-8282-4050-a679-92c6caf8a813`
+  - `runtime.headless = false`
+  - `browserProvider = playwright`
+- 运行环境：
+  - API/worker 进程都有 `DISPLAY=localhost:11.0`
+  - 未看到 `BROWSER_RUNTIME_FORCE_HEADLESS=true`
+- 源码和 dist 均确认差异：
+  - `BrowserSessionManager.resolveHeadlessMode(...)` 会尊重 `BROWSER_RUNTIME_FORCE_HEADLESS=true`，并在无显示服务时回退 headless。
+  - `UrlPortalSsoBridgeService.resolveHeadlessMode(...)` 只要 runtime 为 `headless:false` 且检测到 `DISPLAY/WAYLAND_DISPLAY/MIR_SOCKET` 就返回 headed，没有尊重强制 headless。
+- 最小 Playwright 启动复验：
+  - `headless:true` 成功，耗时约 1.7 秒。
+  - `headless:false` 失败，Playwright 明确提示缺少 XServer，应设置 `headless:true` 或使用 `xvfb-run`。
+- 结论：
+  - 当前失败不是字段填写失败、附件失败、网络提交失败或业务系统保存失败。
+  - 失败发生在正式提交前的 `portal_sso_bridge` 获取 OA SSO 会话阶段。
+  - 直接原因是初始化发布的 runtime 带出 `headless:false`，正式服务端又存在一个不可用的 `DISPLAY`，导致 portal bridge 选择 headed Chromium。
+  - 深层设计问题是 portal bridge 与 browser runtime 的 headless 决策不一致，导致同一套服务端环境中一个路径能防御，另一个路径仍使用不可靠的 headed 模式。
+
+## 2026-06-03 浏览器启动失败真实修复
+- 修复目标不是缩短超时，而是让服务端在启动前避免选择不可用的 headed Chromium。
+- 通用设计：
+  - `runtime.headless:false` 只表示流程希望 headed，不再直接强制服务端 headed。
+  - 正式服务端只有在 `BROWSER_RUNTIME_ALLOW_HEADED=true` 且存在显示环境提示时才允许 headed。
+  - `BROWSER_RUNTIME_FORCE_HEADLESS=true` 仍最高优先生效。
+  - 未显式允许 headed 或无显示环境时统一回退 headless，并产出结构化 warning。
+- 已落地点：
+  - 新增 `browser-headless-mode.ts` 统一 headless 决策。
+  - `BrowserSessionManager` 改为使用统一 resolver。
+  - `UrlPortalSsoBridgeService` 改为使用统一 resolver，并在自动切 headless 时记录 `portal_sso_bridge_headless_mode_resolved`。
+  - Browser/vision 结果 metadata 中的 `headless` 改为实际 session 运行值，避免继续展示原始 runtime 配置造成误导。
+- 验证结果：
+  - 聚焦 Jest：`browser-session-manager.spec.ts`、`url-portal-sso-bridge.service.spec.ts`、`playwright-launch-manager.spec.ts` 全部通过，13 个测试通过。
+  - API TypeScript：通过。
+  - Worker TypeScript：通过。
+  - API/Web/Worker 正式 build/start 成功，新日志目录 `.logs/runs/2026-06-03-064949_start_api-web-worker`。
+  - 健康检查 `/api/v1/health/ready` 通过，database/redis/worker 均 ok。
+  - 最小复验模拟旧问题环境 `DISPLAY=localhost:11.0 + requestedHeadless=false + 未配置 BROWSER_RUNTIME_ALLOW_HEADED`：新 resolver 返回 `headless=true`，Chromium 约 1.678 秒启动成功。
+- 当前边界：
+  - 本轮修复解决的是浏览器启动模式错误导致的 `portal_sso_bridge` 启动失败。
+  - 没有降低真实业务提交标准，也没有改字段填写、附件上传或 URL/API/RPA 边界。
+  - 后续如果真实提交仍失败，应继续按新的失败点排查，但不应再出现本轮这个 `portal_sso_bridge headed Chromium/XServer` 根因。

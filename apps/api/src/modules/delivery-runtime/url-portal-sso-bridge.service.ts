@@ -2,6 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { NavigationTargetInferenceEngine } from '@uniflow/compat-engine';
 import type { PageFlowDefinition, PagePortalSsoBridgeDefinition } from '@uniflow/shared-types';
 import type { PlatformTicketResult } from '../adapter-runtime/platform-ticket-broker';
+import { resolveBrowserHeadlessMode } from '../browser-runtime/browser-headless-mode';
+import type { BrowserTaskWarning } from '../browser-runtime/browser-runtime.types';
+import { playwrightLaunchManager } from '../browser-runtime/playwright-launch-manager';
+import { notifyRuntimeStage, type RuntimeExecutionObserver } from './runtime-execution-observer';
 
 interface UrlPortalSsoBridgeInput {
   connectorId: string;
@@ -11,6 +15,7 @@ interface UrlPortalSsoBridgeInput {
   authConfig: Record<string, any>;
   flow?: PageFlowDefinition;
   ticket: PlatformTicketResult;
+  runtimeObserver?: RuntimeExecutionObserver;
 }
 
 interface UrlPortalSsoBridgeResult {
@@ -84,10 +89,22 @@ export class UrlPortalSsoBridgeService {
     input: UrlPortalSsoBridgeInput,
     bridge: PagePortalSsoBridgeDefinition,
   ): Promise<UrlPortalSsoBridgeResult> {
-    const playwright = require('playwright');
-    const browser = await playwright.chromium.launch({
-      headless: this.resolveHeadlessMode(input.flow),
-      executablePath: input.flow?.runtime?.browserExecutablePath || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+    const headlessWarnings: BrowserTaskWarning[] = [];
+    const headless = this.resolveHeadlessMode(input.flow, headlessWarnings);
+    if (headlessWarnings.length > 0) {
+      notifyRuntimeStage(input.runtimeObserver, 'portal_sso_bridge_headless_mode_resolved', {
+        headless,
+        warnings: headlessWarnings,
+      });
+    }
+
+    const browser = await playwrightLaunchManager.launchChromium({
+      label: 'portal_sso_bridge',
+      observer: input.runtimeObserver,
+      options: {
+        headless,
+        executablePath: input.flow?.runtime?.browserExecutablePath || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
+      },
     });
 
     try {
@@ -893,17 +910,11 @@ export class UrlPortalSsoBridgeService {
     return host === domain || host.endsWith(`.${domain}`);
   }
 
-  private resolveHeadlessMode(flow?: PageFlowDefinition) {
-    const requestedHeadless = flow?.runtime?.headless !== false;
-    if (requestedHeadless) {
-      return true;
-    }
-
-    return !Boolean(
-      (process.env.DISPLAY || '').trim()
-      || (process.env.WAYLAND_DISPLAY || '').trim()
-      || (process.env.MIR_SOCKET || '').trim(),
-    );
+  private resolveHeadlessMode(flow?: PageFlowDefinition, warnings?: BrowserTaskWarning[]) {
+    return resolveBrowserHeadlessMode({
+      requestedHeadless: flow?.runtime?.headless !== false,
+      warnings,
+    });
   }
 
   private readByPath(value: any, path: string) {

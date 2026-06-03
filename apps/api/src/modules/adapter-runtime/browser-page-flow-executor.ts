@@ -26,7 +26,7 @@ export class BrowserPageFlowExecutor implements PageFlowExecutor {
       sessionId: taskResult.sessionId,
       entryUrl: input.flow.platform?.entryUrl,
       jumpUrl: input.ticket.jumpUrl,
-      headless: input.runtime.headless !== false,
+      headless: taskResult.headless,
     };
 
     if (!taskResult.success) {

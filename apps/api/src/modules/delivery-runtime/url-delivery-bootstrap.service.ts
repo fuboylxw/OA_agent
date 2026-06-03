@@ -6,6 +6,7 @@ import { OaBackendLoginService } from '../adapter-runtime/oa-backend-login.servi
 import type { UrlDeliveryExecutionContext } from './delivery-bootstrap.types';
 import { UrlPortalSsoBridgeService } from './url-portal-sso-bridge.service';
 import { resolveInlineLoadedPageFlow } from './inline-page-flow.util';
+import type { RuntimeExecutionObserver } from './runtime-execution-observer';
 
 @Injectable()
 export class UrlDeliveryBootstrapService {
@@ -25,6 +26,7 @@ export class UrlDeliveryBootstrapService {
     tenantId?: string;
     userId?: string;
     uiHints?: Record<string, any>;
+    runtimeObserver?: RuntimeExecutionObserver;
   }): Promise<UrlDeliveryExecutionContext> {
     const connector = await this.adapterRuntimeService.getConnectorWithSecrets(input.connectorId);
     let authConfig = await this.adapterRuntimeService.resolveAuthConfigForExecution(connector, {
@@ -74,6 +76,7 @@ export class UrlDeliveryBootstrapService {
           authConfig,
           flow: definition,
           ticket: rawTicket,
+          runtimeObserver: input.runtimeObserver,
         })
       : {
           authConfig,

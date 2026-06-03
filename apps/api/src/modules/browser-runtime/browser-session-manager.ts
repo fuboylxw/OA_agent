@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import type { BrowserSessionRecord, BrowserTabRecord, BrowserTaskRequest, BrowserTaskWarning } from './browser-runtime.types';
+import { resolveBrowserHeadlessMode } from './browser-headless-mode';
 
 export class BrowserSessionManager {
   private readonly sessions = new Map<string, BrowserSessionRecord>();
@@ -37,6 +38,7 @@ export class BrowserSessionManager {
       provider,
       requestedProvider,
       browserExecutablePath: request.runtime.browserExecutablePath,
+      runtimeObserver: request.runtimeObserver,
       storageState: authBootstrap.storageState,
       cookies: authBootstrap.cookies,
       cookieHeader: authBootstrap.cookieHeader,
@@ -139,31 +141,9 @@ export class BrowserSessionManager {
     request: BrowserTaskRequest,
     warnings: BrowserTaskWarning[],
   ) {
-    const requestedHeadless = request.runtime.headless !== false;
-    if (requestedHeadless) {
-      return true;
-    }
-
-    const forceHeadless = process.env.BROWSER_RUNTIME_FORCE_HEADLESS === 'true';
-    const hasDisplayServer = Boolean(
-      (process.env.DISPLAY || '').trim()
-      || (process.env.WAYLAND_DISPLAY || '').trim()
-      || (process.env.MIR_SOCKET || '').trim(),
-    );
-
-    if (!forceHeadless && hasDisplayServer) {
-      return false;
-    }
-
-    warnings.push({
-      code: forceHeadless
-        ? 'browser_runtime_force_headless'
-        : 'browser_runtime_missing_display',
-      message: forceHeadless
-        ? 'BROWSER_RUNTIME_FORCE_HEADLESS=true, running Playwright in headless mode.'
-        : 'No display server detected, running Playwright in headless mode.',
+    return resolveBrowserHeadlessMode({
+      requestedHeadless: request.runtime.headless !== false,
+      warnings,
     });
-
-    return true;
   }
 }
